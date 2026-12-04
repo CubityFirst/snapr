@@ -39,6 +39,8 @@ mod main_window;
 #[cfg(windows)]
 mod mf;
 mod naming;
+#[cfg(windows)]
+mod nvidia;
 mod output;
 mod overlay;
 mod pin;
@@ -2235,6 +2237,11 @@ fn main() {
     if args.next_if_eq("--uninstall").is_some() {
         std::process::exit(install::uninstall());
     }
+    // What snapr runs itself as, elevated, to keep NVIDIA's overlay out.
+    #[cfg(windows)]
+    if args.next_if_eq(nvidia::ARG).is_some() {
+        std::process::exit(nvidia::add());
+    }
     let (mut once, mut once_record, mut open_settings) = (false, false, false);
     let mut once_grab = None;
     // The copy snapr was moved from, to remove (`install::relaunch`).
@@ -2362,6 +2369,20 @@ fn main() {
     #[cfg(windows)]
     if !once && let Err(e) = install::register() {
         eprintln!("{e}");
+    }
+    // Before the GPU's set up, which is when NVIDIA's overlay gets in.
+    // Not while setup's still to be done.
+    #[cfg(windows)]
+    if !once
+        && matches!(loaded, Loaded::Existing)
+        && settings.setup_done
+        && !settings.nvidia_checked
+        && nvidia::offer()
+    {
+        settings.nvidia_checked = true;
+        if let Err(e) = settings.save() {
+            eprintln!("{e}");
+        }
     }
     let mut status = None;
     match loaded {
