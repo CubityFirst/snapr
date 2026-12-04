@@ -275,6 +275,9 @@ pub fn uninstall() -> i32 {
     unregister();
     if wipe {
         delete_settings();
+        // Only with the settings: they remember it's been added, so snapr
+        // installed again wouldn't add it back.
+        crate::nvidia::remove();
     }
     let Ok(exe) = crate::update::exe() else {
         message("snapr has been uninstalled.", MB_OK | MB_ICONINFORMATION);

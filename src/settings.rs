@@ -113,6 +113,9 @@ pub struct Settings {
     /// First-time setup was finished or skipped. Config files from before
     /// it existed don't have it, which counts as done.
     pub setup_done: bool,
+    /// snapr has kept NVIDIA's in-game overlay out of itself, or been told
+    /// not to (Windows, `nvidia::offer`).
+    pub nvidia_checked: bool,
 }
 
 /// Details shown beside the crosshair while selecting a region. The colour
@@ -542,6 +545,7 @@ impl Default for Settings {
             desktop_shortcut: false,
             explorer_menu: false,
             setup_done: true,
+            nvidia_checked: false,
         }
     }
 }
