@@ -29,6 +29,16 @@ const LARGE: (u32, u32) = (1920, 1200);
 const SMALL: (u32, u32) = (352, 224);
 /// How many screenshots the page lists.
 const MAX_ITEMS: usize = 200;
+/// The page's padding around everything but the large preview, which runs
+/// to the window's edges. The window gives the page none of its own.
+pub const PAGE_MARGIN: egui::Margin = egui::Margin::symmetric(20, 16);
+/// The large preview's share of the page's height until it's dragged.
+const PREVIEW_SHARE: f32 = 0.5;
+/// The preview's shortest height, and the least room left below it.
+const PREVIEW_MIN: f32 = 140.0;
+const BELOW_MIN: f32 = 220.0;
+/// Height of the bar under the preview that's dragged to resize it.
+const SPLITTER: f32 = 10.0;
 
 pub enum Action {
     Capture,
@@ -82,6 +92,8 @@ pub struct Gallery {
     scrub: Option<f32>,
     /// Whether the large preview is shown above the grid.
     show_preview: bool,
+    /// The large preview's share of the page's height, as last dragged.
+    preview_share: f32,
     /// Files to drag out to another app, once this frame is painted.
     pub drag_out: Option<Vec<PathBuf>>,
     /// The open windows, read when the empty page's Window menu opens.
@@ -132,6 +144,11 @@ impl Gallery {
             player: None,
             scrub: None,
             show_preview: !preview_hidden_file().is_some_and(|f| f.exists()),
+            preview_share: preview_height_file()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|s| (0.05..0.95).contains(s))
+                .unwrap_or(PREVIEW_SHARE),
             drag_out: None,
             windows: Vec::new(),
         }
@@ -241,42 +258,9 @@ impl Gallery {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, hotkey: &str, actions: &mut Vec<Action>) {
         self.receive(ui.ctx());
-        ui.horizontal(|ui| {
-            ui.heading("Recent");
-            if !self.items.is_empty() {
-                ui.label(RichText::new(format!("{} screenshots", self.items.len())).weak());
-            }
-            if let Some((msg, is_err)) = &self.notice {
-                let color = if *is_err {
-                    crate::settings_ui::ERROR
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.colored_label(color, msg);
-            }
-            if !self.items.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, tip) = if self.show_preview {
-                        (
-                            "Hide preview",
-                            "Hide the large preview, to see more of the grid",
-                        )
-                    } else {
-                        (
-                            "Show preview",
-                            "Show the selected screenshot large, above the grid",
-                        )
-                    };
-                    if ui.button(label).on_hover_text(tip).clicked() {
-                        self.set_show_preview(!self.show_preview);
-                    }
-                });
-            }
-        });
         if !self.picked.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.picked.clear();
         }
-        ui.add_space(8.0);
 
         let Some(selected) = self
             .selected
@@ -284,21 +268,174 @@ impl Gallery {
             .or_else(|| self.items.first().map(|e| e.path.clone()))
         else {
             self.stop_playback();
-            self.empty_state(ui, hotkey, actions);
+            egui::Frame::new().inner_margin(PAGE_MARGIN).show(ui, |ui| {
+                self.header(ui);
+                self.empty_state(ui, hotkey, actions);
+            });
             return;
         };
         if self.player.as_ref().is_some_and(|p| p.path != selected) {
             self.stop_playback();
         }
 
-        let full_size = if self.show_preview {
-            self.preview(ui, &selected, actions)
+        // The preview runs to the window's top and sides, down to a bar
+        // that's dragged to share the page between it and the grid.
+        // This frame keeps the layout it started with, even if the preview
+        // is hidden partway through it.
+        let show_preview = self.show_preview;
+        let full_size = if show_preview {
+            let page = ui.available_height();
+            let max = (page - BELOW_MIN).max(PREVIEW_MIN);
+            let height = (page * self.preview_share).clamp(PREVIEW_MIN, max);
+            let spacing = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let size = self.preview(ui, &selected, height, actions);
+            self.splitter(ui, page, height, max);
+            ui.spacing_mut().item_spacing.y = spacing;
+            size
         } else {
             self.stop_playback();
             None
         };
 
-        // Details and actions.
+        let margin = if show_preview {
+            egui::Margin {
+                top: 4,
+                ..PAGE_MARGIN
+            }
+        } else {
+            PAGE_MARGIN
+        };
+        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            if !show_preview {
+                self.header(ui);
+            }
+            self.details(ui, &selected, full_size, actions);
+            self.grid(ui, &selected, actions);
+        });
+        if std::mem::take(&mut self.clear_requested) {
+            self.clear();
+        }
+        // Let go of the file before it's opened elsewhere or deleted.
+        if let Some(p) = &self.player
+            && actions
+                .iter()
+                .any(|a| matches!(a, Action::Open(x) | Action::Delete(x) if *x == p.path))
+        {
+            self.stop_playback();
+        }
+    }
+
+    /// The page's title, the number of screenshots and the button that shows
+    /// the large preview. While it's shown, the preview takes this row's
+    /// place and its own corner button hides it.
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Recent");
+            if !self.items.is_empty() {
+                ui.label(RichText::new(format!("{} screenshots", self.items.len())).weak());
+            }
+            self.notice_label(ui);
+            if !self.items.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Show preview")
+                        .on_hover_text("Show the selected screenshot large, above the grid")
+                        .clicked()
+                    {
+                        self.set_show_preview(true);
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    /// The result of the last remote delete, if any.
+    fn notice_label(&self, ui: &mut egui::Ui) {
+        if let Some((msg, is_err)) = &self.notice {
+            let color = if *is_err {
+                crate::settings_ui::ERROR
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.colored_label(color, msg);
+        }
+    }
+
+    /// The bar under the large preview: drag it to resize the preview, or up
+    /// past the preview's shortest height to hide it. Double-click resets it.
+    fn splitter(&mut self, ui: &mut egui::Ui, page: f32, height: f32, max: f32) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SPLITTER), Sense::hover());
+        // Its own id, so a drag isn't lost when widgets come and go above it.
+        let resp = ui
+            .interact(rect, ui.id().with("preview-splitter"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        let active = resp.hovered() || resp.dragged();
+        let visuals = ui.visuals();
+        let line = if active {
+            visuals.widgets.hovered.bg_stroke.color
+        } else {
+            visuals.widgets.noninteractive.bg_stroke.color
+        };
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, line));
+        let grip = egui::Rect::from_center_size(rect.center(), vec2(36.0, 4.0));
+        let grip_color = if active {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color().gamma_multiply(0.6)
+        };
+        ui.painter().rect_filled(grip, 2.0, grip_color);
+
+        let start_id = resp.id.with("start");
+        if resp.drag_started() {
+            let share = self.preview_share;
+            ui.data_mut(|d| d.insert_temp(start_id, share));
+        }
+        if resp.dragged()
+            && let Some(pointer) = resp.interact_pointer_pos()
+        {
+            // The pointer's height above the page's top, as a share of it.
+            let top = rect.top() - height;
+            let wanted = pointer.y - top - SPLITTER / 2.0;
+            self.preview_share = wanted.clamp(PREVIEW_MIN / 2.0, max) / page;
+        }
+        if resp.drag_stopped() {
+            if page * self.preview_share < PREVIEW_MIN {
+                // Dragged past the shortest height: hide it, to come back
+                // at the height it had before.
+                let start = ui.data(|d| d.get_temp::<f32>(start_id));
+                self.preview_share = start.unwrap_or(PREVIEW_SHARE);
+                self.set_show_preview(false);
+            } else {
+                self.save_preview_share();
+            }
+        }
+        if resp.double_clicked() {
+            self.preview_share = PREVIEW_SHARE;
+            self.save_preview_share();
+        }
+    }
+
+    fn save_preview_share(&self) {
+        let Some(file) = preview_height_file() else {
+            return;
+        };
+        let result = std::fs::create_dir_all(file.parent().unwrap_or(&file))
+            .and_then(|()| std::fs::write(&file, format!("{:.4}", self.preview_share)));
+        if let Err(e) = result {
+            eprintln!("couldn't remember the preview's height: {e}");
+        }
+    }
+
+    /// The selected file's name, size and age, and what can be done with it.
+    fn details(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: &Path,
+        full_size: Option<[u32; 2]>,
+        actions: &mut Vec<Action>,
+    ) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -307,7 +444,13 @@ impl Gallery {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 ui.label(RichText::new(name).strong());
-                ui.label(RichText::new(details(&selected, full_size)).weak().small());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(details(selected, full_size)).weak().small());
+                    // The header that shows it is hidden behind the preview.
+                    if self.show_preview {
+                        self.notice_label(ui);
+                    }
+                });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -315,12 +458,12 @@ impl Gallery {
                     .on_hover_text("Move to the Recycle Bin")
                     .clicked()
                 {
-                    actions.push(Action::Delete(selected.clone()));
+                    actions.push(Action::Delete(selected.to_owned()));
                 }
                 if ui.button("Show in folder").clicked() {
-                    actions.push(Action::ShowInFolder(selected.clone()));
+                    actions.push(Action::ShowInFolder(selected.to_owned()));
                 }
-                let links = self.links_with(&selected);
+                let links = self.links_with(selected);
                 if !links.is_empty()
                     && ui
                         .button(copy_links_label(links.len()))
@@ -329,15 +472,15 @@ impl Gallery {
                 {
                     actions.push(Action::CopyLink(links.join("\n")));
                 }
-                if thumbnail::kind(&selected) == Kind::Image
+                if thumbnail::kind(selected) == Kind::Image
                     && ui
                         .button("Pin")
                         .on_hover_text("Pin the image to the screen, on top of other windows")
                         .clicked()
                 {
-                    actions.push(Action::Pin(selected.clone()));
+                    actions.push(Action::Pin(selected.to_owned()));
                 }
-                let copies = match thumbnail::kind(&selected) {
+                let copies = match thumbnail::kind(selected) {
                     Kind::Image => Some("Copy the image to the clipboard"),
                     Kind::Video => Some("Copy the video to the clipboard"),
                     Kind::File => None,
@@ -345,18 +488,20 @@ impl Gallery {
                 if let Some(hover) = copies
                     && ui.button("Copy").on_hover_text(hover).clicked()
                 {
-                    actions.push(Action::Copy(selected.clone()));
+                    actions.push(Action::Copy(selected.to_owned()));
                 }
                 if ui.button("Open").clicked() {
-                    actions.push(Action::Open(selected.clone()));
+                    actions.push(Action::Open(selected.to_owned()));
                 }
             });
         });
         ui.add_space(6.0);
         ui.separator();
+    }
 
-        // Thumbnail grid. The background is registered first so the cards
-        // on top of it keep their own context menu.
+    /// The thumbnail grid. The background is registered first so the cards
+    /// on top of it keep their own context menu.
+    fn grid(&mut self, ui: &mut egui::Ui, selected: &Path, actions: &mut Vec<Action>) {
         let background = ui.interact(
             ui.available_rect_before_wrap(),
             ui.id().with("grid-background"),
@@ -389,7 +534,7 @@ impl Gallery {
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
                         for entry in row {
-                            if let Some(t) = self.card(ui, entry, &selected, actions) {
+                            if let Some(t) = self.card(ui, entry, selected, actions) {
                                 drop_target = Some(t);
                             }
                         }
@@ -397,17 +542,6 @@ impl Gallery {
                 }
             });
         self.finish_drag(ui, drop_target, actions);
-        if std::mem::take(&mut self.clear_requested) {
-            self.clear();
-        }
-        // Let go of the file before it's opened elsewhere or deleted.
-        if let Some(p) = &self.player
-            && actions
-                .iter()
-                .any(|a| matches!(a, Action::Open(x) | Action::Delete(x) if *x == p.path))
-        {
-            self.stop_playback();
-        }
     }
 
     /// The large preview of the selected screenshot. Returns its full size,
@@ -416,16 +550,16 @@ impl Gallery {
         &mut self,
         ui: &mut egui::Ui,
         selected: &Path,
+        height: f32,
         actions: &mut Vec<Action>,
     ) -> Option<[u32; 2]> {
         let is_video = thumbnail::kind(selected) == Kind::Video;
-        let preview_h = (ui.available_height() * 0.55).clamp(160.0, 560.0);
         let (rect, resp) = ui.allocate_exact_size(
-            vec2(ui.available_width(), preview_h),
+            vec2(ui.available_width(), height),
             Sense::click_and_drag(),
         );
         let bg = ui.visuals().extreme_bg_color;
-        ui.painter().rect_filled(rect, 8.0, bg);
+        ui.painter().rect_filled(rect, 0.0, bg);
         let mut full_size = None;
         // The picture to show and its size at full preview quality. While the
         // large preview loads, the grid's thumbnail stands in for it, so the
@@ -533,6 +667,27 @@ impl Gallery {
         }
         if resp.double_clicked() {
             actions.push(Action::Open(selected.to_owned()));
+        }
+        // Hides the preview, from its corner while the pointer's over it. A
+        // child, so the page's layout doesn't move up to it, made every frame
+        // so the ids of the widgets after it stay the same.
+        let button = egui::Rect::from_min_size(
+            rect.right_top() + vec2(-12.0 - 104.0, 12.0),
+            vec2(104.0, 26.0),
+        );
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(button));
+        if ui.rect_contains_pointer(rect)
+            && corner
+                // Drags too, so a drag that starts on it doesn't fall
+                // through to the preview and drag its file out.
+                .add_sized(
+                    button.size(),
+                    egui::Button::new("Hide preview").sense(Sense::click_and_drag()),
+                )
+                .on_hover_text("Hide the large preview, to see more of the grid")
+                .clicked()
+        {
+            self.set_show_preview(false);
         }
         full_size
     }
@@ -923,6 +1078,11 @@ fn preview_hidden_file() -> Option<PathBuf> {
     Some(crate::settings::Settings::config_dir()?.join("recent-preview-hidden"))
 }
 
+/// Holds the large preview's share of the page's height, once it's dragged.
+fn preview_height_file() -> Option<PathBuf> {
+    Some(crate::settings::Settings::config_dir()?.join("recent-preview-height"))
+}
+
 /// Covers a card with *Horizontal* and *Vertical* drop buttons while an
 /// image is dragged over it, and returns the one under the pointer.
 fn drop_zone(ui: &egui::Ui, card: egui::Rect, pointer: egui::Pos2) -> Option<Direction> {
@@ -1258,6 +1418,7 @@ mod tests {
         // The clicks fall where the cards are with the preview showing,
         // whatever the user's own setting is.
         g.show_preview = true;
+        g.preview_share = PREVIEW_SHARE;
         g
     }
 
@@ -1393,6 +1554,27 @@ mod tests {
         screen.save("ctrl-click");
     }
 
+    /// Renders the page with the large preview showing, the pointer over it,
+    /// to `target/recent-page.png`:
+    /// `cargo test recent_page_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn recent_page_preview() {
+        let mut g = test_gallery();
+        let mut screen = crate::preview::Offscreen::new([920, 640], 1.0);
+        let mut ui = |root: &mut egui::Ui| {
+            crate::theme::apply(root.ctx());
+            egui::CentralPanel::default()
+                .frame(egui::Frame::central_panel(root.style()).inner_margin(egui::Margin::ZERO))
+                .show(root, |ui| g.ui(ui, crate::settings::DEFAULT_HOTKEY, &mut Vec::new()));
+        };
+        for _ in 0..30 {
+            screen.run(vec![egui::Event::PointerMoved(pos2(460.0, 150.0))], &mut ui);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        screen.save("recent-page");
+    }
+
     /// Renders the page with nothing in it to `target/recent-empty-preview.png`:
     /// `cargo test empty_state_preview -- --ignored`.
     #[test]
@@ -1405,7 +1587,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::central_panel(root.style())
-                        .inner_margin(egui::Margin::symmetric(20, 16)),
+                        .inner_margin(egui::Margin::ZERO),
                 )
                 .show(root, |ui| g.ui(ui, crate::settings::DEFAULT_HOTKEY, &mut Vec::new()));
         });
