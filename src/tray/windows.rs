@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, HICON, MF_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, MF_POPUP,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SendMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, WM_APP, WM_COPYDATA, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -258,7 +258,15 @@ pub fn signal_running_instance() -> bool {
     // SAFETY: FindWindowW/PostMessageW with a valid class name.
     unsafe {
         let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
-        !hwnd.is_null() && PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) != 0
+        if hwnd.is_null() {
+            return false;
+        }
+        // Started from the icon, this snapr may come to the front, and the
+        // running one may not; hand it over so the window can come up there.
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) != 0
     }
 }
 

@@ -331,7 +331,7 @@ impl MainWindow {
             window.theme(),
             painter.max_texture_side(),
         );
-        window.focus_window();
+        crate::focus::focus(&window);
         Ok(Self {
             window,
             state,
@@ -364,7 +364,7 @@ impl MainWindow {
         }
         self.window.set_visible(true);
         self.window.set_minimized(false);
-        self.window.focus_window();
+        crate::focus::focus(&self.window);
         self.window.request_redraw();
     }
 
