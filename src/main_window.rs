@@ -472,11 +472,15 @@ impl MainWindow {
             // Keep the numbers moving.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
+        // The Recent page runs its preview to the window's edges, so it
+        // pads the rest of itself (see `gallery::PAGE_MARGIN`).
+        let margin = if self.page == Page::Recent {
+            egui::Margin::ZERO
+        } else {
+            egui::Margin::symmetric(20, 16)
+        };
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(20, 16)),
-            )
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| match self.page {
                 Page::Recent => {
                     let mut gallery_actions = Vec::new();
