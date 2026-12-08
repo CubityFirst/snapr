@@ -253,21 +253,29 @@ impl Drop for Tray {
     }
 }
 
-/// If snapr is already running, asks it to show its settings and returns true.
-pub fn signal_running_instance() -> bool {
-    // SAFETY: FindWindowW/PostMessageW with a valid class name.
+/// The running snapr's tray window, having let it come to the front: started
+/// from its icon or Explorer, this snapr may, and the running one may not.
+fn running_instance() -> Option<HWND> {
+    // SAFETY: plain Win32 calls with a valid class name; a stale `hwnd`
+    // leaves `pid` at 0, which AllowSetForegroundWindow isn't given.
     unsafe {
         let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
         if hwnd.is_null() {
-            return false;
+            return None;
         }
-        // Started from the icon, this snapr may come to the front, and the
-        // running one may not; hand it over so the window can come up there.
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        AllowSetForegroundWindow(pid);
-        PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) != 0
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        Some(hwnd)
     }
+}
+
+/// If snapr is already running, asks it to show its settings and returns true.
+pub fn signal_running_instance() -> bool {
+    // SAFETY: PostMessageW to a window handle, which it checks.
+    running_instance().is_some_and(|hwnd| unsafe { PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) } != 0)
 }
 
 /// Hands files to a running snapr to upload. Returns whether one took them.
@@ -281,12 +289,12 @@ pub fn send_files(paths: &[PathBuf]) -> bool {
         cbData: (data.len() * 2) as u32,
         lpData: data.as_ptr() as *mut _,
     };
+    // If it can't upload them, it opens its window to say why.
     // SAFETY: `copy` and its data outlive the call, which returns once the
     // other instance has read them.
-    unsafe {
-        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
-        !hwnd.is_null() && SendMessageW(hwnd, WM_COPYDATA, 0, &raw const copy as LPARAM) != 0
-    }
+    running_instance().is_some_and(|hwnd| unsafe {
+        SendMessageW(hwnd, WM_COPYDATA, 0, &raw const copy as LPARAM) != 0
+    })
 }
 
 /// Asks a running snapr to quit, as from its tray menu. Returns whether one

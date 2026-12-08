@@ -5,11 +5,11 @@ use winit::window::Window;
 /// Brings `window` to the front with the keyboard focus, if it's showing.
 ///
 /// On Windows, winit's `focus_window` first taps a synthetic Left Alt to get
-/// past the foreground lock. Other apps' keyboard hooks can't tell it from a
+/// past the foreground lock. Other apps' keyboard hooks mostly take it for a
 /// real press, so one bound to a lone Alt went off (Hex starts dictating).
 /// snapr doesn't need it: Windows already lets it come to the front after a
 /// click on its tray icon or its hotkey, and a second snapr passes its own
-/// say on (`tray::signal_running_instance`).
+/// say on (`tray::running_instance`).
 pub fn focus(window: &Window) {
     #[cfg(windows)]
     {
