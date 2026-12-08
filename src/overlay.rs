@@ -674,8 +674,7 @@ fn bind_group(
 
 /// Stops a lone Alt press from putting the overlay into the Windows menu
 /// mode, which captures the mouse (no hover, no cursor changes) until the
-/// next click. winit taps Alt itself when it takes focus, and the hotkey's
-/// own Alt can be released over the overlay.
+/// next click. The hotkey's own Alt can be released over the overlay.
 #[cfg(windows)]
 fn suppress_alt_menu(window: &Window) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

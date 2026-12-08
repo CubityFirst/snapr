@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, HICON, MF_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, MF_POPUP,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SendMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, WM_APP, WM_COPYDATA, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -253,13 +253,29 @@ impl Drop for Tray {
     }
 }
 
-/// If snapr is already running, asks it to show its settings and returns true.
-pub fn signal_running_instance() -> bool {
-    // SAFETY: FindWindowW/PostMessageW with a valid class name.
+/// The running snapr's tray window, having let it come to the front: started
+/// from its icon or Explorer, this snapr may, and the running one may not.
+fn running_instance() -> Option<HWND> {
+    // SAFETY: plain Win32 calls with a valid class name; a stale `hwnd`
+    // leaves `pid` at 0, which AllowSetForegroundWindow isn't given.
     unsafe {
         let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
-        !hwnd.is_null() && PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) != 0
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        Some(hwnd)
     }
+}
+
+/// If snapr is already running, asks it to show its settings and returns true.
+pub fn signal_running_instance() -> bool {
+    // SAFETY: PostMessageW to a window handle, which it checks.
+    running_instance().is_some_and(|hwnd| unsafe { PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) } != 0)
 }
 
 /// Hands files to a running snapr to upload. Returns whether one took them.
@@ -273,12 +289,12 @@ pub fn send_files(paths: &[PathBuf]) -> bool {
         cbData: (data.len() * 2) as u32,
         lpData: data.as_ptr() as *mut _,
     };
+    // If it can't upload them, it opens its window to say why.
     // SAFETY: `copy` and its data outlive the call, which returns once the
     // other instance has read them.
-    unsafe {
-        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
-        !hwnd.is_null() && SendMessageW(hwnd, WM_COPYDATA, 0, &raw const copy as LPARAM) != 0
-    }
+    running_instance().is_some_and(|hwnd| unsafe {
+        SendMessageW(hwnd, WM_COPYDATA, 0, &raw const copy as LPARAM) != 0
+    })
 }
 
 /// Asks a running snapr to quit, as from its tray menu. Returns whether one

@@ -300,7 +300,7 @@ impl Session {
             .focus_target()
             .and_then(|id| session.overlays.get(&id))
         {
-            o.window.focus_window();
+            crate::focus::focus(&o.window);
         }
         Ok(session)
     }
@@ -332,7 +332,7 @@ impl Session {
         for (id, o) in &mut self.overlays {
             o.request_redraw();
             if Some(*id) == target {
-                o.window.focus_window();
+                crate::focus::focus(&o.window);
             }
         }
     }

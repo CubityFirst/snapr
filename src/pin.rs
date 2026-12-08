@@ -247,7 +247,7 @@ impl Pin {
         // Paint before showing it, so it doesn't flash white.
         pin.paint();
         pin.window.set_visible(true);
-        pin.window.focus_window();
+        crate::focus::focus(&pin.window);
         Ok(pin)
     }
 

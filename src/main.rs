@@ -23,6 +23,7 @@ mod dxgi;
 mod encode;
 #[cfg(windows)]
 mod explorer_menu;
+mod focus;
 mod fonts;
 mod gallery;
 mod gpu;
