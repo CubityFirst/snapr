@@ -194,10 +194,12 @@ impl Session {
         }
     }
 
+    /// A capture of every monitor. `gpu` is asked for the device once the
+    /// screen's been grabbed.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn new<'g>(
         event_loop: &ActiveEventLoop,
-        gpu: &Gpu,
+        gpu: impl FnOnce() -> Result<&'g Gpu, String>,
         annotate: bool,
         overlay_fps: u32,
         crosshair_info: CrosshairInfo,
@@ -235,6 +237,8 @@ impl Session {
             Ok(_) => return Err("no monitors found".into()),
             Err(e) => return Err(capture::failure(e)),
         };
+        // Only now: a device let go of in the tray is opened again meanwhile.
+        let gpu = gpu()?;
         let mut overlays = HashMap::new();
         for shot in shots {
             #[cfg(target_os = "macos")]
