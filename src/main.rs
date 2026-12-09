@@ -76,6 +76,7 @@ mod touch;
 mod tools;
 mod transfer;
 mod tray;
+mod trim;
 mod update;
 mod upload;
 #[cfg(target_os = "linux")]
@@ -284,6 +285,12 @@ struct App {
     /// How many windows of each kind drawn on the GPU were open when last
     /// counted, to notice one closing (see `free_gpu_of_closed_windows`).
     gpu_windows: [usize; 5],
+    /// Whether snapr was idle when last checked (see `idle`).
+    was_idle: bool,
+    /// When to trim snapr's memory (see `trim`): a while after it last
+    /// became idle, if it still is. `None` once trimmed, until it's next
+    /// busy and idle again.
+    trim_at: Option<Instant>,
     /// The latest upload's screenshot and link, for a preview that's still
     /// being decoded when the upload finishes.
     last_upload: Option<(PathBuf, String)>,
@@ -1539,6 +1546,41 @@ impl App {
         self.gpu_windows = open;
     }
 
+    /// Nothing open or on its way, and nothing uploading: snapr is just
+    /// waiting in the tray for the hotkey.
+    fn idle(&self) -> bool {
+        !self.once
+            && self.sessions.is_empty()
+            && self.pins.is_empty()
+            && self.toast.is_none()
+            && self.main_window.is_none()
+            && self.recording.is_none()
+            && self.capture_at.is_none()
+            && self.record_at.is_none()
+            && self.toast_after_upload.is_empty()
+            && self.output.transfers().lock().unwrap().is_empty()
+    }
+
+    /// Trims snapr's memory once it's been idle for `trim::AFTER`; returns
+    /// when to wake to do so.
+    fn trim_when_idle(&mut self, now: Instant) -> Option<Instant> {
+        let idle = self.idle();
+        if !idle {
+            self.trim_at = None;
+        } else if !self.was_idle {
+            self.trim_at = Some(now + trim::AFTER);
+        }
+        self.was_idle = idle;
+        match self.trim_at {
+            Some(t) if t <= now => {
+                self.trim_at = None;
+                trim::trim();
+                None
+            }
+            at => at,
+        }
+    }
+
     fn pin_event(&mut self, index: usize, event: WindowEvent) {
         match self.pins[index].on_event(&event) {
             None => {}
@@ -1975,6 +2017,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Last, after the toast may have timed out above.
         self.free_gpu_of_closed_windows();
+        if let Some(t) = self.trim_when_idle(now) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -2535,6 +2580,8 @@ fn main() {
         toast: None,
         pins: Vec::new(),
         gpu_windows: [0; 5],
+        was_idle: false,
+        trim_at: None,
         last_upload: None,
         toast_after_upload: HashMap::new(),
         redact_image: None,
