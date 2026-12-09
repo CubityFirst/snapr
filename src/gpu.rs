@@ -298,10 +298,13 @@ impl Held {
         }
     }
 
-    /// Why there's no device, if there never was one.
+    /// Why there's no device, if there never was one, or opening it again
+    /// failed too recently to try again.
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::Failed(e) => Some(e),
+            #[cfg(windows)]
+            Self::Lost(e, at) if at.elapsed() < RETRY_AFTER => Some(e),
             _ => None,
         }
     }

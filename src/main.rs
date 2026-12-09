@@ -2027,6 +2027,12 @@ impl ApplicationHandler<UserEvent> for App {
                     number: self.settings.tray_percentage,
                 });
             if progress != self.tray_progress {
+                // An upload that's just finished counts as an event, so the
+                // GPU isn't let go of before what it finished with arrives.
+                if progress.is_none() {
+                    self.last_event = now;
+                    self.trimmed = false;
+                }
                 self.tray_progress = progress;
                 tray.set_progress(progress);
             }
