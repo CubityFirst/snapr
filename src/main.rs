@@ -2328,10 +2328,15 @@ fn main() {
     {
         settings.start_with_windows = autostart::enabled();
     }
+    // Each of these is shared by every copy of snapr, so a copy with its own
+    // `SNAPR_CONFIG_DIR` (a second instance, a test run) leaves them with the
+    // one they point at; turning one on in its settings still takes it over.
+    #[cfg(any(windows, target_os = "linux"))]
+    let repoint = !once && !Settings::own_config_dir();
     // Point it at this file again, in case snapr was moved.
     #[cfg(any(windows, target_os = "linux"))]
     if settings.start_with_windows
-        && !once
+        && repoint
         && let Err(e) = autostart::refresh()
     {
         eprintln!("{e}");
@@ -2339,7 +2344,7 @@ fn main() {
     // Development builds would point it at themselves.
     #[cfg(windows)]
     if settings.start_menu
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = shortcut::refresh(Shortcut::StartMenu)
     {
@@ -2352,7 +2357,7 @@ fn main() {
     }
     #[cfg(windows)]
     if settings.desktop_shortcut
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = shortcut::refresh(Shortcut::Desktop)
     {
@@ -2360,7 +2365,7 @@ fn main() {
     }
     #[cfg(windows)]
     if settings.explorer_menu
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = explorer_menu::refresh()
     {
@@ -2368,7 +2373,7 @@ fn main() {
     }
     // Listed in Settings > Apps, to uninstall it from there.
     #[cfg(windows)]
-    if !once && let Err(e) = install::register() {
+    if repoint && let Err(e) = install::register() {
         eprintln!("{e}");
     }
     // Before the GPU's set up, which is when NVIDIA's overlay gets in.
