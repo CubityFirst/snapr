@@ -59,17 +59,38 @@ impl Gpu {
                 Some((instance, adapter))
             })
             .ok_or("no usable graphics adapter")?;
+        let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("snapr"),
             // Allow textures as large as the hardware does, for very wide monitors.
-            required_limits: adapter.limits(),
+            required_limits: wgpu::Limits {
+                // DX12 sets aside a slot in GPU memory up front for every
+                // texture and buffer that bind groups can hold at once, kept
+                // as long as the device is: wgpu's 1,000,000 (in
+                // `Limits::default()` too) cost 30 MB of GPU memory and 30 MB
+                // committed on NVIDIA. snapr holds a few hundred at most (two
+                // per egui texture, such as a gallery thumbnail, and a few
+                // per overlay), so this leaves plenty of room. Running out
+                // would panic, as nothing handles wgpu's errors, so it'd take
+                // tens of thousands of textures leaking. Other backends
+                // ignore it.
+                max_non_sampler_bindings: limits.max_non_sampler_bindings.min(65_536),
+                ..limits
+            },
             // wgpu's default (`Performance`) sets aside large blocks of
             // memory up front to allocate from quickly, held for as long as
             // the device is, so all the time snapr sits in the tray: on
             // NVIDIA 265 MB of GPU memory and 308 MB committed, against 86
             // and 130 MB with smaller blocks. A capture or window allocates
             // only a few textures, which smaller blocks don't slow down.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            // These are `MemoryUsage`'s, but starting at 4 MB rather than 8:
+            // the first block, which holds what wgpu and snapr keep (a few
+            // small buffers and textures), stays for good, so this saves
+            // 4 MB of GPU memory and 4 MB committed. A screenshot is larger
+            // than a block and gets its own either way.
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 << 20..64 << 20,
+            },
             ..Default::default()
         }))
         .map_err(|e| format!("failed to open graphics device: {e}"))?;
