@@ -1,5 +1,6 @@
 //! Shared wgpu device, used by both the capture overlays and the settings
-//! window (through egui-wgpu).
+//! window (through egui-wgpu). On Windows it's let go of while snapr sits
+//! in the tray (see `Held`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,6 +23,15 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Result<Self, String> {
+        let (instance, adapter) = Self::adapter()?;
+        Self::on(instance, adapter)
+    }
+
+    /// The graphics card to draw on. Nearly all the time `new` takes: wgpu
+    /// opens a Direct3D device on every adapter to compare them, 130 ms or
+    /// more each (400-700 ms with an NVIDIA card and AMD graphics built into
+    /// the CPU, where the NVIDIA card is listed twice).
+    fn adapter() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
         // One backend at a time: with all of them enabled, wgpu loads every
         // vendor's Vulkan, DX12 and OpenGL drivers just to pick one (100+ MB).
         // DX12 first on Windows, presenting through DirectComposition: a
@@ -34,7 +44,7 @@ impl Gpu {
         } else {
             [wgpu::Backends::PRIMARY, wgpu::Backends::GL]
         };
-        let (instance, adapter) = preferred
+        preferred
             .into_iter()
             .find_map(|backends| {
                 let defaults = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -58,11 +68,43 @@ impl Gpu {
                 .ok()?;
                 Some((instance, adapter))
             })
-            .ok_or("no usable graphics adapter")?;
+            .ok_or_else(|| "no usable graphics adapter".into())
+    }
+
+    /// Opens a device on `adapter` (50-90 ms).
+    fn on(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, String> {
+        let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("snapr"),
             // Allow textures as large as the hardware does, for very wide monitors.
-            required_limits: adapter.limits(),
+            required_limits: wgpu::Limits {
+                // DX12 sets aside a slot in GPU memory up front for every
+                // texture and buffer that bind groups can hold at once, kept
+                // as long as the device is: wgpu's 1,000,000 (in
+                // `Limits::default()` too) cost 30 MB of GPU memory and 30 MB
+                // committed on NVIDIA. snapr holds a few hundred at most (two
+                // per egui texture, such as a gallery thumbnail, and a few
+                // per overlay), so this leaves plenty of room. Running out
+                // would panic, as nothing handles wgpu's errors, so it'd take
+                // tens of thousands of textures leaking. Other backends
+                // ignore it.
+                max_non_sampler_bindings: limits.max_non_sampler_bindings.min(65_536),
+                ..limits
+            },
+            // wgpu's default (`Performance`) sets aside large blocks of
+            // memory up front to allocate from quickly, held for as long as
+            // the device is, so all the time snapr sits in the tray: on
+            // NVIDIA 265 MB of GPU memory and 308 MB committed, against 86
+            // and 130 MB with smaller blocks. A capture or window allocates
+            // only a few textures, which smaller blocks don't slow down.
+            // These are `MemoryUsage`'s, but starting at 4 MB rather than 8:
+            // the first block, which holds what wgpu and snapr keep (a few
+            // small buffers and textures), stays for good, so this saves
+            // 4 MB of GPU memory and 4 MB committed. A screenshot is larger
+            // than a block and gets its own either way.
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 << 20..64 << 20,
+            },
             ..Default::default()
         }))
         .map_err(|e| format!("failed to open graphics device: {e}"))?;
@@ -200,4 +242,195 @@ impl Gpu {
             queue: self.queue.clone(),
         })
     }
+}
+
+/// The shared device, which on Windows is let go of while snapr sits in the
+/// tray and opened again when something needs it.
+pub enum Held {
+    Open(Gpu),
+    /// Let go of (see `release`).
+    #[cfg(windows)]
+    Released(Option<Kept>),
+    /// Opening it again failed, at this time. It's tried again from scratch,
+    /// but not straight away: an error opens the main window, which would
+    /// otherwise spend as long failing a second time.
+    #[cfg(windows)]
+    Lost(String, std::time::Instant),
+    /// Being opened again on another thread, while a capture grabs the
+    /// screen.
+    #[cfg(windows)]
+    Opening(std::thread::JoinHandle<Result<Gpu, String>>),
+    /// It couldn't be set up when snapr started.
+    Failed(String),
+}
+
+/// How long after opening the device again failed to try again.
+#[cfg(windows)]
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What's kept of the device while it's let go of.
+#[cfg(windows)]
+pub struct Kept {
+    /// Finding the adapter again is most of what setting up takes (see
+    /// `Gpu::adapter`), far too long to add to a capture. The Direct3D
+    /// device wgpu opened on it to look at it stays open with it: on NVIDIA
+    /// 12 + 13 MB of GPU memory and about 65 MB committed.
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    /// The surface formats the overlays drew in, to have their pipelines
+    /// ready again.
+    formats: Vec<wgpu::TextureFormat>,
+}
+
+impl Held {
+    pub fn new() -> Self {
+        match Gpu::new() {
+            Ok(gpu) => Self::Open(gpu),
+            Err(e) => Self::Failed(e),
+        }
+    }
+
+    /// The device, if it's open: windows that draw on it keep it so.
+    pub fn get(&self) -> Option<&Gpu> {
+        match self {
+            Self::Open(gpu) => Some(gpu),
+            _ => None,
+        }
+    }
+
+    /// Why there's no device, if there never was one, or opening it again
+    /// failed too recently to try again.
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(e) => Some(e),
+            #[cfg(windows)]
+            Self::Lost(e, at) if at.elapsed() < RETRY_AFTER => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The device, opened again first if it was let go of.
+    pub fn open(&mut self) -> Result<&Gpu, String> {
+        #[cfg(windows)]
+        {
+            if let Self::Lost(_, at) = self
+                && at.elapsed() >= RETRY_AFTER
+            {
+                *self = Self::Released(None);
+            }
+            if matches!(self, Self::Released(_) | Self::Opening(_)) {
+                let opened = match std::mem::replace(self, Self::Released(None)) {
+                    Self::Opening(thread) => thread
+                        .join()
+                        .unwrap_or_else(|_| Err("failed to open graphics device".into())),
+                    Self::Released(kept) => reopen(kept),
+                    _ => unreachable!("checked above"),
+                };
+                *self = match opened {
+                    Ok(gpu) => Self::Open(gpu),
+                    Err(e) => Self::Lost(e, std::time::Instant::now()),
+                };
+            }
+        }
+        match self {
+            Self::Open(gpu) => Ok(gpu),
+            Self::Failed(e) => Err(e.clone()),
+            #[cfg(windows)]
+            Self::Lost(e, _) => Err(e.clone()),
+            #[cfg(windows)]
+            Self::Released(_) | Self::Opening(_) => unreachable!("opened above"),
+        }
+    }
+
+    /// Starts opening the device again on another thread if it was let go
+    /// of, for `open` to take up. A capture does this first thing, so it's
+    /// done by the time the screen is grabbed (about 100 ms at 4K) and the
+    /// capture comes up as quickly as ever.
+    #[cfg(windows)]
+    pub fn open_soon(&mut self) {
+        if let Self::Lost(_, at) = self
+            && at.elapsed() >= RETRY_AFTER
+        {
+            *self = Self::Released(None);
+        }
+        if let Self::Released(kept) = self {
+            let kept = kept.take();
+            // Else `open` starts from scratch.
+            if let Ok(thread) = std::thread::Builder::new()
+                .name("open-gpu".into())
+                .spawn(move || reopen(kept))
+            {
+                *self = Self::Opening(thread);
+            }
+        }
+    }
+
+    /// Whether there's a device, or one's being opened.
+    #[cfg(windows)]
+    pub fn has_device(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::Opening(_))
+    }
+
+    /// Lets go of the device and what it holds, most of snapr's memory while
+    /// it waits in the tray: on NVIDIA, GPU memory goes from 57 + 29 MB to
+    /// 12 + 13, and committed from 140 MB to 80 (the driver hands it back
+    /// over a few seconds). Only once no window draws on it.
+    #[cfg(windows)]
+    pub fn release(&mut self) {
+        // Opened for a capture that then failed, and never taken up.
+        if matches!(self, Self::Opening(_)) {
+            let _ = self.open();
+        }
+        if !matches!(self, Self::Open(_)) {
+            return;
+        }
+        let Self::Open(gpu) = std::mem::replace(self, Self::Released(None)) else {
+            unreachable!("checked above");
+        };
+        *self = Self::Released(Some(Kept {
+            instance: gpu.instance.clone(),
+            adapter: gpu.adapter.clone(),
+            formats: gpu.pipelines.borrow().keys().copied().collect(),
+        }));
+        drop(gpu);
+        compact_heap();
+    }
+}
+
+/// Opens the device again on the kept adapter, with what a capture's
+/// overlays need ready.
+#[cfg(windows)]
+fn reopen(kept: Option<Kept>) -> Result<Gpu, String> {
+    let Some(Kept {
+        instance,
+        adapter,
+        formats,
+    }) = kept
+    else {
+        return Gpu::new();
+    };
+    // A device lost to a driver update or a reset takes the adapter's with
+    // it: then start from scratch.
+    let gpu = Gpu::on(instance, adapter).or_else(|_| Gpu::new())?;
+    for format in formats {
+        gpu.overlay_pipeline(format);
+        // The driver compiles egui's shaders the first time a device is
+        // asked for them (10-20 ms), then keeps them: here rather than
+        // while the overlay waits to come up.
+        drop(egui_wgpu::Renderer::new(&gpu.device, format, Default::default()));
+    }
+    Ok(gpu)
+}
+
+/// Hands back to Windows the memory the device's driver freed: the process
+/// heap otherwise keeps it committed, in case it's wanted again. Only that
+/// one, which is always there and locks itself: compacting a heap a driver
+/// or library made for itself could race its own threads or its being
+/// destroyed.
+#[cfg(windows)]
+fn compact_heap() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    // SAFETY: the process heap lasts as long as the process, and is
+    // serialized.
+    unsafe { HeapCompact(GetProcessHeap(), 0) };
 }

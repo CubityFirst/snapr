@@ -76,6 +76,7 @@ mod touch;
 mod tools;
 mod transfer;
 mod tray;
+mod trim;
 mod update;
 mod upload;
 #[cfg(target_os = "linux")]
@@ -95,7 +96,6 @@ use winit::window::WindowId;
 
 use crate::annotate::{RedactImage, Style, Tool};
 use crate::gallery::Gallery;
-use crate::gpu::Gpu;
 use crate::hotkey::GlobalHotkey;
 use crate::main_window::{Action, MainWindow, Page};
 use crate::output::Output;
@@ -244,7 +244,7 @@ struct App {
     once_record: bool,
     /// `--monitor`: that capture is this, taken straight away.
     once_grab: Option<capture::Target>,
-    gpu: Result<Gpu, String>,
+    gpu: gpu::Held,
     hotkeys: Option<Hotkeys>,
     record_hotkeys: Option<Hotkeys>,
     /// The tools' hotkeys (none with `--once`).
@@ -284,6 +284,13 @@ struct App {
     /// How many windows of each kind drawn on the GPU were open when last
     /// counted, to notice one closing (see `free_gpu_of_closed_windows`).
     gpu_windows: [usize; 5],
+    /// When snapr last handled an event. Its memory is trimmed and its GPU
+    /// device let go of a while after this, if it's `idle` by then: work
+    /// that goes on with no window open (an update downloading, a recording
+    /// being finished, a capture saved without a preview) ends with one.
+    last_event: Instant,
+    /// Trimmed since `last_event`.
+    trimmed: bool,
     /// The latest upload's screenshot and link, for a preview that's still
     /// being decoded when the upload finishes.
     last_upload: Option<(PathBuf, String)>,
@@ -399,7 +406,7 @@ impl App {
             Action::TogglePause => {
                 let paused = !active.ui.as_ref().is_some_and(|u| u.paused());
                 active.recording.set_paused(paused);
-                if let (Some(ui), Ok(gpu)) = (&mut active.ui, &self.gpu) {
+                if let (Some(ui), Some(gpu)) = (&mut active.ui, self.gpu.get()) {
                     ui.set_paused(gpu, paused);
                 }
             }
@@ -485,7 +492,7 @@ impl App {
             done,
         ) {
             Ok(recording) => {
-                let ui = match &self.gpu {
+                let ui = match self.gpu.open() {
                     Ok(gpu) => {
                         #[cfg(target_os = "linux")]
                         let send_x11 = {
@@ -504,7 +511,10 @@ impl App {
                         .inspect_err(|e| eprintln!("recording border: {e}"))
                         .ok()
                     }
-                    Err(_) => None,
+                    Err(e) => {
+                        eprintln!("recording border: {e}");
+                        None
+                    }
                 };
                 self.recording = Some(ActiveRecording {
                     id,
@@ -617,12 +627,19 @@ impl App {
         if self.close_toast_first(Start::Pick(purpose)) {
             return;
         }
-        let gpu = match &self.gpu {
-            Ok(g) => g,
-            Err(e) => {
-                self.report(event_loop, e.clone(), true);
-                return self.quit_if_once_done(event_loop);
-            }
+        if let Some(e) = self.gpu.error() {
+            self.report(event_loop, e.to_string(), true);
+            return self.quit_if_once_done(event_loop);
+        }
+        // Opened again while the screen's grabbed, if it was let go of.
+        #[cfg(windows)]
+        self.gpu.open_soon();
+        let held = &mut self.gpu;
+        let gpu = move || {
+            // Moved out of the closure, so the device lent is the session's
+            // to keep while it's set up.
+            let held = held;
+            held.open()
         };
         if let Some(family) = self.font_pending.take() {
             self.style.text.font = fonts::find(&family);
@@ -673,6 +690,25 @@ impl App {
         }
     }
 
+    /// Lets go of the GPU device once snapr has sat in the tray a while
+    /// with nothing on the screen (see `gpu::Held::release`); the next
+    /// capture or window opens it again. When to check again, if it's to go.
+    #[cfg(windows)]
+    fn release_gpu_when_idle(&mut self, now: Instant) -> Option<Instant> {
+        if !(self.gpu.has_device() && self.idle()) {
+            return None;
+        }
+        let at = self.last_event + RELEASE_GPU_AFTER;
+        if now < at {
+            return Some(at);
+        }
+        self.gpu.release();
+        // What letting go touched.
+        trim::trim();
+        self.trimmed = true;
+        None
+    }
+
     /// The image redaction tool's picture, if one is set and can be read.
     fn load_redact_image(&mut self) -> Option<RedactImage> {
         let path = PathBuf::from(self.settings.redact_image.trim());
@@ -714,7 +750,7 @@ impl App {
             // So a compositor animating the overlays closing doesn't put
             // them at the start of the recording.
             #[cfg(target_os = "linux")]
-            if let (Outcome::Record(_), Ok(gpu)) = (&outcome, &self.gpu) {
+            if let (Outcome::Record(_), Some(gpu)) = (&outcome, self.gpu.get()) {
                 session.clear(gpu);
             }
             self.style = session.style;
@@ -793,7 +829,7 @@ impl App {
         if let Some(w) = &mut self.main_window {
             return w.show_page(page);
         }
-        let gpu = match &self.gpu {
+        let gpu = match self.gpu.open() {
             Ok(g) => g,
             Err(e) => return eprintln!("can't open the window: {e}"),
         };
@@ -1433,7 +1469,10 @@ impl App {
         path: PathBuf,
         image: Option<egui::ColorImage>,
     ) {
-        let Ok(gpu) = &self.gpu else { return };
+        let gpu = match self.gpu.open() {
+            Ok(gpu) => gpu,
+            Err(e) => return eprintln!("preview: {e}"),
+        };
         let link = self
             .last_upload
             .as_ref()
@@ -1492,9 +1531,9 @@ impl App {
 
     /// Pins an image to the screen, on top of everything.
     fn pin(&mut self, event_loop: &ActiveEventLoop, image: image::RgbaImage, place: Place) {
-        let gpu = match &self.gpu {
+        let gpu = match self.gpu.open() {
             Ok(g) => g,
-            Err(e) => return self.report(event_loop, e.clone(), true),
+            Err(e) => return self.report(event_loop, e, true),
         };
         match Pin::open(event_loop, gpu, image, place) {
             Ok(pin) => {
@@ -1532,11 +1571,48 @@ impl App {
             usize::from(self.recording.as_ref().is_some_and(|r| r.ui.is_some())),
         ];
         if open.iter().zip(self.gpu_windows).any(|(&now, was)| now < was)
-            && let Ok(gpu) = &self.gpu
+            && let Some(gpu) = self.gpu.get()
         {
             gpu.free_unused();
         }
         self.gpu_windows = open;
+    }
+
+    /// Nothing open or on its way, and nothing uploading: snapr is just
+    /// waiting in the tray for the hotkey.
+    fn idle(&self) -> bool {
+        !self.once
+            && self.sessions.is_empty()
+            && self.pins.is_empty()
+            && self.toast.is_none()
+            && self.main_window.is_none()
+            && self.recording.is_none()
+            && self.capture_at.is_none()
+            && self.record_at.is_none()
+            && self.toast_after_upload.is_empty()
+            && self.output.transfers().lock().unwrap().is_empty()
+    }
+
+    /// Something happened: put off trimming and letting go of the GPU.
+    fn note_event(&mut self) {
+        self.last_event = Instant::now();
+        self.trimmed = false;
+    }
+
+    /// Trims snapr's memory once it's idle and nothing has happened for
+    /// `trim::AFTER`; returns when to wake to do so.
+    fn trim_when_idle(&mut self, now: Instant) -> Option<Instant> {
+        // Not even woken for it where there's nothing to trim.
+        if !trim::WORKS || self.trimmed || !self.idle() {
+            return None;
+        }
+        let at = self.last_event + trim::AFTER;
+        if now < at {
+            return Some(at);
+        }
+        trim::trim();
+        self.trimmed = true;
+        None
     }
 
     fn pin_event(&mut self, index: usize, event: WindowEvent) {
@@ -1647,6 +1723,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        self.note_event();
         match event {
             UserEvent::Hotkey | UserEvent::Tray(TrayAction::Capture) => {
                 self.start_capture(event_loop)
@@ -1917,8 +1994,8 @@ impl ApplicationHandler<UserEvent> for App {
         {
             // Red until the encoder has started, then green.
             if !ui.live() {
-                match &self.gpu {
-                    Ok(gpu) if active.recording.live() => ui.set_live(gpu),
+                match self.gpu.get() {
+                    Some(gpu) if active.recording.live() => ui.set_live(gpu),
                     _ => {
                         let t = now + Duration::from_millis(30);
                         wake = Some(wake.map_or(t, |w| w.min(t)));
@@ -1950,6 +2027,12 @@ impl ApplicationHandler<UserEvent> for App {
                     number: self.settings.tray_percentage,
                 });
             if progress != self.tray_progress {
+                // An upload that's just finished counts as an event, so the
+                // GPU isn't let go of before what it finished with arrives.
+                if progress.is_none() {
+                    self.last_event = now;
+                    self.trimmed = false;
+                }
                 self.tray_progress = progress;
                 tray.set_progress(progress);
             }
@@ -1975,10 +2058,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Last, after the toast may have timed out above.
         self.free_gpu_of_closed_windows();
+        #[cfg(windows)]
+        if let Some(t) = self.release_gpu_when_idle(now) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        if let Some(t) = self.trim_when_idle(now) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.note_event();
         if self
             .main_window
             .as_ref()
@@ -1992,7 +2083,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(index) = self.pins.iter().position(|p| p.window.id() == id) {
             return self.pin_event(index, event);
         }
-        let Ok(gpu) = &self.gpu else { return };
+        let Some(gpu) = self.gpu.get() else { return };
         if let Some(ui) = self.recording.as_mut().and_then(|r| r.ui.as_mut())
             && ui.owns(id)
         {
@@ -2093,6 +2184,14 @@ fn tray_hotkey(spec: &str) -> Option<&str> {
 
 /// How many captures can be stacked by pressing the hotkey during a capture.
 const MAX_NESTED_CAPTURES: usize = 4;
+
+/// How long snapr sits in the tray with nothing on the screen before it
+/// lets go of the GPU device. The capture after that comes up as quickly
+/// (its device opens while the screen's grabbed), but for the first since
+/// snapr started, about 20 ms later, and windows other than captures (the
+/// settings, a pin) about 100 ms later.
+#[cfg(windows)]
+const RELEASE_GPU_AFTER: Duration = Duration::from_secs(3 * 60);
 
 const HELP: &str = "snapr - region screenshot tool
 
@@ -2328,10 +2427,15 @@ fn main() {
     {
         settings.start_with_windows = autostart::enabled();
     }
+    // Each of these is shared by every copy of snapr, so a copy with its own
+    // `SNAPR_CONFIG_DIR` (a second instance, a test run) leaves them with the
+    // one they point at; turning one on in its settings still takes it over.
+    #[cfg(any(windows, target_os = "linux"))]
+    let repoint = !once && !Settings::own_config_dir();
     // Point it at this file again, in case snapr was moved.
     #[cfg(any(windows, target_os = "linux"))]
     if settings.start_with_windows
-        && !once
+        && repoint
         && let Err(e) = autostart::refresh()
     {
         eprintln!("{e}");
@@ -2339,7 +2443,7 @@ fn main() {
     // Development builds would point it at themselves.
     #[cfg(windows)]
     if settings.start_menu
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = shortcut::refresh(Shortcut::StartMenu)
     {
@@ -2352,7 +2456,7 @@ fn main() {
     }
     #[cfg(windows)]
     if settings.desktop_shortcut
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = shortcut::refresh(Shortcut::Desktop)
     {
@@ -2360,7 +2464,7 @@ fn main() {
     }
     #[cfg(windows)]
     if settings.explorer_menu
-        && !once
+        && repoint
         && !cfg!(debug_assertions)
         && let Err(e) = explorer_menu::refresh()
     {
@@ -2368,7 +2472,7 @@ fn main() {
     }
     // Listed in Settings > Apps, to uninstall it from there.
     #[cfg(windows)]
-    if !once && let Err(e) = install::register() {
+    if repoint && let Err(e) = install::register() {
         eprintln!("{e}");
     }
     // Before the GPU's set up, which is when NVIDIA's overlay gets in.
@@ -2494,9 +2598,9 @@ fn main() {
         }),
     );
 
-    let gpu = Gpu::new();
-    if let Err(e) = &gpu {
-        status = Some((e.clone(), true));
+    let gpu = gpu::Held::new();
+    if let Some(e) = gpu.error() {
+        status = Some((e.to_string(), true));
     }
 
     if let Some((msg, true)) = &status {
@@ -2530,6 +2634,8 @@ fn main() {
         toast: None,
         pins: Vec::new(),
         gpu_windows: [0; 5],
+        last_event: Instant::now(),
+        trimmed: false,
         last_upload: None,
         toast_after_upload: HashMap::new(),
         redact_image: None,

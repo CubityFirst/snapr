@@ -567,6 +567,12 @@ impl Settings {
         Some(dirs::config_dir()?.join("snapr"))
     }
 
+    /// Whether `SNAPR_CONFIG_DIR` gives this copy a config folder of its own.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn own_config_dir() -> bool {
+        std::env::var_os("SNAPR_CONFIG_DIR").is_some()
+    }
+
     fn path() -> Option<PathBuf> {
         Some(Self::config_dir()?.join("config.toml"))
     }
