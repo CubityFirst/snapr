@@ -91,10 +91,13 @@ pub fn ui(ui: &mut egui::Ui, stats: &Stats) {
         .show(ui, |ui| {
             // Clear of the floating scroll bar, which would sit over the cards' right edges.
             ui.set_max_width(ui.available_width() - 12.0);
-            if stats.captures.total.total() == 0 {
+            // No captures yet: what the page will show, the calendar to fill,
+            // and the tools if they've been used already.
+            if stats.captures.total.total() == 0 && stats.daily.values().all(|t| t.total() == 0) {
+                let tools = stats.qr_scans + stats.qr_codes + stats.colors_picked + stats.pins > 0;
                 card(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.label(RichText::new("Nothing counted yet").size(18.0).strong());
+                    ui.label(RichText::new(if tools { "No captures yet" } else { "Nothing counted yet" }).size(18.0).strong());
                     ui.label(RichText::new(
                         "Take a screenshot or a recording and it's counted here: which days you capture on, \
                          at what time of day, and how often you use the tools.",
@@ -102,6 +105,10 @@ pub fn ui(ui: &mut egui::Ui, stats: &Stats) {
                 });
                 ui.add_space(20.0);
                 calendar_ui(ui, &stats.daily, today);
+                if tools {
+                    ui.add_space(20.0);
+                    tools_ui(ui, stats);
+                }
                 return;
             }
             summary_ui(ui, &stats.captures.total, days);
@@ -237,13 +244,23 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
         (Color32::from_rgb(0x1a, 0x7f, 0x4f), Color32::from_rgb(0xc8, 0x32, 0x3b))
     };
     let weak = |s: String| RichText::new(s).size(11.0).weak();
-    let today_notes = match (h.today.total(), h.today.recordings) {
-        (0, _) => vec![vec![weak("nothing yet".into())]],
-        (_, 0) => vec![vec![weak("screenshots only".into())]],
-        (n, r) => vec![
-            vec![weak(format!("{}, {}", plural(n - r, "screenshot"), plural(r, "recording")))],
-            vec![weak(format!("incl. {}", plural(r, "recording")))],
-        ],
+    // What today's count is made of: one kind, or each kind there's any of.
+    let kinds: Vec<(u64, &str)> = parts(&h.today)
+        .into_iter()
+        .zip(["screenshot", "recording", "other file"])
+        .filter(|&(n, _)| n > 0)
+        .collect();
+    let today_notes = match kinds[..] {
+        [] => vec![vec![weak("nothing yet".into())]],
+        [(_, unit)] => vec![vec![weak(format!("{unit}s only"))]],
+        _ => {
+            let all = kinds.iter().map(|&(n, unit)| plural(n, unit)).collect::<Vec<_>>().join(", ");
+            let mut notes = vec![vec![weak(all)]];
+            if h.today.recordings > 0 {
+                notes.push(vec![weak(format!("incl. {}", plural(h.today.recordings, "recording")))]);
+            }
+            notes
+        }
     };
     // Up or down on last week, drawn: the font has no arrows.
     let mut arrow: Option<(bool, Color32)> = None;
@@ -335,17 +352,16 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
     card(ui, |ui| {
         let gap = 29.0;
         ui.spacing_mut().item_spacing.x = gap;
-        ui.columns(tiles.len(), |cols| {
+        // A hairline midway between each pair of columns.
+        let lines: Vec<f32> = ui.columns(tiles.len(), |cols| {
             for (col, t) in cols.iter_mut().zip(&tiles) {
                 tile(col, t);
             }
+            cols.windows(2).map(|c| (c[0].max_rect().right() + c[1].max_rect().left()) / 2.0).collect()
         });
-        let r = ui.min_rect();
-        let n = tiles.len() as f32;
-        let w = (r.width() - gap * (n - 1.0)) / n;
-        for i in 1..tiles.len() {
-            let x = r.left() + i as f32 * (w + gap) - gap / 2.0;
-            ui.painter().vline(x, r.y_range(), Stroke::new(1.0, divider));
+        let y = ui.min_rect().y_range();
+        for x in lines {
+            ui.painter().vline(x, y, Stroke::new(1.0, divider));
         }
     });
 }
@@ -411,11 +427,13 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
                     let (jan, dec) = year_bounds(y);
                     (jan.max(first), dec.min(today))
                 }
-                Span::Recent => (first.max(today - Duration::days(364)), today),
+                // The weeks the grid shows at full width.
+                Span::Recent => (first.max(monday_of(today) - Duration::weeks(WEEKS as i64 - 1)), today),
                 Span::All => (first, today),
             };
             let counted = (to - from).num_days().max(0) as u64 + 1;
-            let busy = daily.range(from..=to).filter(|(_, t)| t.total() > 0).count() as u64;
+            // Nothing in range if the clock has gone back past the first day.
+            let busy = if from <= to { daily.range(from..=to).filter(|(_, t)| t.total() > 0).count() as u64 } else { 0 };
             format!("{} of {} with a capture", thousands(busy), plural(counted, "day"))
         }
     };
@@ -428,7 +446,7 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
             };
             egui::ComboBox::from_id_salt("stats-span")
                 .selected_text(name(span))
-                .width(110.0)
+                .width(96.0)
                 .show_ui(ui, |ui| {
                     theme::compact_menu(ui);
                     ui.selectable_value(&mut span, Span::Recent, name(Span::Recent));
@@ -441,9 +459,10 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
             if span == Span::All {
                 ui.add_space(8.0);
                 theme::segmented(ui, |ui| {
-                    // Added right to left, so they read Newest first, Oldest first.
-                    ui.selectable_value(&mut oldest_first, true, "Oldest first");
-                    ui.selectable_value(&mut oldest_first, false, "Newest first");
+                    // Added right to left, so they read Newest, Oldest. Short,
+                    // so the heading fits the narrowest window.
+                    ui.selectable_value(&mut oldest_first, true, "Oldest");
+                    ui.selectable_value(&mut oldest_first, false, "Newest");
                 });
             }
             ui.add_space(12.0);
@@ -515,8 +534,9 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
         let painter = ui.painter();
 
         // Months over the top row, each over the first week starting in it,
-        // unless that crowds the last one or runs off the end. Every year's
-        // row lines up to within a column, so one set of names does for all.
+        // unless that crowds the last one; one near the end slides left to
+        // fit. Every year's row lines up to within a column, so one set of
+        // names does for all.
         let (label_from, label_to) = match span {
             Span::Recent => (runs[0].from, today),
             _ => year_bounds(runs[0].from.year()),
@@ -526,15 +546,15 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
         let mut month = label_from.with_day(1).unwrap_or(label_from);
         while month <= label_to {
             let monday = month + Duration::days((7 - month.weekday().num_days_from_monday() as i64) % 7);
+            let Some(next) = month.checked_add_months(chrono::Months::new(1)) else { break };
             let week = ((monday - origin).num_days() / 7) as usize;
-            let x = grid.x + week as f32 * step;
-            let name = month.format("%b").to_string();
-            let name_w = painter.layout_no_wrap(name.clone(), small.clone(), weak).size().x;
             if monday >= label_from && week < cols && labelled.is_none_or(|l| week - l >= 3) {
-                painter.text(pos2(x.min(rect.right() - name_w), rect.top()), Align2::LEFT_TOP, name, small.clone(), weak);
+                let name = month.format("%b").to_string();
+                let name_w = painter.layout_no_wrap(name.clone(), small.clone(), weak).size().x;
+                let x = (grid.x + week as f32 * step).min(rect.right() - name_w).max(grid.x);
+                painter.text(pos2(x, rect.top()), Align2::LEFT_TOP, name, small.clone(), weak);
                 labelled = Some(week);
             }
-            let Some(next) = month.checked_add_months(chrono::Months::new(1)) else { break };
             month = next;
         }
 
@@ -565,7 +585,8 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
                         let n = daily.get(&day).map_or(0, Tally::total);
                         painter.rect_filled(r, radius, fill_of(n));
                         if day == today {
-                            painter.rect_stroke(r.expand(1.5), radius + 1.5, Stroke::new(1.5, p.selected_text), StrokeKind::Outside);
+                            // Within the gap, clear of the squares around it.
+                            painter.rect_stroke(r.expand(0.5), radius + 0.5, Stroke::new(1.5, p.selected_text), StrokeKind::Outside);
                         }
                     } else {
                         painter.circle_filled(r.center(), (cell * 0.12).max(1.5), p.divider);
@@ -667,12 +688,14 @@ fn steps(counts: impl Iterator<Item = u64>) -> [u64; 3] {
 fn hours_ui(ui: &mut egui::Ui, all: &Captures) {
     let id = egui::Id::new("stats-show");
     let mut show: Show = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let peak = busiest(&all.hours, show);
-    let note = peak.map_or(String::new(), |h| format!("busiest {}", hour_span(h)));
+    let any = all.total.recordings > 0;
+    if show == Show::Recordings && !any {
+        show = Show::All;
+    }
+    let note = busiest(&all.hours, show).map_or(String::new(), |h| format!("busiest {}", hour_span(h)));
     heading(ui, "Time of day", &note, |ui| {
         theme::segmented(ui, |ui| {
             // Added right to left, so they read All, Screenshots, Recordings.
-            let any = all.total.recordings > 0;
             if ui
                 .add_enabled(any, egui::Button::selectable(show == Show::Recordings, "Recordings"))
                 .on_disabled_hover_text("No recordings yet")
@@ -685,6 +708,8 @@ fn hours_ui(ui: &mut egui::Ui, all: &Captures) {
         });
     });
     ui.data_mut(|d| d.insert_temp(id, show));
+    // Of what's shown now, even on the frame the choice changed.
+    let peak = busiest(&all.hours, show);
 
     let dark = ui.visuals().dark_mode;
     let k = usize::from(show == Show::Recordings);
@@ -786,7 +811,9 @@ fn tools_ui(ui: &mut egui::Ui, s: &Stats) {
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, (label, value, note)) in rows.iter().enumerate() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            let spoken = if note.is_empty() { format!("{label}: {value}") } else { format!("{label}: {value}, {note}") };
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &spoken));
             let painter = ui.painter();
             if i > 0 {
                 painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
@@ -949,7 +976,15 @@ fn bar_chart(
             let seg = Rect::from_min_max(pos2(cx - bar_w / 2.0, y), pos2(cx + bar_w / 2.0, plot.bottom()));
             p.rect_filled(seg, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, color);
             if peak == Some(i) {
-                p.text(pos2(cx, y - 3.0), Align2::CENTER_BOTTOM, compact(n), small.clone(), visuals.strong_text_color());
+                // On the card's fill, so a gridline never runs through it,
+                // and kept within the plot at either end.
+                let ink = visuals.strong_text_color();
+                let text = p.layout_no_wrap(compact(n), small.clone(), ink);
+                let w = text.size().x;
+                let x = cx.clamp(plot.left() + w / 2.0, plot.right() - w / 2.0);
+                let at = Rect::from_center_size(pos2(x, y - 3.0 - text.size().y / 2.0), text.size());
+                p.rect_filled(at.expand(2.0), 2.0, theme::palette(ui).card);
+                p.galley(at.min, text, ink);
             }
         }
         if let Some(label) = &bar.label {
