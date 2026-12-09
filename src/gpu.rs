@@ -63,6 +63,13 @@ impl Gpu {
             label: Some("snapr"),
             // Allow textures as large as the hardware does, for very wide monitors.
             required_limits: adapter.limits(),
+            // wgpu's default (`Performance`) sets aside large blocks of
+            // memory up front to allocate from quickly, held for as long as
+            // the device is, so all the time snapr sits in the tray: on
+            // NVIDIA 265 MB of GPU memory and 308 MB committed, against 86
+            // and 130 MB with smaller blocks. A capture or window allocates
+            // only a few textures, which smaller blocks don't slow down.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| format!("failed to open graphics device: {e}"))?;
