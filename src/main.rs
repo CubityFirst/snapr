@@ -245,10 +245,6 @@ struct App {
     /// `--monitor`: that capture is this, taken straight away.
     once_grab: Option<capture::Target>,
     gpu: gpu::Held,
-    /// Since when nothing's been drawn on the GPU, to let go of its device
-    /// after a while (see `release_gpu_when_idle`).
-    #[cfg(windows)]
-    gpu_idle_since: Option<Instant>,
     hotkeys: Option<Hotkeys>,
     record_hotkeys: Option<Hotkeys>,
     /// The tools' hotkeys (none with `--once`).
@@ -288,12 +284,13 @@ struct App {
     /// How many windows of each kind drawn on the GPU were open when last
     /// counted, to notice one closing (see `free_gpu_of_closed_windows`).
     gpu_windows: [usize; 5],
-    /// Whether snapr was idle when last checked (see `idle`).
-    was_idle: bool,
-    /// When to trim snapr's memory (see `trim`): a while after it last
-    /// became idle, if it still is. `None` once trimmed, until it's next
-    /// busy and idle again.
-    trim_at: Option<Instant>,
+    /// When snapr last handled an event. Its memory is trimmed and its GPU
+    /// device let go of a while after this, if it's `idle` by then: work
+    /// that goes on with no window open (an update downloading, a recording
+    /// being finished, a capture saved without a preview) ends with one.
+    last_event: Instant,
+    /// Trimmed since `last_event`.
+    trimmed: bool,
     /// The latest upload's screenshot and link, for a preview that's still
     /// being decoded when the upload finishes.
     last_upload: Option<(PathBuf, String)>,
@@ -514,7 +511,10 @@ impl App {
                         .inspect_err(|e| eprintln!("recording border: {e}"))
                         .ok()
                     }
-                    Err(_) => None,
+                    Err(e) => {
+                        eprintln!("recording border: {e}");
+                        None
+                    }
                 };
                 self.recording = Some(ActiveRecording {
                     id,
@@ -696,15 +696,16 @@ impl App {
     #[cfg(windows)]
     fn release_gpu_when_idle(&mut self, now: Instant) -> Option<Instant> {
         if !(self.gpu.has_device() && self.idle()) {
-            self.gpu_idle_since = None;
             return None;
         }
-        let at = *self.gpu_idle_since.get_or_insert(now) + RELEASE_GPU_AFTER;
+        let at = self.last_event + RELEASE_GPU_AFTER;
         if now < at {
             return Some(at);
         }
         self.gpu.release();
-        self.gpu_idle_since = None;
+        // What letting go touched.
+        trim::trim();
+        self.trimmed = true;
         None
     }
 
@@ -1468,7 +1469,10 @@ impl App {
         path: PathBuf,
         image: Option<egui::ColorImage>,
     ) {
-        let Ok(gpu) = self.gpu.open() else { return };
+        let gpu = match self.gpu.open() {
+            Ok(gpu) => gpu,
+            Err(e) => return eprintln!("preview: {e}"),
+        };
         let link = self
             .last_upload
             .as_ref()
@@ -1589,24 +1593,26 @@ impl App {
             && self.output.transfers().lock().unwrap().is_empty()
     }
 
-    /// Trims snapr's memory once it's been idle for `trim::AFTER`; returns
-    /// when to wake to do so.
+    /// Something happened: put off trimming and letting go of the GPU.
+    fn note_event(&mut self) {
+        self.last_event = Instant::now();
+        self.trimmed = false;
+    }
+
+    /// Trims snapr's memory once it's idle and nothing has happened for
+    /// `trim::AFTER`; returns when to wake to do so.
     fn trim_when_idle(&mut self, now: Instant) -> Option<Instant> {
-        let idle = self.idle();
-        if !idle {
-            self.trim_at = None;
-        } else if !self.was_idle {
-            self.trim_at = Some(now + trim::AFTER);
+        // Not even woken for it where there's nothing to trim.
+        if !trim::WORKS || self.trimmed || !self.idle() {
+            return None;
         }
-        self.was_idle = idle;
-        match self.trim_at {
-            Some(t) if t <= now => {
-                self.trim_at = None;
-                trim::trim();
-                None
-            }
-            at => at,
+        let at = self.last_event + trim::AFTER;
+        if now < at {
+            return Some(at);
         }
+        trim::trim();
+        self.trimmed = true;
+        None
     }
 
     fn pin_event(&mut self, index: usize, event: WindowEvent) {
@@ -1717,6 +1723,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        self.note_event();
         match event {
             UserEvent::Hotkey | UserEvent::Tray(TrayAction::Capture) => {
                 self.start_capture(event_loop)
@@ -2056,6 +2063,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.note_event();
         if self
             .main_window
             .as_ref()
@@ -2601,8 +2609,6 @@ fn main() {
         once_record,
         once_grab,
         gpu,
-        #[cfg(windows)]
-        gpu_idle_since: None,
         hotkeys,
         record_hotkeys,
         tool_hotkeys,
@@ -2622,8 +2628,8 @@ fn main() {
         toast: None,
         pins: Vec::new(),
         gpu_windows: [0; 5],
-        was_idle: false,
-        trim_at: None,
+        last_event: Instant::now(),
+        trimmed: false,
         last_upload: None,
         toast_after_upload: HashMap::new(),
         redact_image: None,

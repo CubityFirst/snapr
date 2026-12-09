@@ -12,8 +12,12 @@
 
 use std::time::Duration;
 
-/// How long snapr sits with nothing open before trimming.
+/// How long snapr sits with nothing open and nothing happening before
+/// trimming.
 pub const AFTER: Duration = Duration::from_secs(10);
+
+/// Whether `trim` does anything here.
+pub const WORKS: bool = cfg!(any(windows, all(target_os = "linux", target_env = "gnu")));
 
 /// Lets the pages snapr isn't using go.
 #[cfg(windows)]

@@ -248,10 +248,14 @@ impl Gpu {
 /// tray and opened again when something needs it.
 pub enum Held {
     Open(Gpu),
-    /// Let go of (see `release`); `None` once opening it again failed, to
-    /// start from scratch next time.
+    /// Let go of (see `release`).
     #[cfg(windows)]
     Released(Option<Kept>),
+    /// Opening it again failed, at this time. It's tried again from scratch,
+    /// but not straight away: an error opens the main window, which would
+    /// otherwise spend as long failing a second time.
+    #[cfg(windows)]
+    Lost(String, std::time::Instant),
     /// Being opened again on another thread, while a capture grabs the
     /// screen.
     #[cfg(windows)]
@@ -259,6 +263,10 @@ pub enum Held {
     /// It couldn't be set up when snapr started.
     Failed(String),
 }
+
+/// How long after opening the device again failed to try again.
+#[cfg(windows)]
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What's kept of the device while it's let go of.
 #[cfg(windows)]
@@ -301,19 +309,31 @@ impl Held {
     /// The device, opened again first if it was let go of.
     pub fn open(&mut self) -> Result<&Gpu, String> {
         #[cfg(windows)]
-        if matches!(self, Self::Released(_) | Self::Opening(_)) {
-            let opened = match std::mem::replace(self, Self::Released(None)) {
-                Self::Opening(thread) => thread
-                    .join()
-                    .unwrap_or_else(|_| Err("failed to open graphics device".into())),
-                Self::Released(kept) => reopen(kept),
-                _ => unreachable!("checked above"),
-            };
-            *self = Self::Open(opened?);
+        {
+            if let Self::Lost(_, at) = self
+                && at.elapsed() >= RETRY_AFTER
+            {
+                *self = Self::Released(None);
+            }
+            if matches!(self, Self::Released(_) | Self::Opening(_)) {
+                let opened = match std::mem::replace(self, Self::Released(None)) {
+                    Self::Opening(thread) => thread
+                        .join()
+                        .unwrap_or_else(|_| Err("failed to open graphics device".into())),
+                    Self::Released(kept) => reopen(kept),
+                    _ => unreachable!("checked above"),
+                };
+                *self = match opened {
+                    Ok(gpu) => Self::Open(gpu),
+                    Err(e) => Self::Lost(e, std::time::Instant::now()),
+                };
+            }
         }
         match self {
             Self::Open(gpu) => Ok(gpu),
             Self::Failed(e) => Err(e.clone()),
+            #[cfg(windows)]
+            Self::Lost(e, _) => Err(e.clone()),
             #[cfg(windows)]
             Self::Released(_) | Self::Opening(_) => unreachable!("opened above"),
         }
@@ -325,6 +345,11 @@ impl Held {
     /// capture comes up as quickly as ever.
     #[cfg(windows)]
     pub fn open_soon(&mut self) {
+        if let Self::Lost(_, at) = self
+            && at.elapsed() >= RETRY_AFTER
+        {
+            *self = Self::Released(None);
+        }
         if let Self::Released(kept) = self {
             let kept = kept.take();
             // Else `open` starts from scratch.
@@ -353,8 +378,11 @@ impl Held {
         if matches!(self, Self::Opening(_)) {
             let _ = self.open();
         }
-        let Self::Open(gpu) = std::mem::replace(self, Self::Released(None)) else {
+        if !matches!(self, Self::Open(_)) {
             return;
+        }
+        let Self::Open(gpu) = std::mem::replace(self, Self::Released(None)) else {
+            unreachable!("checked above");
         };
         *self = Self::Released(Some(Kept {
             instance: gpu.instance.clone(),
@@ -362,7 +390,7 @@ impl Held {
             formats: gpu.pipelines.borrow().keys().copied().collect(),
         }));
         drop(gpu);
-        compact_heaps();
+        compact_heap();
     }
 }
 
@@ -392,18 +420,14 @@ fn reopen(kept: Option<Kept>) -> Result<Gpu, String> {
 }
 
 /// Hands back to Windows the memory the device's driver freed: the process
-/// heaps otherwise keep it committed, in case it's wanted again.
+/// heap otherwise keeps it committed, in case it's wanted again. Only that
+/// one, which is always there and locks itself: compacting a heap a driver
+/// or library made for itself could race its own threads or its being
+/// destroyed.
 #[cfg(windows)]
-fn compact_heaps() {
-    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HeapCompact};
-    let mut heaps = [std::ptr::null_mut(); 64];
-    // SAFETY: GetProcessHeaps writes at most `heaps.len()` handles, and
-    // returns how many there are, which may be more; those it wrote are
-    // this process's own heaps.
-    unsafe {
-        let n = GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize;
-        for &heap in heaps.iter().take(n) {
-            HeapCompact(heap, 0);
-        }
-    }
+fn compact_heap() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    // SAFETY: the process heap lasts as long as the process, and is
+    // serialized.
+    unsafe { HeapCompact(GetProcessHeap(), 0) };
 }
