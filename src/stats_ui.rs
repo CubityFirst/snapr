@@ -30,22 +30,12 @@ fn series_colors(dark: bool) -> [Color32; 3] {
     }
 }
 
-/// Screenshots and recordings a step further from the surface, for the
-/// busiest bar.
-fn peak_colors(dark: bool) -> [Color32; 2] {
-    if dark {
-        [Color32::from_rgb(0x86, 0xb6, 0xef), Color32::from_rgb(0xf2, 0x9a, 0x72)]
-    } else {
-        [Color32::from_rgb(0x18, 0x4f, 0x95), Color32::from_rgb(0xb2, 0x46, 0x1a)]
-    }
-}
-
 /// The calendar's fills, from a day with nothing to the busiest: one blue
 /// ramp, lighter on dark and darker on light.
 fn ramp(dark: bool) -> [Color32; 5] {
     if dark {
         [
-            Color32::from_rgb(0x26, 0x27, 0x2b),
+            Color32::from_rgb(0x2c, 0x2e, 0x33),
             Color32::from_rgb(0x18, 0x4f, 0x95),
             Color32::from_rgb(0x25, 0x6a, 0xbf),
             Color32::from_rgb(0x39, 0x87, 0xe5),
@@ -99,6 +89,21 @@ pub fn ui(ui: &mut egui::Ui, stats: &Stats) {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            // Clear of the floating scroll bar, which would sit over the cards' right edges.
+            ui.set_max_width(ui.available_width() - 12.0);
+            if stats.captures.total.total() == 0 {
+                card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(RichText::new("Nothing counted yet").size(18.0).strong());
+                    ui.label(RichText::new(
+                        "Take a screenshot or a recording and it's counted here: which days you capture on, \
+                         at what time of day, and how often you use the tools.",
+                    ).weak());
+                });
+                ui.add_space(20.0);
+                calendar_ui(ui, &stats.daily, today);
+                return;
+            }
             summary_ui(ui, &stats.captures.total, days);
             ui.add_space(8.0);
             highlights_ui(ui, &stats.daily, today);
@@ -149,7 +154,7 @@ fn summary_ui(ui: &mut egui::Ui, total: &Tally, days: u64) {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("Captures").weak());
                 ui.label(RichText::new(thousands(total.total())).size(34.0).strong());
-                ui.label(RichText::new(rate(total.total(), days)).small().weak());
+                ui.label(RichText::new(rate(total.total(), days)).weak());
             });
             ui.add_space(24.0);
             ui.vertical(|ui| {
@@ -222,8 +227,8 @@ fn highlights(daily: &BTreeMap<NaiveDate, Tally>, today: NaiveDate) -> Highlight
     }
 }
 
-/// Today, this week against last, the streak and the busiest day, as a row
-/// of tiles, their notes shortened when a tile is too narrow for them.
+/// Today, this week against last, the streak and the busiest day, side by
+/// side in one card, their notes shortened when one is too narrow for them.
 fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: NaiveDate) {
     let h = highlights(daily, today);
     let (up, down) = if ui.visuals().dark_mode {
@@ -231,11 +236,14 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
     } else {
         (Color32::from_rgb(0x1a, 0x7f, 0x4f), Color32::from_rgb(0xc8, 0x32, 0x3b))
     };
-    let weak = |s: String| RichText::new(s).small().weak();
-    let today_note = match (h.today.total(), h.today.recordings) {
-        (0, _) => weak("nothing yet".into()),
-        (_, 0) => weak("screenshots only".into()),
-        (_, r) => weak(plural(r, "recording")),
+    let weak = |s: String| RichText::new(s).size(11.0).weak();
+    let today_notes = match (h.today.total(), h.today.recordings) {
+        (0, _) => vec![vec![weak("nothing yet".into())]],
+        (_, 0) => vec![vec![weak("screenshots only".into())]],
+        (n, r) => vec![
+            vec![weak(format!("{}, {}", plural(n - r, "screenshot"), plural(r, "recording")))],
+            vec![weak(format!("incl. {}", plural(r, "recording")))],
+        ],
     };
     // Up or down on last week, drawn: the font has no arrows.
     let mut arrow: Option<(bool, Color32)> = None;
@@ -243,13 +251,17 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
         vec![vec![weak(if h.week == 0 { "none last week either" } else { "none by now last week" }.into())]]
     } else {
         let change = (h.week as f64 - h.last_week as f64) / h.last_week as f64 * 100.0;
-        let color = if change >= 0.0 { up } else { down };
-        arrow = Some((change >= 0.0, color));
-        let pct = RichText::new(format!("{:.0}%", change.abs())).small().color(color);
-        vec![
-            vec![pct.clone(), weak("vs same time last week".into())],
-            vec![pct, weak("vs last week".into())],
-        ]
+        if change.abs() < 0.5 {
+            vec![vec![weak("same as this time last week".into())], vec![weak("same as last week".into())]]
+        } else {
+            let color = if change > 0.0 { up } else { down };
+            arrow = Some((change > 0.0, color));
+            let pct = RichText::new(format!("{:.0}%", change.abs())).size(11.0).color(color);
+            vec![
+                vec![pct.clone(), weak("vs same time last week".into())],
+                vec![pct, weak("vs last week".into())],
+            ]
+        }
     };
     let streak_notes = match h.longest {
         Some((n, _)) if n == h.streak => vec![weak("your longest yet".into())],
@@ -265,9 +277,9 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
     };
     // Each tile's note, then shorter ones for when it doesn't fit.
     let tiles: [(&str, String, Vec<Vec<RichText>>); 4] = [
-        ("Today", thousands(h.today.total()), vec![vec![today_note]]),
+        ("Today", thousands(h.today.total()), today_notes),
         ("This week", thousands(h.week), week_notes),
-        ("Streak", plural(h.streak, "day"), streak_notes.into_iter().map(|n| vec![n]).collect()),
+        ("Streak", thousands(h.streak), streak_notes.into_iter().map(|n| vec![n]).collect()),
         (
             "Busiest day",
             h.busiest.map_or("\u{2014}".into(), |(_, n)| thousands(n)),
@@ -275,11 +287,18 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
         ),
     ];
     let tile = |ui: &mut egui::Ui, (label, value, notes): &(&str, String, Vec<Vec<RichText>>)| {
-        card(ui, |ui| {
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.spacing_mut().interact_size.y = 0.0;
             ui.label(RichText::new(*label).weak());
-            ui.label(RichText::new(value).size(24.0).strong());
+            // The streak's unit beside its number, smaller, on the same baseline.
+            let mut job = egui::text::LayoutJob::default();
+            RichText::new(value).size(24.0).strong().append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::BOTTOM);
+            if *label == "Streak" {
+                let unit = if h.streak == 1 { " day" } else { " days" };
+                RichText::new(unit).weak().append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::BOTTOM);
+            }
+            ui.label(job);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let marker = if *label == "This week" && arrow.is_some() { 7.0 + 5.0 } else { 0.0 };
@@ -312,9 +331,21 @@ fn highlights_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: N
             });
         });
     };
-    ui.columns(tiles.len(), |cols| {
-        for (col, t) in cols.iter_mut().zip(&tiles) {
-            tile(col, t);
+    let divider = theme::palette(ui).divider;
+    card(ui, |ui| {
+        let gap = 29.0;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.columns(tiles.len(), |cols| {
+            for (col, t) in cols.iter_mut().zip(&tiles) {
+                tile(col, t);
+            }
+        });
+        let r = ui.min_rect();
+        let n = tiles.len() as f32;
+        let w = (r.width() - gap * (n - 1.0)) / n;
+        for i in 1..tiles.len() {
+            let x = r.left() + i as f32 * (w + gap) - gap / 2.0;
+            ui.painter().vline(x, r.y_range(), Stroke::new(1.0, divider));
         }
     });
 }
@@ -380,14 +411,15 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
                     let (jan, dec) = year_bounds(y);
                     (jan.max(first), dec.min(today))
                 }
-                _ => (first, today),
+                Span::Recent => (first.max(today - Duration::days(364)), today),
+                Span::All => (first, today),
             };
             let counted = (to - from).num_days().max(0) as u64 + 1;
             let busy = daily.range(from..=to).filter(|(_, t)| t.total() > 0).count() as u64;
             format!("{} of {} with a capture", thousands(busy), plural(counted, "day"))
         }
     };
-    heading(ui, "Every day", &note, |ui| {
+    heading(ui, "Day by day", &note, |ui| {
         if years.len() > 1 {
             let name = |s: Span| match s {
                 Span::Recent => "Past year".to_string(),
@@ -398,6 +430,7 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
                 .selected_text(name(span))
                 .width(110.0)
                 .show_ui(ui, |ui| {
+                    theme::compact_menu(ui);
                     ui.selectable_value(&mut span, Span::Recent, name(Span::Recent));
                     ui.selectable_value(&mut span, Span::All, name(Span::All));
                     ui.separator();
@@ -467,6 +500,7 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
         let row_h = 7.0 * step - gap;
         let height = top + runs.len() as f32 * (row_h + row_gap) - row_gap;
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, format!("Calendar of captures: {note}")));
         let steps = steps(runs.iter().flat_map(|r| daily.range(r.from..=r.to)).map(|(_, t)| t.total()));
         let fill_of = |n: u64| ramp[if n == 0 { 0 } else { 1 + steps.iter().filter(|&&s| n > s).count() }];
         // Centred, if the squares are as big as they get and don't fill it.
@@ -494,8 +528,10 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
             let monday = month + Duration::days((7 - month.weekday().num_days_from_monday() as i64) % 7);
             let week = ((monday - origin).num_days() / 7) as usize;
             let x = grid.x + week as f32 * step;
-            if monday >= label_from && week < cols && labelled.is_none_or(|l| week - l >= 3) && x + 24.0 < rect.right() {
-                painter.text(pos2(x, rect.top()), Align2::LEFT_TOP, month.format("%b").to_string(), small.clone(), weak);
+            let name = month.format("%b").to_string();
+            let name_w = painter.layout_no_wrap(name.clone(), small.clone(), weak).size().x;
+            if monday >= label_from && week < cols && labelled.is_none_or(|l| week - l >= 3) {
+                painter.text(pos2(x.min(rect.right() - name_w), rect.top()), Align2::LEFT_TOP, name, small.clone(), weak);
                 labelled = Some(week);
             }
             let Some(next) = month.checked_add_months(chrono::Months::new(1)) else { break };
@@ -506,7 +542,9 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
             match &run.label {
                 Some(year) => {
                     let y = row_top(i) + row_h / 2.0;
-                    painter.text(pos2(x0, y), Align2::LEFT_CENTER, year, FontId::proportional(12.0), p.text);
+                    let n: u64 = daily.range(run.from..=run.to).map(|(_, t)| t.total()).sum();
+                    painter.text(pos2(x0, y - 7.0), Align2::LEFT_CENTER, year, FontId::proportional(12.0), p.text);
+                    painter.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, compact(n), small.clone(), weak);
                 }
                 None => {
                     for d in [0, 2, 4] {
@@ -526,8 +564,11 @@ fn calendar_ui(ui: &mut egui::Ui, daily: &BTreeMap<NaiveDate, Tally>, today: Nai
                     if first.is_some_and(|f| day >= f) {
                         let n = daily.get(&day).map_or(0, Tally::total);
                         painter.rect_filled(r, radius, fill_of(n));
+                        if day == today {
+                            painter.rect_stroke(r.expand(1.5), radius + 1.5, Stroke::new(1.5, p.selected_text), StrokeKind::Outside);
+                        }
                     } else {
-                        painter.rect_stroke(r, radius, Stroke::new(1.0, p.divider), StrokeKind::Inside);
+                        painter.circle_filled(r.center(), (cell * 0.12).max(1.5), p.divider);
                     }
                 }
             }
@@ -631,7 +672,14 @@ fn hours_ui(ui: &mut egui::Ui, all: &Captures) {
     heading(ui, "Time of day", &note, |ui| {
         theme::segmented(ui, |ui| {
             // Added right to left, so they read All, Screenshots, Recordings.
-            ui.selectable_value(&mut show, Show::Recordings, "Recordings");
+            let any = all.total.recordings > 0;
+            if ui
+                .add_enabled(any, egui::Button::selectable(show == Show::Recordings, "Recordings"))
+                .on_disabled_hover_text("No recordings yet")
+                .clicked()
+            {
+                show = Show::Recordings;
+            }
             ui.selectable_value(&mut show, Show::Screenshots, "Screenshots");
             ui.selectable_value(&mut show, Show::All, "All");
         });
@@ -640,19 +688,22 @@ fn hours_ui(ui: &mut egui::Ui, all: &Captures) {
 
     let dark = ui.visuals().dark_mode;
     let k = usize::from(show == Show::Recordings);
-    let (color, peak_color) = (series_colors(dark)[k], peak_colors(dark)[k]);
+    let color = series_colors(dark)[k];
     let hours: Vec<Bar> = all
         .hours
         .iter()
         .enumerate()
         .map(|(h, t)| Bar {
-            label: (h % 3 == 0).then(|| format!("{h:02}:00")),
+            label: (h % 6 == 0).then(|| format!("{h:02}:00")),
             title: hour_span(h),
             tally: *t,
         })
         .collect();
-    let plot = bar_chart(ui, &hours, show, color, peak.map(|h| (h, peak_color)), 150.0);
-    day_parts(ui, all, show, plot);
+    card(ui, |ui| {
+        let label = format!("Captures by time of day: {note}");
+        let plot = bar_chart(ui, &hours, show, color, peak, 150.0, &label);
+        day_parts(ui, all, show, plot);
+    });
 }
 
 /// Night, morning, afternoon and evening under the hour chart, each under its
@@ -700,13 +751,14 @@ fn weekdays_ui(ui: &mut egui::Ui, all: &Captures) {
             let ink = if top { p.text_strong } else { p.text };
             painter.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, &WEEKDAYS[d][..3], font.clone(), ink);
             painter.text(pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER, share(t.total(), total), font, p.text_weak);
+            // Where the bar runs: the busiest day's fills it.
             let track = Rect::from_min_max(pos2(rect.left() + 40.0, rect.center().y - 5.0), pos2(rect.right() - 52.0, rect.center().y + 5.0));
-            painter.rect_filled(track, 3.0, ramp(dark)[0]);
             if max > 0 && t.total() > 0 {
                 let w = (track.width() * t.total() as f32 / max as f32).max(2.0);
-                let fill = if top { peak_colors(dark)[0] } else { colors[0] };
-                painter.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), 3.0, fill);
+                painter.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), 3.0, colors[0]);
             }
+            let label = format!("{}: {}, {}", WEEKDAYS[d], share(t.total(), total), plural(t.total(), "capture"));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &label));
             resp.on_hover_ui_at_pointer(|ui| tally_tooltip(ui, WEEKDAYS[d], t, colors));
         }
     });
@@ -714,21 +766,27 @@ fn weekdays_ui(ui: &mut egui::Ui, all: &Captures) {
 
 fn tools_ui(ui: &mut egui::Ui, s: &Stats) {
     heading(ui, "Tool use", "", |_| {});
-    let found = match s.qr_scans {
+    let found = match s.qr_codes {
         0 => String::new(),
-        n => format!("{:.1} per scan", s.qr_codes as f64 / n as f64),
+        n => plural(n, "code") + " read",
     };
     let rows = [
-        ("QR scans", s.qr_scans, String::new()),
-        ("QR codes read", s.qr_codes, found),
+        ("QR scans", s.qr_scans, found),
         (crate::locale::spelled!("Colours picked"), s.colors_picked, String::new()),
         ("Images pinned", s.pins, String::new()),
     ];
+    // Nothing to count yet: where the counts come from instead.
+    if rows.iter().all(|r| r.1 == 0) {
+        card(ui, |ui| {
+            ui.label(RichText::new(crate::locale::spelled!("QR scans, picked colours and pins from the Tools page are counted here.")).weak());
+        });
+        return;
+    }
     let p = theme::palette(ui);
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, (label, value, note)) in rows.iter().enumerate() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
             let painter = ui.painter();
             if i > 0 {
                 painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
@@ -779,7 +837,7 @@ fn split_bar(ui: &mut egui::Ui, t: &Tally, colors: [Color32; 3]) {
 fn legend(ui: &mut egui::Ui, t: &Tally, colors: [Color32; 3]) {
     ui.horizontal(|ui| {
         for (i, v) in parts(t).into_iter().enumerate() {
-            if i == 2 && v == 0 {
+            if v == 0 && (i == 2 || t.total() > 0) {
                 continue;
             }
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
@@ -794,10 +852,13 @@ fn legend(ui: &mut egui::Ui, t: &Tally, colors: [Color32; 3]) {
 }
 
 fn tally_tooltip(ui: &mut egui::Ui, title: &str, t: &Tally, colors: [Color32; 3]) {
+    // Rows about as tall as their text, like the calendar's tooltip.
+    ui.spacing_mut().interact_size.y = 18.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
     ui.label(RichText::new(title).strong());
-    egui::Grid::new("stats-tip").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
+    egui::Grid::new("stats-tip").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
         for (i, v) in parts(t).into_iter().enumerate() {
-            if i == 2 && v == 0 {
+            if v == 0 && (i == 2 || t.total() > 0) {
                 continue;
             }
             ui.horizontal(|ui| {
@@ -822,23 +883,26 @@ struct Bar {
     tally: Tally,
 }
 
-/// Columns of what `show` counts, in `color` with the `peak` one in its own,
-/// over a recessive grid, a label under some and a tooltip on each. Returns
-/// the plot's left and right, for what lines up under it.
+/// Columns of what `show` counts, in `color`, the `peak` one with its count
+/// over it, on a recessive grid with a firmer baseline, a label under some
+/// and a tooltip on each; `label` names the chart for screen readers.
+/// Returns the plot's left and right, for what lines up under it.
 fn bar_chart(
     ui: &mut egui::Ui,
     bars: &[Bar],
     show: Show,
     color: Color32,
-    peak: Option<(usize, Color32)>,
+    peak: Option<usize>,
     height: f32,
+    label: &str,
 ) -> (f32, f32) {
     let axis_w = 44.0;
     let label_h = 18.0;
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), height + label_h), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label));
     let plot = Rect::from_min_max(
-        pos2(rect.left() + axis_w, rect.top() + 6.0),
+        pos2(rect.left() + axis_w, rect.top() + 18.0),
         pos2(rect.right(), rect.bottom() - label_h),
     );
     let span = (plot.left(), plot.right());
@@ -859,7 +923,9 @@ fn bar_chart(
     let mut v = 0.0;
     while v <= top + 0.5 {
         let y = y_of(v);
-        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, grid));
+        // The baseline firmer, so short bars stand on something.
+        let line = if v == 0.0 { visuals.widgets.inactive.bg_stroke.color } else { grid };
+        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, line));
         p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, compact(v as u64), small.clone(), weak);
         v += step;
     }
@@ -881,11 +947,10 @@ fn bar_chart(
         if n > 0 {
             let y = y_of(n as f64).min(plot.bottom() - 1.0);
             let seg = Rect::from_min_max(pos2(cx - bar_w / 2.0, y), pos2(cx + bar_w / 2.0, plot.bottom()));
-            let fill = match peak {
-                Some((k, c)) if k == i => c,
-                _ => color,
-            };
-            p.rect_filled(seg, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
+            p.rect_filled(seg, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, color);
+            if peak == Some(i) {
+                p.text(pos2(cx, y - 3.0), Align2::CENTER_BOTTOM, compact(n), small.clone(), visuals.strong_text_color());
+            }
         }
         if let Some(label) = &bar.label {
             p.text(pos2(cx, plot.bottom() + 4.0), Align2::CENTER_TOP, label, small.clone(), weak);
@@ -970,6 +1035,9 @@ fn share(n: u64, total: u64) -> String {
     if total == 0 {
         return "\u{2013}".into();
     }
+    if n == 0 {
+        return "0%".into();
+    }
     let pct = n as f64 * 100.0 / total as f64;
     if pct >= 10.0 { format!("{pct:.0}%") } else { format!("{pct:.1}%") }
 }
@@ -1017,6 +1085,7 @@ mod tests {
         assert_eq!(share(42, 100), "42%");
         assert_eq!(share(62, 1000), "6.2%");
         assert_eq!(share(1, 0), "\u{2013}");
+        assert_eq!(share(0, 7), "0%");
         assert_eq!(rate(9483, 368), "about 26 a day");
         assert_eq!(rate(5, 2), "about 2.5 a day");
         assert_eq!(rate(3, 7), "about 3 a week");
