@@ -1,6 +1,6 @@
 //! The Tools page: small capture-related utilities, one tab each: the QR
 //! code tool (read codes from a region of the screen, or make one), the
-//! colour picker, and pinning images to the screen.
+//! colour picker, pinning images to the screen, and drawing on it.
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use egui::{
 use image::RgbaImage;
 
 use crate::qr;
-use crate::settings::{ColorFormat, ColorPicker, ToolAction, ToolHotkey};
+use crate::settings::{ColorFormat, ColorPicker, DrawHotkey, ToolAction, ToolHotkey};
 use crate::settings_ui::{ERROR, block, card, heading, row};
 use crate::theme;
 
@@ -31,6 +31,8 @@ pub enum Action {
     CopyImage(RgbaImage),
     /// Give a tool a global hotkey (on the Hotkeys settings tab).
     AddHotkey(ToolAction),
+    /// Change or remove the tools' hotkeys (the Hotkeys settings tab).
+    ShowHotkeys,
     /// Pick a region of the screen to pin on top of everything.
     PinRegion,
     /// Pin this image (from the clipboard) to the screen.
@@ -38,6 +40,8 @@ pub enum Action {
     PinFile(PathBuf),
     /// Close every pinned image.
     ClosePins,
+    /// Draw on the screen (until Esc: there's no hotkey to let go of).
+    DrawOnScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,7 @@ enum Tool {
     Qr,
     Color,
     Pin,
+    Draw,
 }
 
 /// What reading a region found.
@@ -119,6 +124,7 @@ impl Tools {
         ui: &mut egui::Ui,
         hotkeys: &[ToolHotkey],
         picker: &mut ColorPicker,
+        draw: &mut DrawHotkey,
         actions: &mut Vec<Action>,
     ) {
         ui.horizontal(|ui| {
@@ -128,6 +134,7 @@ impl Tools {
                 ui.selectable_value(&mut self.tool, Tool::Qr, "QR code");
                 ui.selectable_value(&mut self.tool, Tool::Color, crate::locale::spelled!("Colour picker"));
                 ui.selectable_value(&mut self.tool, Tool::Pin, "Pin to screen");
+                ui.selectable_value(&mut self.tool, Tool::Draw, "Draw on screen");
             });
         });
         ui.add_space(4.0);
@@ -137,6 +144,7 @@ impl Tools {
                 Tool::Qr => self.qr_ui(ui, hotkeys, actions),
                 Tool::Color => self.color_ui(ui, hotkeys, picker, actions),
                 Tool::Pin => self.pin_ui(ui, hotkeys, actions),
+                Tool::Draw => draw_ui(ui, hotkeys, draw, actions),
             });
     }
 
@@ -496,6 +504,64 @@ fn color_formats_ui(ui: &mut egui::Ui, rgb: [u8; 3], actions: &mut Vec<Action>) 
     });
 }
 
+fn draw_ui(ui: &mut egui::Ui, hotkeys: &[ToolHotkey], mode: &mut DrawHotkey, actions: &mut Vec<Action>) {
+    heading(ui, "Draw on the screen", None);
+    card(ui, |ui| {
+        block(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(theme::primary("Start drawing")).clicked() {
+                    actions.push(Action::DrawOnScreen);
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Mark up the screen as it is, without freezing it: point things out on a call, \
+                             or in a recording.",
+                        )
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+            });
+            hotkey_line(ui, hotkeys, ToolAction::DrawOnScreen, actions);
+        });
+        let note = match mode {
+            DrawHotkey::Hold => "Let go of it and the drawing clears away. Started here or from the tray, it stays until Esc",
+            DrawHotkey::Toggle => "Press it again, or Esc, and the drawing clears away",
+        };
+        row(ui, "draw-hotkey", "The hotkey", Some(note), false, |ui| {
+            theme::segmented(ui, |ui| {
+                ui.selectable_value(mode, DrawHotkey::Hold, "Hold to draw");
+                ui.selectable_value(mode, DrawHotkey::Toggle, "Press to start and stop");
+            });
+        });
+    });
+
+    heading(ui, "While drawing", None);
+    card(ui, |ui| {
+        for (what, how) in [
+            ("Draw", "Drag"),
+            ("Make the line thicker or thinner", "Scroll"),
+            ("Pen, highlighter, line, arrow, box, ellipse", "P, H, L, A, R, E"),
+            (crate::locale::spelled!("Pick a colour"), "1 to 8"),
+            ("Draw lines at 45\u{b0}, or square boxes", "Hold Shift"),
+            ("Undo", "Right-click, or Ctrl+Z"),
+            ("Clear it all", "C, or Delete"),
+            (
+                "Finish",
+                match mode {
+                    DrawHotkey::Hold => "Let go of the hotkey, or Esc",
+                    DrawHotkey::Toggle => "Press the hotkey again, or Esc",
+                },
+            ),
+        ] {
+            row(ui, what, what, None, false, |ui| {
+                ui.label(RichText::new(how).weak());
+            });
+        }
+    });
+}
+
 /// The tool's global hotkeys, with a link to add one.
 fn hotkey_line(
     ui: &mut egui::Ui,
@@ -513,6 +579,9 @@ fn hotkey_line(
             ui.label(RichText::new("No hotkey.").weak());
         } else {
             ui.label(RichText::new(format!("Hotkey: {}", keys.join(", "))).weak());
+        }
+        if !keys.is_empty() && ui.link("Change\u{2026}").clicked() {
+            actions.push(Action::ShowHotkeys);
         }
         let link = if keys.is_empty() {
             "Add a hotkey\u{2026}"
@@ -743,7 +812,7 @@ mod tests {
                 action: ToolAction::PickColor,
                 hotkey: "Ctrl + Shift + KeyC".into(),
             }];
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &hotkeys, &mut ColorPicker::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &hotkeys, &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 
@@ -757,7 +826,7 @@ mod tests {
         tools.pinned = 2;
         crate::preview::render("tools-pin-preview", [920, 720], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 
@@ -777,7 +846,7 @@ mod tests {
         tools.text = "Hello from snapr".into();
         crate::preview::render("tools-preview", [920, 640], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
 
         let mut tools = Tools::new();
@@ -786,7 +855,7 @@ mod tests {
         tools.scanned(Vec::new(), preview);
         crate::preview::render("tools-qr-empty-preview", [640, 560], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 }

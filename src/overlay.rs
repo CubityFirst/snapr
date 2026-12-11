@@ -676,7 +676,7 @@ fn bind_group(
 /// mode, which captures the mouse (no hover, no cursor changes) until the
 /// next click. The hotkey's own Alt can be released over the overlay.
 #[cfg(windows)]
-fn suppress_alt_menu(window: &Window) {
+pub fn suppress_alt_menu(window: &Window) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_SYSCOMMAND};
@@ -708,7 +708,7 @@ fn suppress_alt_menu(window: &Window) {
 /// covers them, and stall catching up as the overlay closes. Tool windows
 /// don't count.
 #[cfg(windows)]
-fn make_tool_window(window: &Window) {
+pub fn make_tool_window(window: &Window) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
@@ -730,7 +730,7 @@ fn make_tool_window(window: &Window) {
 /// Stops Windows animating the overlay as it closes: on Windows 10 it fades
 /// out, and a recording started right after it would begin with it.
 #[cfg(windows)]
-fn no_close_animation(window: &Window) {
+pub fn no_close_animation(window: &Window) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

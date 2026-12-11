@@ -95,6 +95,8 @@ pub enum Action {
     /// Pin an image file to the screen.
     PinFile(PathBuf),
     ClosePins,
+    /// Draw on the screen until Esc.
+    DrawOnScreen,
     /// Use the capture tools' settings from an imported file.
     ImportTools(crate::remembered::Remembered),
 }
@@ -500,11 +502,23 @@ impl MainWindow {
                     }));
                 }
                 Page::Tools => {
+                    // The tools' settings save with the rest, so something
+                    // wrong elsewhere stops them too: say so here.
+                    if let Some(p) = self.form.not_saved() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Not saved \u{2014} {p}")).color(settings_ui::ERROR),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                    }
                     let mut tool_actions = Vec::new();
                     self.tools.ui(
                         ui,
                         &self.form.saved.tool_hotkeys,
                         &mut self.form.draft.color_picker,
+                        &mut self.form.draft.draw_hotkey,
                         &mut tool_actions,
                     );
                     for a in tool_actions {
@@ -518,8 +532,13 @@ impl MainWindow {
                             tools::Action::PinImage(i) => Action::PinImage(i),
                             tools::Action::PinFile(p) => Action::PinFile(p),
                             tools::Action::ClosePins => Action::ClosePins,
+                            tools::Action::DrawOnScreen => Action::DrawOnScreen,
                             tools::Action::AddHotkey(tool) => {
                                 self.form.add_tool_hotkey(tool);
+                                self.page = Page::Hotkeys;
+                                continue;
+                            }
+                            tools::Action::ShowHotkeys => {
                                 self.page = Page::Hotkeys;
                                 continue;
                             }
