@@ -15,7 +15,7 @@ use crate::annotate::{
 use crate::session::MAGNIFIER_PIXELS;
 use crate::theme::{self, ACCENT};
 
-const BUTTON: f32 = 32.0;
+pub const BUTTON: f32 = 32.0;
 /// Colours per row in the colour popup.
 const PALETTE_COLUMNS: usize = 4;
 
@@ -541,7 +541,7 @@ fn custom_color(ui: &mut egui::Ui, current: [u8; 3]) -> Option<[u8; 3]> {
 }
 
 /// One colour to pick: a dot, ringed when selected or hovered.
-fn color_dot(ui: &mut egui::Ui, color: [u8; 3], selected: bool) -> egui::Response {
+pub fn color_dot(ui: &mut egui::Ui, color: [u8; 3], selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     let palette = theme::palette(ui);
     let p = ui.painter();
@@ -1185,7 +1185,7 @@ fn option(
     }
 }
 
-fn divider(ui: &mut egui::Ui) {
+pub fn divider(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(11.0, BUTTON), Sense::hover());
     ui.painter().line_segment(
         [
@@ -1194,6 +1194,17 @@ fn divider(ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0, theme::palette(ui).stroke),
     );
+}
+
+/// A tool's button, as on the toolbar, for bars drawn like it (the screen
+/// markup bar).
+pub fn tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool, tip: &str) -> egui::Response {
+    icon_button(ui, Icon::Tool(tool), selected, true, tip)
+}
+
+/// The toolbar's Undo (or, `redo`, Redo) button, for bars drawn like it.
+pub fn undo_button(ui: &mut egui::Ui, redo: bool, enabled: bool, tip: &str) -> egui::Response {
+    icon_button(ui, if redo { Icon::Redo } else { Icon::Undo }, false, enabled, tip)
 }
 
 #[derive(Clone, Copy)]

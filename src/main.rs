@@ -38,6 +38,7 @@ mod locale;
 #[cfg(target_os = "macos")]
 mod macos;
 mod main_window;
+mod markup;
 #[cfg(windows)]
 mod mf;
 mod naming;
@@ -144,6 +145,9 @@ enum UserEvent {
     QrScanned(Vec<String>, egui::ColorImage),
     /// A tool's global hotkey was pressed.
     ToolHotkey(ToolAction),
+    /// The Draw on the screen hotkey was pressed: these keys, which it
+    /// lasts as long as they're held.
+    DrawHotkey(String),
     /// Images from Recent were stitched together (how many, the result).
     Combined(usize, Result<image::RgbaImage, String>),
     /// An image file to pin to the screen was read.
@@ -284,9 +288,13 @@ struct App {
     toast: Option<Toast>,
     /// Images pinned to the screen.
     pins: Vec<Pin>,
+    /// Drawing on the screen (the Draw on the screen tool).
+    markup: Option<markup::Markup>,
+    /// Its tool, colours and thicknesses, kept from one use to the next.
+    pens: markup::Pens,
     /// How many windows of each kind drawn on the GPU were open when last
     /// counted, to notice one closing (see `free_gpu_of_closed_windows`).
-    gpu_windows: [usize; 5],
+    gpu_windows: [usize; 6],
     /// When snapr last handled an event. Its memory is trimmed and its GPU
     /// device let go of a while after this, if it's `idle` by then: work
     /// that goes on with no window open (an update downloading, a recording
@@ -373,6 +381,7 @@ impl App {
                 return self.grab(event_loop, capture::Target::Everything);
             }
             ToolAction::UploadClipboard => return self.upload_clipboard(event_loop),
+            ToolAction::DrawOnScreen => return self.draw_on_screen(event_loop, None),
         };
         self.open_session(event_loop, purpose);
     }
@@ -388,6 +397,42 @@ impl App {
             _ if !self.sessions.is_empty() => {}
             TrayClick::Capture => self.start_capture(event_loop),
             TrayClick::Tool(action) => self.run_tool(event_loop, action),
+        }
+    }
+
+    /// Lets the screen be drawn on. `by` is the hotkey that asked, if one
+    /// did: held to draw, or pressed to start and again to stop.
+    fn draw_on_screen(&mut self, event_loop: &ActiveEventLoop, by: Option<livesplit_hotkey::Hotkey>) {
+        let toggle = by.is_some() && self.settings.draw_hotkey == settings::DrawHotkey::Toggle;
+        if let Some(m) = &mut self.markup {
+            if !toggle {
+                m.hold(by);
+            } else if !m.still_pressed() {
+                self.close_markup();
+            }
+            return;
+        }
+        // Let go of already (a quick tap): there'd be nothing to draw with.
+        if !toggle && by.and_then(hotkey::key_down) == Some(false) {
+            return;
+        }
+        let gpu = match self.gpu.open() {
+            Ok(g) => g,
+            Err(e) => return self.report(event_loop, e, true),
+        };
+        // Only X11 repeats a held hotkey, and there its key can be watched;
+        // elsewhere each press is a press.
+        let (hold, pressed) = if toggle { (None, by.filter(|h| hotkey::key_down(*h).is_some())) } else { (by, None) };
+        match markup::Markup::open(event_loop, gpu, hold, pressed, self.pens) {
+            Ok(m) => self.markup = Some(m),
+            Err(e) => self.report(event_loop, e, true),
+        }
+    }
+
+    /// Takes the drawing off the screen, keeping its pens for next time.
+    fn close_markup(&mut self) {
+        if let Some(m) = self.markup.take() {
+            self.pens = m.pens();
         }
     }
 
@@ -1193,6 +1238,7 @@ impl App {
                 self.pins.clear();
                 self.pins_changed();
             }
+            Action::DrawOnScreen => self.draw_on_screen(event_loop, None),
             Action::SaveSettings(s, secrets) => self.apply_settings(event_loop, s, secrets),
             Action::ImportTools(tools) => {
                 self.style = tools.style();
@@ -1595,6 +1641,7 @@ impl App {
             usize::from(self.toast.is_some()),
             usize::from(self.main_window.is_some()),
             usize::from(self.recording.as_ref().is_some_and(|r| r.ui.is_some())),
+            usize::from(self.markup.is_some()),
         ];
         if open.iter().zip(self.gpu_windows).any(|(&now, was)| now < was)
             && let Some(gpu) = self.gpu.get()
@@ -1610,6 +1657,7 @@ impl App {
         !self.once
             && self.sessions.is_empty()
             && self.pins.is_empty()
+            && self.markup.is_none()
             && self.toast.is_none()
             && self.main_window.is_none()
             && self.recording.is_none()
@@ -1913,6 +1961,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ToolHotkey(action) | UserEvent::Tray(TrayAction::Tool(action)) => {
                 self.run_tool(event_loop, action)
             }
+            UserEvent::DrawHotkey(keys) => {
+                if !self.main_window.as_ref().is_some_and(|w| w.form.recording) {
+                    let hold = settings::parse_hotkey(&keys).ok();
+                    self.draw_on_screen(event_loop, hold);
+                }
+            }
             UserEvent::Combined(count, Ok(image)) => {
                 // A new screenshot: saved, copied and uploaded like a capture.
                 let mut ctx = naming::Context::new(chrono::Local::now());
@@ -2003,6 +2057,12 @@ impl ApplicationHandler<UserEvent> for App {
             self.start_recording(event_loop, rect, context);
         }
         let mut wake = self.sessions.iter_mut().filter_map(|s| s.poll(now)).min();
+        if let Some(m) = &mut self.markup {
+            match m.poll(now) {
+                (markup::Outcome::Close, _) => self.close_markup(),
+                (markup::Outcome::Continue, t) => wake = wake.into_iter().chain(t).min(),
+            }
+        }
         wake = [
             wake,
             self.capture_at.map(|(t, _)| t),
@@ -2111,6 +2171,14 @@ impl ApplicationHandler<UserEvent> for App {
             return self.pin_event(index, event);
         }
         let Some(gpu) = self.gpu.get() else { return };
+        if let Some(m) = &mut self.markup
+            && m.owns(id)
+        {
+            if m.window_event(gpu, id, &event) == markup::Outcome::Close {
+                self.close_markup();
+            }
+            return;
+        }
         if let Some(ui) = self.recording.as_mut().and_then(|r| r.ui.as_mut())
             && ui.owns(id)
         {
@@ -2194,8 +2262,10 @@ fn tool_hotkey(
 ) -> Result<Hotkeys, (String, String)> {
     let action = list[i].action;
     let id = ToolHotkey::id(list, i);
-    let mut h = Hotkeys::new(proxy.clone(), &id, action.label(), move || {
-        UserEvent::ToolHotkey(action)
+    let keys = list[i].hotkey.clone();
+    let mut h = Hotkeys::new(proxy.clone(), &id, action.label(), move || match action {
+        ToolAction::DrawOnScreen => UserEvent::DrawHotkey(keys.clone()),
+        _ => UserEvent::ToolHotkey(action),
     });
     match h.set_or_offer(&list[i].hotkey) {
         Ok(()) => Ok(h),
@@ -2660,7 +2730,9 @@ fn main() {
         main_window: None,
         toast: None,
         pins: Vec::new(),
-        gpu_windows: [0; 5],
+        markup: None,
+        pens: markup::Pens::default(),
+        gpu_windows: [0; 6],
         last_event: Instant::now(),
         trimmed: false,
         last_upload: None,

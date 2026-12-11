@@ -197,6 +197,19 @@ pub fn desktop_asking() -> bool {
     false
 }
 
+/// Whether `hotkey`'s key (not its modifiers) is held down right now,
+/// wherever the focus is. `None` where snapr can't ask (macOS, Wayland),
+/// where the key's release reaches the focused window instead.
+pub fn key_down(hotkey: Hotkey) -> Option<bool> {
+    #[cfg(any(windows, target_os = "linux"))]
+    return platform::key_down(hotkey);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = hotkey;
+        None
+    }
+}
+
 /// Lets go of the hotkeys' keys as snapr quits, where they outlive it:
 /// Hyprland keeps the binds snapr added (see `hyprland`).
 pub fn release() {
@@ -471,6 +484,13 @@ mod platform {
         }
     }
 
+    pub fn key_down(hotkey: Hotkey) -> Option<bool> {
+        let vk = virtual_key(hotkey.key_code.name())?;
+        // SAFETY: no pointers; the top bit is set while the key is down.
+        let state = unsafe { GetAsyncKeyState(vk as i32) };
+        Some(state as u16 & 0x8000 != 0)
+    }
+
     /// Windows virtual-key code for a key name such as `KeyS` or `F5`.
     fn virtual_key(name: &str) -> Option<u32> {
         if let Some(c) = name.strip_prefix("Key").filter(|c| c.len() == 1) {
@@ -647,6 +667,35 @@ mod platform {
     #[cfg(target_os = "linux")]
     pub fn wayland() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    /// Whether `hotkey`'s key is held. Under X11 the grab sends the key's
+    /// release to the hotkey's listener, not the window with the focus, so
+    /// that window can't tell; the keyboard's state can be asked for
+    /// instead. Under Wayland the shortcuts portal says (and the keys it
+    /// uses may not be snapr's); otherwise the window with the focus gets
+    /// the release, and XWayland's keyboard would be out of date.
+    #[cfg(target_os = "linux")]
+    pub fn key_down(hotkey: Hotkey) -> Option<bool> {
+        use std::sync::OnceLock;
+        use winit::keyboard::PhysicalKey;
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::xcb_ffi::XCBConnection;
+
+        if wayland() {
+            return super::portal::Portal::get()?.held(hotkey);
+        }
+        let name = hotkey.key_code.name();
+        // X11 key codes are the kernel's (evdev) plus 8, as winit's scan
+        // codes are the kernel's.
+        let code = (1..248u32).find(|&s| {
+            matches!(PhysicalKey::from_scancode(s), PhysicalKey::Code(c) if format!("{c:?}") == name)
+        })? + 8;
+        static CONN: OnceLock<Option<XCBConnection>> = OnceLock::new();
+        let conn = CONN.get_or_init(|| XCBConnection::connect(None).ok().map(|(c, _)| c)).as_ref()?;
+        let keys = conn.query_keymap().ok()?.reply().ok()?.keys;
+        Some(keys[code as usize / 8] & (1 << (code % 8)) != 0)
     }
 
     pub struct HookRegistrar {

@@ -252,12 +252,18 @@ impl Form {
         Some(save)
     }
 
+    /// Why the changes made can't be saved, if there are some and they
+    /// can't.
+    pub(crate) fn not_saved(&self) -> Option<String> {
+        self.problem().filter(|_| self.dirty())
+    }
+
     /// The latest status message, or why the changes can't be saved.
     pub(crate) fn save_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(10.0);
         ui.separator();
         // Messages wrap: some, like a failed upload's, are long.
-        if let Some(p) = self.problem().filter(|_| self.dirty()) {
+        if let Some(p) = self.not_saved() {
             ui.add(egui::Label::new(RichText::new(format!("Not saved \u{2014} {p}")).color(ERROR)).wrap());
         } else if let Some((msg, is_err)) = &self.status {
             // Shown at the top of the page instead.

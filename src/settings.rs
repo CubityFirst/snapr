@@ -53,6 +53,8 @@ pub struct Settings {
     /// What's shown beside the crosshair while selecting a region.
     pub crosshair_info: CrosshairInfo,
     pub color_picker: ColorPicker,
+    /// How the Draw on the screen hotkey works.
+    pub draw_hotkey: DrawHotkey,
     /// The picture the image redaction tool covers areas with; empty draws
     /// black boxes.
     pub redact_image: String,
@@ -178,6 +180,17 @@ pub struct ColorPicker {
     /// Show the colour on the Tools page after picking it with a hotkey or
     /// from the tray. Picked from the page, it's always shown there.
     pub show_window: bool,
+}
+
+/// How the Draw on the screen hotkey works.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawHotkey {
+    /// Draw while it's held; letting go clears the drawing away.
+    #[default]
+    Hold,
+    /// Press it to start drawing, and again to stop.
+    Toggle,
 }
 
 /// What scrolling over the magnifier does.
@@ -313,15 +326,18 @@ pub enum ToolAction {
     CaptureEverything,
     /// Upload what's on the clipboard: copied files, an image or text.
     UploadClipboard,
+    /// Draw over the live screen until the hotkey is let go of.
+    DrawOnScreen,
 }
 
 impl ToolAction {
     /// The tools (the tray's Tools menu, the Tools hotkeys).
-    pub const ALL: [ToolAction; 4] = [
+    pub const ALL: [ToolAction; 5] = [
         ToolAction::PickColor,
         ToolAction::ScanQr,
         ToolAction::PinRegion,
         ToolAction::UploadClipboard,
+        ToolAction::DrawOnScreen,
     ];
 
     /// The captures that can have a hotkey besides region and record.
@@ -347,6 +363,7 @@ impl ToolAction {
             ToolAction::CaptureWindow => "capture-window",
             ToolAction::CaptureEverything => "capture-everything",
             ToolAction::UploadClipboard => "upload-clipboard",
+            ToolAction::DrawOnScreen => "draw-on-screen",
         }
     }
 
@@ -360,6 +377,7 @@ impl ToolAction {
             ToolAction::CaptureWindow => "Capture active window",
             ToolAction::CaptureEverything => "Capture fullscreen",
             ToolAction::UploadClipboard => "Upload the clipboard",
+            ToolAction::DrawOnScreen => "Draw on the screen",
         }
     }
 }
@@ -421,6 +439,7 @@ impl TrayClick {
             TrayClick::Tool(ToolAction::CaptureWindow) => "Captures the active window",
             TrayClick::Tool(ToolAction::CaptureEverything) => "Captures everything",
             TrayClick::Tool(ToolAction::UploadClipboard) => "Uploads the clipboard",
+            TrayClick::Tool(ToolAction::DrawOnScreen) => "Lets you draw on the screen",
         }
     }
 }
@@ -536,6 +555,7 @@ impl Default for Settings {
             overlay_fps: 0,
             crosshair_info: CrosshairInfo::default(),
             color_picker: ColorPicker::default(),
+            draw_hotkey: DrawHotkey::default(),
             redact_image: String::new(),
             redact_stretch: false,
             record_fps: 30,
