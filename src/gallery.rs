@@ -439,13 +439,19 @@ impl Gallery {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                // A caption under its title, not a separate widget.
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let name = selected
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 ui.label(RichText::new(name).strong());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(details(selected, full_size)).weak().small());
+                    ui.label(
+                        RichText::new(details(selected, full_size))
+                            .weak()
+                            .font(egui::FontId::proportional(11.5)),
+                    );
                     // The header that shows it is hidden behind the preview.
                     if self.show_preview {
                         self.notice_label(ui);
