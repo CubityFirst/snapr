@@ -67,7 +67,11 @@ impl Form {
                         self.drag_to_reorder(ui, &cards);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("+ Add destination").clicked() {
+                        let add = ui
+                            .button("+ Add destination")
+                            .on_hover_text("An S3-compatible bucket such as Cloudflare R2 or Amazon S3, or a Pomf file host");
+                        found(ui, "add-destination", add.rect);
+                        if add.clicked() {
                             self.picker = Some(Default::default());
                         }
                         let ticked: Vec<Upload> =

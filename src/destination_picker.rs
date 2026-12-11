@@ -1,40 +1,24 @@
-//! DRAFT, for product exploration: the page "+ Add destination" opens on the
-//! Destinations tab. Every service snapr might upload to, with its logo:
-//! the ones it can add today first, then the planned ones, muted. A search
-//! box and filters for what each one can upload narrow both, and the page
-//! can show them as cards or as a list, to compare the two.
-//!
-//! Only the S3-compatible and Pomf services can be added today. What each
-//! one can upload is a guess for trying the filters out: uploads don't tell
-//! images, text, files and video apart yet.
+//! The page "+ Add destination" opens on the Destinations tab: every service
+//! snapr can upload to, as cards with its logo, and a search box to find one
+//! by its name or what it's for. Picking one adds a destination with what's
+//! known about that service filled in (its region, endpoint, path-style), and
+//! opens it for editing. A new kind of uploader is one more entry in
+//! [`SERVICES`].
 //!
 //! The logos are from Simple Icons (CC0), filled white so a tint gives them
 //! their brand colour. The brands are their owners' trademarks.
 
+use std::sync::LazyLock;
+
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Label, Layout, Pos2, Rect,
+    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Label, Layout, Modifiers, Pos2, Rect,
     Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo, WidgetType,
     pos2, vec2,
 };
 
 use crate::settings::Upload;
-use crate::settings_ui::{Form, card, heading};
+use crate::settings_ui::Form;
 use crate::theme;
-
-/// What a service can upload, as bits of [`Service::takes`].
-const IMAGE: u8 = 1;
-const TEXT: u8 = 2;
-const FILE: u8 = 4;
-const VIDEO: u8 = 8;
-const ANY: u8 = IMAGE | TEXT | FILE | VIDEO;
-
-/// The filters across the top.
-const KINDS: [(u8, &str); 4] = [
-    (IMAGE, "Images"),
-    (TEXT, "Text"),
-    (FILE, "Files"),
-    (VIDEO, "Video"),
-];
 
 const GAP: f32 = 12.0;
 /// Inside a card, from its edge.
@@ -42,24 +26,18 @@ const PAD: f32 = 14.0;
 /// The corners of cards and controls, as the theme's.
 const RADIUS: u8 = 8;
 const MIN_CARD_WIDTH: f32 = 260.0;
-const MIN_PLANNED_WIDTH: f32 = 190.0;
 /// The square a logo fills on a card.
 const LOGO: f32 = 30.0;
 
-/// How the services are shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum View {
-    #[default]
-    Cards,
-    List,
-}
-
-/// The search and filters, while the page is open.
+/// The search, and the service Enter would add, while the page is open.
 #[derive(Default)]
 pub struct Picker {
     query: String,
-    /// The kinds every service shown must upload, as [`KINDS`] bits.
-    takes: u8,
+    /// The one Enter adds, of those shown; moved with the arrow keys.
+    selected: usize,
+    /// Whether an arrow key has been pressed, which picks one out for Enter
+    /// with nothing typed. Typing picks out the first that matches.
+    arrowed: bool,
     /// Whether the search box has been given focus yet.
     focused: bool,
     /// Whether something other than this page's own controls (the settings
@@ -67,9 +45,8 @@ pub struct Picker {
     other_focus: bool,
 }
 
-/// Which [`View`] the page is in: kept while the window is open.
-fn view_id() -> Id {
-    Id::new("destination-picker-view")
+fn search_id() -> Id {
+    Id::new("destination-picker-search")
 }
 
 enum Logo {
@@ -85,11 +62,10 @@ struct Service {
     blurb: &'static str,
     logo: Logo,
     color: Color32,
-    takes: u8,
     /// Searched as well as the name, category and blurb.
     keywords: &'static str,
-    /// The destination it adds, if snapr can upload there yet.
-    adds: Option<fn() -> Upload>,
+    /// The destination it adds.
+    adds: fn() -> Upload,
 }
 
 macro_rules! svg {
@@ -106,7 +82,8 @@ const fn hex(rgb: u32) -> Color32 {
 }
 
 /// An S3-compatible destination named `name`, in `region`, at `endpoint`
-/// if there's one address for everyone.
+/// if there's one address for everyone. Left empty, they're for the user
+/// to fill in from their account.
 fn s3(name: &str, region: &str, endpoint: &str) -> Upload {
     Upload {
         name: name.into(),
@@ -116,42 +93,22 @@ fn s3(name: &str, region: &str, endpoint: &str) -> Upload {
     }
 }
 
+/// Every service, in alphabetical order.
 const SERVICES: &[Service] = &[
-    Service {
-        name: "Cloudflare R2",
-        category: "S3-compatible storage",
-        blurb: "Object storage with no fees for downloads. Links from r2.dev or your own domain.",
-        logo: svg!("cloudflare"),
-        color: hex(0xF38020),
-        takes: ANY,
-        keywords: "r2 s3 bucket object",
-        adds: Some(|| s3("Cloudflare R2", "auto", "")),
-    },
     Service {
         name: "Amazon S3",
         category: "S3-compatible storage",
         blurb: "A bucket on AWS, in any region.",
         logo: Logo::Mark("S3"),
         color: hex(0xE25444),
-        takes: ANY,
         keywords: "aws amazon bucket object",
-        adds: Some(|| {
+        adds: || {
             s3(
                 "Amazon S3",
                 "us-east-1",
                 "https://s3.us-east-1.amazonaws.com",
             )
-        }),
-    },
-    Service {
-        name: "Pomf host",
-        category: "File host",
-        blurb: "pomf.lain.la, uguu.se and the other Pomf clones. No account needed.",
-        logo: Logo::Mark("P"),
-        color: theme::ACCENT,
-        takes: ANY,
-        keywords: "pomf uguu lain anonymous temporary",
-        adds: Some(Upload::pomf),
+        },
     },
     Service {
         name: "Backblaze B2",
@@ -159,19 +116,19 @@ const SERVICES: &[Service] = &[
         blurb: "Low-cost object storage, through B2's S3-compatible API.",
         logo: svg!("backblaze"),
         color: hex(0xE21E29),
-        takes: ANY,
         keywords: "b2 s3 bucket object",
-        adds: Some(|| s3("Backblaze B2", "us-west-004", "")),
+        // Its region is in the endpoint the bucket's page shows, which
+        // differs from account to account.
+        adds: || s3("Backblaze B2", "", ""),
     },
     Service {
-        name: "Wasabi",
+        name: "Cloudflare R2",
         category: "S3-compatible storage",
-        blurb: "Hot cloud storage at a flat price per terabyte.",
-        logo: svg!("wasabi"),
-        color: hex(0x01CD3E),
-        takes: ANY,
-        keywords: "s3 bucket object",
-        adds: Some(|| s3("Wasabi", "us-east-1", "https://s3.wasabisys.com")),
+        blurb: "Object storage with no fees for downloads. Links from r2.dev or your own domain.",
+        logo: svg!("cloudflare"),
+        color: hex(0xF38020),
+        keywords: "r2 s3 bucket object",
+        adds: || s3("Cloudflare R2", "auto", ""),
     },
     Service {
         name: "DigitalOcean Spaces",
@@ -179,28 +136,14 @@ const SERVICES: &[Service] = &[
         blurb: "Object storage with a built-in CDN.",
         logo: svg!("digitalocean"),
         color: hex(0x0080FF),
-        takes: ANY,
         keywords: "do spaces s3 bucket cdn",
-        adds: Some(|| {
+        adds: || {
             s3(
                 "DigitalOcean Spaces",
                 "nyc3",
                 "https://nyc3.digitaloceanspaces.com",
             )
-        }),
-    },
-    Service {
-        name: "MinIO",
-        category: "S3-compatible storage",
-        blurb: "Object storage on a server of your own.",
-        logo: svg!("minio"),
-        color: hex(0xC72E49),
-        takes: ANY,
-        keywords: "self-hosted selfhosted s3 bucket",
-        adds: Some(|| Upload {
-            path_style: true,
-            ..s3("MinIO", "us-east-1", "")
-        }),
+        },
     },
     Service {
         name: "Google Cloud Storage",
@@ -208,15 +151,35 @@ const SERVICES: &[Service] = &[
         blurb: "A bucket on Google Cloud, through its S3 interoperability.",
         logo: svg!("googlecloudstorage"),
         color: hex(0x4285F4),
-        takes: ANY,
         keywords: "gcs gcp google bucket",
-        adds: Some(|| {
+        adds: || {
             s3(
                 "Google Cloud Storage",
                 "auto",
                 "https://storage.googleapis.com",
             )
-        }),
+        },
+    },
+    Service {
+        name: "MinIO",
+        category: "S3-compatible storage",
+        blurb: "Object storage on a server of your own.",
+        logo: svg!("minio"),
+        color: hex(0xC72E49),
+        keywords: "self-hosted selfhosted s3 bucket",
+        adds: || Upload {
+            path_style: true,
+            ..s3("MinIO", "us-east-1", "")
+        },
+    },
+    Service {
+        name: "Pomf host",
+        category: "File host",
+        blurb: "pomf.lain.la, uguu.se and the other Pomf clones. No account needed.",
+        logo: Logo::Mark("P"),
+        color: theme::ACCENT,
+        keywords: "pomf uguu lain qu.ax anonymous temporary",
+        adds: Upload::pomf,
     },
     Service {
         name: "Supabase Storage",
@@ -224,181 +187,38 @@ const SERVICES: &[Service] = &[
         blurb: "The storage of a Supabase project, over its S3 protocol.",
         logo: svg!("supabase"),
         color: hex(0x3FCF8E),
-        takes: ANY,
         keywords: "s3 bucket postgres",
-        adds: Some(|| s3("Supabase Storage", "", "")),
+        // The endpoint and region are the project's own; Supabase only
+        // takes path-style requests.
+        adds: || Upload {
+            path_style: true,
+            ..s3("Supabase Storage", "", "")
+        },
     },
     Service {
-        name: "Custom uploader",
-        category: "Anything with an upload API",
-        blurb: "Any host that takes a form upload, set up by hand or from a ShareX .sxcu file.",
-        logo: Logo::Mark("{ }"),
-        color: theme::ACCENT,
-        takes: ANY,
-        keywords: "sharex sxcu http api form zipline chevereto",
-        adds: None,
-    },
-    Service {
-        name: "Imgur",
-        category: "Image host",
-        blurb: "Share to Imgur, anonymously or to your account.",
-        logo: svg!("imgur"),
-        color: hex(0x1BB76E),
-        takes: IMAGE | VIDEO,
-        keywords: "gif",
-        adds: None,
-    },
-    Service {
-        name: "Catbox",
-        category: "File host",
-        blurb: "Free, permanent hosting for files up to 200 MB. Litterbox for ones that expire.",
-        logo: Logo::Mark("C"),
-        color: hex(0x8E6FD6),
-        takes: ANY,
-        keywords: "catbox.moe litterbox anonymous",
-        adds: None,
-    },
-    Service {
-        name: "Discord",
-        category: "Chat",
-        blurb: "Post to a channel through a webhook.",
-        logo: svg!("discord"),
-        color: hex(0x5865F2),
-        takes: ANY,
-        keywords: "webhook channel server",
-        adds: None,
-    },
-    Service {
-        name: "Telegram",
-        category: "Chat",
-        blurb: "Send to a chat or channel through a bot.",
-        logo: svg!("telegram"),
-        color: hex(0x26A5E4),
-        takes: ANY,
-        keywords: "bot channel",
-        adds: None,
-    },
-    Service {
-        name: "Dropbox",
-        category: "Cloud drive",
-        blurb: "Save to a folder and copy its shared link.",
-        logo: svg!("dropbox"),
-        color: hex(0x0061FF),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "drive folder share",
-        adds: None,
-    },
-    Service {
-        name: "Google Drive",
-        category: "Cloud drive",
-        blurb: "Save to a folder in your Drive, shared by link.",
-        logo: svg!("googledrive"),
-        color: hex(0x4285F4),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "gdrive folder share",
-        adds: None,
-    },
-    Service {
-        name: "Box",
-        category: "Cloud drive",
-        blurb: "Save to a Box folder, shared by link.",
-        logo: svg!("box"),
-        color: hex(0x0061D5),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "drive folder share",
-        adds: None,
-    },
-    Service {
-        name: "MEGA",
-        category: "Cloud drive",
-        blurb: "End-to-end encrypted storage, with the key in the link.",
-        logo: svg!("mega"),
-        color: hex(0xD9272E),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "encrypted drive",
-        adds: None,
-    },
-    Service {
-        name: "Proton Drive",
-        category: "Cloud drive",
-        blurb: "Encrypted storage from Proton.",
-        logo: svg!("protondrive"),
-        color: hex(0xEB508D),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "encrypted drive",
-        adds: None,
-    },
-    Service {
-        name: "Nextcloud",
-        category: "Cloud drive",
-        blurb: "Your own Nextcloud, over WebDAV, with a public share link.",
-        logo: svg!("nextcloud"),
-        color: hex(0x0082C9),
-        takes: IMAGE | FILE | VIDEO,
-        keywords: "webdav self-hosted selfhosted owncloud",
-        adds: None,
-    },
-    Service {
-        name: "bunny.net Storage",
-        category: "CDN storage",
-        blurb: "Edge storage served from bunny.net's CDN.",
-        logo: svg!("bunnydotnet"),
-        color: hex(0xFFAA49),
-        takes: ANY,
-        keywords: "bunny cdn edge",
-        adds: None,
-    },
-    Service {
-        name: "GitHub Gist",
-        category: "Paste site",
-        blurb: "Text and code as a secret or public gist.",
-        logo: svg!("github"),
-        color: hex(0x181717),
-        takes: TEXT,
-        keywords: "gist code snippet",
-        adds: None,
-    },
-    Service {
-        name: "Pastebin",
-        category: "Paste site",
-        blurb: "Text as an unlisted paste.",
-        logo: svg!("pastebin"),
-        color: hex(0x02456C),
-        takes: TEXT,
-        keywords: "paste snippet",
-        adds: None,
-    },
-    Service {
-        name: "YouTube",
-        category: "Video host",
-        blurb: "Recordings as unlisted videos.",
-        logo: svg!("youtube"),
-        color: hex(0xFF0000),
-        takes: VIDEO,
-        keywords: "recording unlisted",
-        adds: None,
-    },
-    Service {
-        name: "Vimeo",
-        category: "Video host",
-        blurb: "Recordings to Vimeo, private by default.",
-        logo: svg!("vimeo"),
-        color: hex(0x1AB7EA),
-        takes: VIDEO,
-        keywords: "recording",
-        adds: None,
+        name: "Wasabi",
+        category: "S3-compatible storage",
+        blurb: "Hot cloud storage at a flat price per terabyte.",
+        logo: svg!("wasabi"),
+        color: hex(0x01CD3E),
+        keywords: "s3 bucket object",
+        adds: || s3("Wasabi", "us-east-1", "https://s3.wasabisys.com"),
     },
 ];
 
-impl Service {
-    fn ready(&self) -> bool {
-        self.adds.is_some()
+/// Every service's name and keywords, lower-cased: what the settings search
+/// finds "+ Add destination" by.
+pub(crate) static SEARCH_TERMS: LazyLock<String> = LazyLock::new(|| {
+    let mut terms = String::from("upload destination new service host bucket storage");
+    for s in SERVICES {
+        terms.push(' ');
+        terms.push_str(&format!("{} {}", s.name, s.keywords).to_lowercase());
     }
+    terms
+});
 
-    fn matches(&self, terms: &[String], takes: u8) -> bool {
-        if self.takes & takes != takes {
-            return false;
-        }
+impl Service {
+    fn matches(&self, terms: &[String]) -> bool {
         let haystack = format!(
             "{} {} {} {}",
             self.name, self.category, self.blurb, self.keywords
@@ -406,58 +226,12 @@ impl Service {
         .to_lowercase();
         terms.iter().all(|t| haystack.contains(t.as_str()))
     }
+}
 
-    /// What it can upload, in words: "images, files and video".
-    fn kinds(&self) -> String {
-        if self.takes == ANY {
-            return "anything".into();
-        }
-        let names: Vec<String> = KINDS
-            .iter()
-            .filter(|(bit, _)| self.takes & bit != 0)
-            .map(|(_, n)| n.to_lowercase())
-            .collect();
-        match names.as_slice() {
-            [] => String::new(),
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        }
-    }
-
-    /// What it can upload, if not everything: "Video only", "Images and
-    /// video".
-    fn limits(&self) -> Option<String> {
-        if self.takes == ANY {
-            return None;
-        }
-        let kinds = self.kinds();
-        let kinds = if self.takes.count_ones() == 1 {
-            format!("{kinds} only")
-        } else {
-            kinds
-        };
-        let mut chars = kinds.chars();
-        chars
-            .next()
-            .map(|first| first.to_uppercase().chain(chars).collect())
-    }
-
-    /// Under its name: what it is, and what it can't upload.
-    fn subtitle(&self) -> String {
-        match self.limits() {
-            Some(limits) => format!("{} \u{00b7} {limits}", self.category),
-            None => self.category.into(),
-        }
-    }
-
-    /// Shown on hovering a planned one.
-    fn planned_tip(&self) -> String {
-        format!(
-            "{}\n\nNot in snapr yet. It would upload {}.",
-            self.blurb,
-            self.kinds()
-        )
-    }
+/// The services `query` finds, in order.
+fn found(query: &str) -> Vec<&'static Service> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    SERVICES.iter().filter(|s| s.matches(&terms)).collect()
 }
 
 /// Keyboard focus on the page's own controls, gathered as they're laid out.
@@ -486,10 +260,31 @@ impl Form {
         let mut back = false;
         let mut added: Option<fn() -> Upload> = None;
         let mut focus = Focus::default();
-        let mut view = ui
-            .data(|d| d.get_temp::<View>(view_id()))
-            .unwrap_or_default();
         let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+
+        // In the search box, the arrow keys move through the services rather
+        // than the text. The first press picks out the first (or last) one.
+        let mut moved = false;
+        let count = found(&picker.query).len();
+        if ui.memory(|m| m.has_focus(search_id())) && count > 0 {
+            let (down, up) = ui.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                )
+            });
+            if down || up {
+                let picking = picker.arrowed || !picker.query.trim().is_empty();
+                picker.selected = match (picking, down) {
+                    (false, true) => 0,
+                    (false, false) => count - 1,
+                    (true, true) => (picker.selected + 1) % count,
+                    (true, false) => picker.selected.checked_sub(1).unwrap_or(count - 1),
+                };
+                picker.arrowed = true;
+                moved = true;
+            }
+        }
 
         ui.horizontal(|ui| {
             let r = ui
@@ -503,18 +298,12 @@ impl Form {
                     .size(17.0)
                     .color(p.text_strong),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::segmented(ui, |ui| {
-                    ui.selectable_value(&mut view, View::List, "List");
-                    ui.selectable_value(&mut view, View::Cards, "Cards");
-                });
-            });
         });
-        ui.data_mut(|d| d.insert_temp(view_id(), view));
         ui.add_space(12.0);
 
         let search = ui.add(
             TextEdit::singleline(&mut picker.query)
+                .id(search_id())
                 .hint_text("Search destinations")
                 .margin(egui::Margin {
                     left: 30,
@@ -524,54 +313,37 @@ impl Form {
                 .desired_width(f32::INFINITY),
         );
         focus.note(&search);
+        if search.changed() {
+            picker.selected = 0;
+        }
         crate::settings_search::magnifier(ui.painter(), search.rect, p.text_weak);
         if !picker.query.is_empty()
             && crate::settings_search::clear_button(ui, search.rect, search.id.with("clear"))
                 .clicked()
         {
             picker.query.clear();
+            picker.arrowed = false;
             search.request_focus();
         }
         if !picker.focused {
             search.request_focus();
             picker.focused = true;
         }
+        ui.add_space(12.0);
 
-        let terms: Vec<String> = picker
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("Can upload").color(p.text_weak));
-            ui.add_space(4.0);
-            for (bit, name) in KINDS {
-                let r = chip(ui, picker.takes & bit != 0, name);
-                focus.note(&r);
-                if r.clicked() {
-                    picker.takes ^= bit;
-                }
+        let shown = found(&picker.query);
+        picker.selected = picker.selected.min(shown.len().saturating_sub(1));
+        // The one Enter adds, outlined while typing in the search box.
+        let picked = ((search.has_focus() || search.lost_focus())
+            && (picker.arrowed || !picker.query.trim().is_empty())
+            && !shown.is_empty())
+        .then_some(picker.selected);
+        if enter && search.lost_focus() {
+            match picked {
+                Some(i) => added = Some(shown[i].adds),
+                // Nothing to add: stay in the box.
+                None => search.request_focus(),
             }
-            if picker.takes != 0 {
-                ui.add_space(4.0);
-                let r = ui.button("Clear filters");
-                focus.note(&r);
-                if r.clicked() {
-                    picker.takes = 0;
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        let (ready, planned): (Vec<&Service>, Vec<&Service>) = SERVICES
-            .iter()
-            .filter(|s| s.matches(&terms, picker.takes))
-            .partition(|s| s.ready());
-        // Enter in the search adds the one it found.
-        if enter && search.lost_focus() && ready.len() == 1 {
-            added = ready[0].adds;
         }
 
         egui::ScrollArea::vertical()
@@ -583,71 +355,33 @@ impl Form {
                     .inner_margin(egui::Margin {
                         left: 3,
                         right: 10,
-                        top: 0,
+                        top: 3,
                         bottom: 3,
                     })
                     .show(ui, |ui| {
-                        if ready.is_empty() && planned.is_empty() {
+                        if shown.is_empty() {
                             ui.add_space(40.0);
-                            let filtered = picker.takes != 0;
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("No destinations match")
                                         .size(15.0)
                                         .color(p.text_strong),
                                 );
-                                let hint = if filtered {
-                                    "Try another search, or turn a filter off."
-                                } else {
-                                    "Try another search."
-                                };
-                                ui.label(RichText::new(hint).color(p.text_weak));
+                                ui.label(RichText::new("Try another search.").color(p.text_weak));
                                 ui.add_space(8.0);
-                                let r = ui.button(if filtered {
-                                    "Clear search and filters"
-                                } else {
-                                    "Clear search"
-                                });
+                                let r = ui.button("Clear search");
                                 focus.note(&r);
                                 if r.clicked() {
                                     picker.query.clear();
-                                    picker.takes = 0;
+                                    picker.arrowed = false;
                                 }
                             });
                             return;
                         }
                         let width = ui.available_width();
-                        heading(
-                            ui,
-                            &format!("Ready to add  \u{00b7}  {}", ready.len()),
-                            None,
-                        );
-                        ui.add_space(6.0);
-                        if ready.is_empty() {
-                            ui.label(
-                                RichText::new("None of the destinations snapr can add match.")
-                                    .color(p.text_weak),
-                            );
-                        } else {
-                            let clicked = match view {
-                                View::Cards => ready_cards(ui, &ready, width, &mut focus),
-                                View::List => ready_list(ui, &ready, &mut focus),
-                            };
-                            if let Some(s) = clicked {
-                                added = s.adds;
-                            }
-                        }
-                        if !planned.is_empty() {
-                            heading(
-                                ui,
-                                &format!("Planned  \u{00b7}  {}", planned.len()),
-                                Some("Not in snapr yet. Hover over one to see what it would do."),
-                            );
-                            ui.add_space(6.0);
-                            match view {
-                                View::Cards => planned_tiles(ui, &planned, width),
-                                View::List => planned_list(ui, &planned),
-                            }
+                        let clicked = service_cards(ui, &shown, width, picked, moved, &mut focus);
+                        if let Some(s) = clicked {
+                            added = Some(s.adds);
                         }
                         ui.add_space(12.0);
                     });
@@ -660,6 +394,7 @@ impl Form {
                 back = true;
             } else {
                 picker.query.clear();
+                picker.arrowed = false;
                 search.request_focus();
             }
         }
@@ -699,18 +434,21 @@ fn columns(width: f32, min: f32, gap: f32) -> (usize, f32) {
     )
 }
 
-/// The services that can be added, as cards. Returns the one clicked.
-fn ready_cards<'a>(
+/// The services, as cards; `picked` is outlined for Enter, and scrolled to
+/// if it's just `moved`. Returns the one clicked.
+fn service_cards<'a>(
     ui: &mut Ui,
     list: &[&'a Service],
     width: f32,
+    picked: Option<usize>,
+    moved: bool,
     focus: &mut Focus,
 ) -> Option<&'a Service> {
     let (cols, card_width) = columns(width, MIN_CARD_WIDTH, GAP);
     let mut clicked = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-        for row in list.chunks(cols) {
+        for (r, row) in list.chunks(cols).enumerate() {
             // As tall as the longest description in the row.
             let blurb = row
                 .iter()
@@ -718,10 +456,14 @@ fn ready_cards<'a>(
                 .fold(0.0, f32::max);
             let height = PAD + LOGO + 10.0 + blurb + PAD;
             ui.horizontal(|ui| {
-                for s in row {
-                    let r = ready_card(ui, s, vec2(card_width, height));
-                    focus.note(&r);
-                    if r.clicked() {
+                for (c, s) in row.iter().enumerate() {
+                    let is_picked = picked == Some(r * cols + c);
+                    let resp = service_card(ui, s, vec2(card_width, height), is_picked);
+                    if is_picked && moved {
+                        ui.scroll_to_rect(resp.rect, None);
+                    }
+                    focus.note(&resp);
+                    if resp.clicked() {
                         clicked = Some(*s);
                     }
                 }
@@ -740,19 +482,15 @@ fn blurb(ui: &Ui, s: &Service, wrap: f32) -> std::sync::Arc<egui::Galley> {
     )
 }
 
-/// One service that can be added: its logo, name and description, and
-/// "Add". The whole card adds it.
-fn ready_card(ui: &mut Ui, s: &Service, size: egui::Vec2) -> Response {
+/// One service: its logo, name and description, and "Add". The whole card
+/// adds it. `picked`, it's the one Enter in the search box adds.
+fn service_card(ui: &mut Ui, s: &Service, size: egui::Vec2, picked: bool) -> Response {
     let p = theme::palette(ui);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Add {}", s.name)));
-    let hot = r.hovered() || r.has_focus();
+    let lit = r.hovered() || picked;
     let painter = ui.painter().clone();
-    let stroke = if r.hovered() {
-        p.stroke_hover
-    } else {
-        p.divider
-    };
+    let stroke = if lit { p.stroke_hover } else { p.divider };
     painter.rect(
         rect,
         RADIUS,
@@ -760,15 +498,26 @@ fn ready_card(ui: &mut Ui, s: &Service, size: egui::Vec2) -> Response {
         Stroke::new(1.0, stroke),
         StrokeKind::Inside,
     );
-    if r.hovered() {
+    if lit {
         painter.rect_filled(rect.shrink(1.0), RADIUS - 1, p.wash(6));
     }
-    focus_ring(&painter, rect, &r);
+    if r.has_focus() || picked {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            RADIUS + 2,
+            Stroke::new(1.5, theme::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
 
     let inner = rect.shrink(PAD);
     let logo = Rect::from_min_size(inner.min, vec2(LOGO, LOGO));
     paint_logo(ui, s, logo, logo_color(s.color, p));
-    let add = paint_add(ui, pos2(inner.right(), logo.center().y), hot);
+    let add = paint_add(
+        ui,
+        pos2(inner.right(), logo.center().y),
+        lit || r.has_focus(),
+    );
     two_lines(
         ui,
         Rect::from_min_max(
@@ -776,7 +525,7 @@ fn ready_card(ui: &mut Ui, s: &Service, size: egui::Vec2) -> Response {
             pos2(add.left() - 8.0, logo.bottom() + 2.0),
         ),
         RichText::new(s.name).size(14.0).color(p.text_strong),
-        RichText::new(s.subtitle()).size(11.5).color(p.text_weak),
+        RichText::new(s.category).size(11.5).color(p.text_weak),
     );
     painter.galley(
         pos2(inner.left(), logo.bottom() + 10.0),
@@ -784,158 +533,6 @@ fn ready_card(ui: &mut Ui, s: &Service, size: egui::Vec2) -> Response {
         p.text,
     );
     r.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-/// The services that can be added, as rows on one card. Returns the one
-/// clicked.
-fn ready_list<'a>(ui: &mut Ui, list: &[&'a Service], focus: &mut Focus) -> Option<&'a Service> {
-    let mut clicked = None;
-    card(ui, |ui| {
-        let p = theme::palette(ui);
-        for (i, s) in list.iter().enumerate() {
-            let (rect, r) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-            r.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, true, format!("Add {}", s.name))
-            });
-            focus.note(&r);
-            let painter = ui.painter().clone();
-            if i > 0 {
-                painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
-            }
-            if r.hovered() {
-                painter.rect_filled(rect.shrink(1.0), row_corners(i, list.len()), p.wash(6));
-            }
-            if r.has_focus() {
-                painter.rect_stroke(
-                    rect.shrink(3.0),
-                    RADIUS - 2,
-                    Stroke::new(1.5, theme::ACCENT),
-                    StrokeKind::Inside,
-                );
-            }
-            let logo = Rect::from_center_size(
-                pos2(rect.left() + PAD + 13.0, rect.center().y),
-                vec2(26.0, 26.0),
-            );
-            paint_logo(ui, s, logo, logo_color(s.color, p));
-            let add = paint_add(
-                ui,
-                pos2(rect.right() - PAD, rect.center().y),
-                r.hovered() || r.has_focus(),
-            );
-            let mut text = RichText::new(s.blurb).size(12.0).color(p.text_weak);
-            if let Some(limits) = s.limits() {
-                text = RichText::new(format!("{limits} \u{00b7} {}", s.blurb))
-                    .size(12.0)
-                    .color(p.text_weak);
-            }
-            two_lines(
-                ui,
-                Rect::from_min_max(
-                    pos2(logo.right() + 14.0, rect.top() + 10.0),
-                    pos2(add.left() - 12.0, rect.bottom()),
-                ),
-                RichText::new(s.name).size(14.0).color(p.text_strong),
-                text,
-            );
-            if r.clicked() {
-                clicked = Some(*s);
-            }
-            r.on_hover_cursor(CursorIcon::PointingHand);
-        }
-    });
-    clicked
-}
-
-/// The corners of row `i` of `n` on a card: rounded at the card's own.
-fn row_corners(i: usize, n: usize) -> CornerRadius {
-    let r = RADIUS - 1;
-    let top = if i == 0 { r } else { 0 };
-    let bottom = if i + 1 == n { r } else { 0 };
-    CornerRadius {
-        nw: top,
-        ne: top,
-        sw: bottom,
-        se: bottom,
-    }
-}
-
-/// The planned services, as small muted tiles. They can't be clicked, or
-/// tabbed to; hovering one says what it would do.
-fn planned_tiles(ui: &mut Ui, list: &[&Service], width: f32) {
-    const TILE_GAP: f32 = 8.0;
-    let (cols, tile_width) = columns(width, MIN_PLANNED_WIDTH, TILE_GAP);
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(TILE_GAP, TILE_GAP);
-        for row in list.chunks(cols) {
-            ui.horizontal(|ui| {
-                for s in row {
-                    let p = theme::palette(ui);
-                    let (rect, r) = ui.allocate_exact_size(vec2(tile_width, 50.0), Sense::hover());
-                    ui.painter().rect_stroke(
-                        rect,
-                        RADIUS,
-                        Stroke::new(1.0, p.divider),
-                        StrokeKind::Inside,
-                    );
-                    let logo = Rect::from_center_size(
-                        pos2(rect.left() + 12.0 + 10.0, rect.center().y),
-                        vec2(20.0, 20.0),
-                    );
-                    paint_logo(ui, s, logo, p.text_weak);
-                    two_lines(
-                        ui,
-                        Rect::from_min_max(
-                            pos2(logo.right() + 12.0, rect.top() + 7.0),
-                            rect.max - vec2(10.0, 0.0),
-                        ),
-                        RichText::new(s.name).size(13.0).color(p.text),
-                        RichText::new(s.category).size(11.5).color(p.text_weak),
-                    );
-                    r.on_hover_text(s.planned_tip());
-                }
-            });
-        }
-    });
-}
-
-/// The planned services, as muted rows on one card.
-fn planned_list(ui: &mut Ui, list: &[&Service]) {
-    card(ui, |ui| {
-        let p = theme::palette(ui);
-        for (i, s) in list.iter().enumerate() {
-            let (rect, r) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-            if i > 0 {
-                ui.painter()
-                    .hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
-            }
-            let logo = Rect::from_center_size(
-                pos2(rect.left() + PAD + 10.0, rect.center().y),
-                vec2(20.0, 20.0),
-            );
-            paint_logo(ui, s, logo, p.text_weak);
-            let name =
-                ui.painter()
-                    .layout_no_wrap(s.name.into(), FontId::proportional(13.0), p.text);
-            let at = pos2(logo.right() + 14.0, rect.center().y - name.size().y / 2.0);
-            let right = at.x + name.size().x;
-            ui.painter().galley(at, name, p.text);
-            let what = match s.limits() {
-                Some(limits) => format!("{} \u{00b7} {limits}", s.category),
-                None => s.category.into(),
-            };
-            ui.painter().text(
-                pos2(right + 10.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                what,
-                FontId::proportional(11.5),
-                p.text_weak,
-            );
-            r.on_hover_text(s.planned_tip());
-        }
-    });
 }
 
 /// A name over a smaller line, cut short with "…" if they don't fit `rect`.
@@ -951,7 +548,7 @@ fn two_lines(ui: &mut Ui, rect: Rect, top: RichText, bottom: RichText) {
 }
 
 /// "Add", ending at `right_center`: a quiet button, filled with the accent
-/// while its card or row is hovered or focused. Returns where it is.
+/// while its card is hovered, focused or picked. Returns where it is.
 fn paint_add(ui: &Ui, right_center: Pos2, hot: bool) -> Rect {
     let p = theme::palette(ui);
     let color = if hot { theme::ON_ACCENT } else { p.text };
@@ -977,18 +574,6 @@ fn paint_add(ui: &Ui, right_center: Pos2, hot: bool) -> Rect {
     ui.painter()
         .galley(rect.center() - g.size() / 2.0, g, color);
     rect
-}
-
-/// The outline round a card that has keyboard focus.
-fn focus_ring(painter: &egui::Painter, rect: Rect, r: &Response) {
-    if r.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.0),
-            RADIUS + 2,
-            Stroke::new(1.5, theme::ACCENT),
-            StrokeKind::Outside,
-        );
-    }
 }
 
 fn paint_logo(ui: &Ui, s: &Service, rect: Rect, color: Color32) {
@@ -1017,53 +602,6 @@ fn paint_logo(ui: &Ui, s: &Service, rect: Rect, color: Color32) {
             }
         }
     }
-}
-
-/// A filter: on, it's ticked and filled with the accent's tint.
-fn chip(ui: &mut Ui, on: bool, label: &str) -> Response {
-    let p = theme::palette(ui);
-    let (fg, fill, stroke) = if on {
-        (
-            p.selected_text,
-            p.selected,
-            p.selected_text.gamma_multiply(0.5),
-        )
-    } else {
-        (p.text, p.control, p.stroke)
-    };
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
-    let tick = if on { 16.0 } else { 0.0 };
-    let height = ui.spacing().interact_size.y;
-    let (rect, r) = ui.allocate_exact_size(vec2(28.0 + tick + g.size().x, height), Sense::click());
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
-    let hover = r.hovered() && !on;
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        rect.height() / 2.0,
-        if hover { p.control_hover } else { fill },
-        Stroke::new(1.0, if hover { p.stroke_hover } else { stroke }),
-        StrokeKind::Inside,
-    );
-    if r.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.0),
-            rect.height() / 2.0 + 2.0,
-            Stroke::new(1.5, theme::ACCENT),
-            StrokeKind::Outside,
-        );
-    }
-    let left = rect.left() + 14.0;
-    if on {
-        let c = pos2(left + 5.0, rect.center().y);
-        let stroke = Stroke::new(1.6, fg);
-        painter.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], stroke);
-        painter.line_segment([c + vec2(-1.0, 3.0), c + vec2(5.0, -3.5)], stroke);
-    }
-    painter.galley(pos2(left + tick, rect.center().y - g.size().y / 2.0), g, fg);
-    r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// The brand colour, moved toward the text's until it stands out from the
@@ -1105,48 +643,56 @@ fn luminance(c: Color32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ANY, FILE, IMAGE, Picker, SERVICES, TEXT, VIDEO, View, contrast, logo_color, view_id,
-    };
-    use crate::settings::{Settings, Upload};
+    use super::{Picker, SEARCH_TERMS, SERVICES, contrast, found, logo_color};
+    use crate::settings::{Settings, Upload, UploadKind};
     use crate::settings_ui::Form;
+    use egui::Key;
 
     #[test]
-    fn search_and_filters_narrow_the_services() {
-        let terms = |q: &str| {
-            q.split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-        };
-        let names = |q: &str, takes| {
-            SERVICES
-                .iter()
-                .filter(|s| s.matches(&terms(q), takes))
-                .map(|s| s.name)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names("aws", 0), ["Amazon S3"]);
-        assert!(names("", VIDEO).contains(&"YouTube"));
-        assert!(!names("", IMAGE | FILE).contains(&"YouTube"));
-        assert_eq!(names("", TEXT), names("", TEXT | TEXT));
-        assert!(names("zzz", 0).is_empty());
+    fn search_narrows_the_services() {
+        let names = |q: &str| found(q).iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names("aws"), ["Amazon S3"]);
+        assert_eq!(names("Self-Hosted"), ["MinIO"]);
+        assert_eq!(names("cloudflare r2"), ["Cloudflare R2"], "every word");
+        assert_eq!(names("").len(), SERVICES.len());
+        assert!(names("s3").len() > 5);
+        assert!(names("zzz").is_empty());
     }
 
     #[test]
-    fn limits_name_what_a_service_cant_take() {
-        let limits = |name: &str| SERVICES.iter().find(|s| s.name == name).unwrap().limits();
-        assert_eq!(limits("Cloudflare R2"), None);
-        assert_eq!(limits("YouTube").as_deref(), Some("Video only"));
-        assert_eq!(limits("Imgur").as_deref(), Some("Images and video"));
-        assert_eq!(
-            limits("Dropbox").as_deref(),
-            Some("Images, files and video")
-        );
-        assert!(
-            SERVICES
-                .iter()
-                .all(|s| s.takes & ANY == s.takes && s.takes != 0)
-        );
+    fn services_are_in_alphabetical_order() {
+        let names: Vec<String> = SERVICES.iter().map(|s| s.name.to_lowercase()).collect();
+        assert!(names.is_sorted(), "{names:?}");
+    }
+
+    /// The settings search finds "+ Add destination" by any service's name.
+    #[test]
+    fn settings_search_knows_every_service() {
+        for s in SERVICES {
+            let name = s.name.to_lowercase();
+            assert!(SEARCH_TERMS.contains(&name), "{}", s.name);
+        }
+        assert_eq!(*SEARCH_TERMS, SEARCH_TERMS.to_lowercase());
+    }
+
+    /// What each service adds is a destination of the right kind, named
+    /// after it, that only lacks what has to come from the user's account.
+    #[test]
+    fn services_add_their_own_destination() {
+        for s in SERVICES {
+            let u = (s.adds)();
+            if u.kind == UploadKind::Pomf {
+                assert_eq!(s.name, "Pomf host");
+                continue;
+            }
+            assert_eq!(u.name, s.name);
+            assert!(u.bucket.is_empty() && u.access_key_id.is_empty(), "{}", s.name);
+            assert!(
+                u.endpoint.is_empty() || u.endpoint.starts_with("https://"),
+                "{}",
+                s.name
+            );
+        }
     }
 
     /// Every logo stands out from the card at 3:1, in both themes.
@@ -1170,78 +716,23 @@ mod tests {
     fn adding_twice_numbers_the_name() {
         let mut form = Form::new(&Settings::default());
         let ctx = egui::Context::default();
-        form.add_destination(
-            &ctx,
-            Upload {
-                name: "Wasabi".into(),
-                ..Upload::default()
-            },
-        );
-        form.add_destination(
-            &ctx,
-            Upload {
-                name: "Wasabi".into(),
-                ..Upload::default()
-            },
-        );
-        form.add_destination(
-            &ctx,
-            Upload {
-                name: "Wasabi".into(),
-                ..Upload::default()
-            },
-        );
+        for _ in 0..3 {
+            form.add_destination(
+                &ctx,
+                Upload {
+                    name: "Wasabi".into(),
+                    ..Upload::default()
+                },
+            );
+        }
         let names: Vec<_> = form.draft.uploads.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["Wasabi", "Wasabi 2", "Wasabi 3"]);
         assert_eq!(form.expanded.as_ref(), Some(&form.draft.uploads[2].id));
     }
 
-    /// Esc with the search box focused clears it, then goes back.
-    #[test]
-    fn esc_clears_then_goes_back() {
-        use egui::{Event, Key, Modifiers};
-        let mut form = Form::new(&Settings::default());
-        form.picker = Some(Picker {
-            query: "r2".into(),
-            ..Picker::default()
-        });
-        let ctx = egui::Context::default();
-        let frame = |form: &mut Form, events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(700.0, 640.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| form.destinations_ui(ui, &mut Vec::new()))
-                .textures_delta
-                .clear();
-        };
-        let esc = || Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame(&mut form, vec![]);
-        frame(&mut form, vec![]);
-        frame(&mut form, vec![esc()]);
-        assert_eq!(
-            form.picker.as_ref().map(|p| p.query.as_str()),
-            Some(""),
-            "the first Esc clears"
-        );
-        frame(&mut form, vec![]);
-        frame(&mut form, vec![esc()]);
-        assert!(form.picker.is_none(), "the second goes back");
-    }
-
-    fn tab() -> egui::Event {
+    fn key(key: Key) -> egui::Event {
         egui::Event::Key {
-            key: egui::Key::Tab,
+            key,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -1249,55 +740,117 @@ mod tests {
         }
     }
 
+    /// Runs a frame of the Destinations tab with `events`.
+    fn frame(ctx: &egui::Context, form: &mut Form, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 640.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| form.destinations_ui(ui, &mut Vec::new()))
+            .textures_delta
+            .clear();
+    }
+
+    /// Opens the picker, with its search box focused, and runs `keys` one
+    /// frame each. Returns the names of the destinations then added.
+    fn press(keys: &[egui::Event]) -> (Form, Vec<String>) {
+        let mut form = Form::new(&Settings::default());
+        form.picker = Some(Picker::default());
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut form, vec![]);
+        frame(&ctx, &mut form, vec![]);
+        for k in keys {
+            frame(&ctx, &mut form, vec![k.clone()]);
+        }
+        let names = form.draft.uploads.iter().map(|u| u.name.clone()).collect();
+        (form, names)
+    }
+
+    /// Esc with the search box focused clears it, then goes back.
+    #[test]
+    fn esc_clears_then_goes_back() {
+        let mut form = Form::new(&Settings::default());
+        form.picker = Some(Picker {
+            query: "r2".into(),
+            ..Picker::default()
+        });
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut form, vec![]);
+        frame(&ctx, &mut form, vec![]);
+        frame(&ctx, &mut form, vec![key(Key::Escape)]);
+        assert_eq!(
+            form.picker.as_ref().map(|p| p.query.as_str()),
+            Some(""),
+            "the first Esc clears"
+        );
+        frame(&ctx, &mut form, vec![]);
+        frame(&ctx, &mut form, vec![key(Key::Escape)]);
+        assert!(form.picker.is_none(), "the second goes back");
+        assert!(form.draft.uploads.is_empty());
+    }
+
+    /// Typing picks out the first match, which Enter adds.
+    #[test]
+    fn enter_adds_the_first_match() {
+        let (form, added) = press(&[egui::Event::Text("storage".into()), key(Key::Enter)]);
+        assert!(form.picker.is_none());
+        assert_eq!(added, [found("storage")[0].name]);
+    }
+
+    /// The arrow keys move through the services, round from either end.
+    #[test]
+    fn arrow_keys_pick_the_one_enter_adds() {
+        let (_, added) = press(&[key(Key::ArrowDown), key(Key::ArrowDown), key(Key::Enter)]);
+        assert_eq!(added, [SERVICES[1].name]);
+        let (_, added) = press(&[key(Key::ArrowUp), key(Key::Enter)]);
+        assert_eq!(added, [SERVICES[SERVICES.len() - 1].name]);
+        let (_, added) = press(&[key(Key::ArrowDown), key(Key::ArrowUp), key(Key::Enter)]);
+        assert_eq!(added, [SERVICES[SERVICES.len() - 1].name], "up from the first");
+        let (_, added) = press(&[key(Key::ArrowUp), key(Key::ArrowDown), key(Key::Enter)]);
+        assert_eq!(added, [SERVICES[0].name], "down from the last");
+    }
+
+    /// With nothing typed or picked out, Enter adds nothing.
+    #[test]
+    fn enter_alone_adds_nothing() {
+        let (form, added) = press(&[key(Key::Enter)]);
+        assert!(form.picker.is_some());
+        assert!(added.is_empty());
+    }
+
     /// Renders the picker at the settings window's opening size to
-    /// `target/destination-picker-*.png`, as cards and as a list, in both
-    /// themes, filtered, with nothing found, and the Destinations tab after
+    /// `target/destination-picker-*.png`: in both themes, all of it, found
+    /// by a search, with nothing found, in a narrow window, hovered, tabbed
+    /// to, picked out with the arrow keys, and the Destinations tab after
     /// adding one: `cargo test destination_picker_preview -- --ignored`.
     #[test]
     #[ignore]
     fn destination_picker_preview() {
-        for (name, dark, view, query, takes, tall) in [
-            ("cards-dark", true, View::Cards, "", 0, false),
-            ("cards-light", false, View::Cards, "", 0, false),
-            ("cards-all", true, View::Cards, "", 0, true),
-            ("list-dark", true, View::List, "", 0, false),
-            ("list-all-light", false, View::List, "", 0, true),
-            ("filtered", true, View::Cards, "", VIDEO | IMAGE, false),
-            ("nothing", true, View::Cards, "flickr", 0, false),
+        let hover = egui::Event::PointerMoved(egui::pos2(200.0, 150.0));
+        for (name, dark, query, size, events) in [
+            ("dark", true, "", [700, 640], vec![]),
+            ("light", false, "", [700, 640], vec![]),
+            ("all", true, "", [700, 820], vec![]),
+            ("search", true, "self-hosted", [700, 640], vec![]),
+            ("nothing", true, "flickr", [700, 640], vec![]),
+            ("narrow", true, "", [420, 640], vec![]),
+            ("hover", true, "", [700, 640], vec![hover]),
+            ("focus", true, "", [700, 640], vec![key(Key::Tab); 2]),
+            ("arrows", true, "", [700, 640], vec![key(Key::ArrowDown); 4]),
+            ("arrows-light", false, "", [700, 640], vec![key(Key::ArrowDown); 4]),
         ] {
             let mut form = Form::new(&Settings::default());
             form.picker = Some(Picker {
                 query: query.into(),
-                takes,
-                focused: true,
                 ..Picker::default()
             });
-            let size = if tall { [700, 1500] } else { [700, 640] };
-            crate::preview::render(&format!("destination-picker-{name}"), size, 1.0, |root| {
-                crate::preview::themed(root, dark);
-                root.data_mut(|d| d.insert_temp(view_id(), view));
-                egui::CentralPanel::default().show(root, |ui| {
-                    ui.heading("Destinations");
-                    ui.add_space(10.0);
-                    form.destinations_ui(ui, &mut Vec::new());
-                });
-            });
-        }
-
-        // Hovering the first card, and keyboard focus on the second.
-        for (name, events) in [
-            (
-                "hover",
-                vec![egui::Event::PointerMoved(egui::pos2(200.0, 270.0))],
-            ),
-            ("focus", vec![tab(); 6]),
-        ] {
-            let mut form = Form::new(&Settings::default());
-            form.picker = Some(Picker::default());
-            let mut screen = crate::preview::Offscreen::new([700, 640], 1.0);
+            let mut screen = crate::preview::Offscreen::new(size, 1.0);
             let mut ui = |root: &mut egui::Ui| {
-                crate::preview::themed(root, true);
-                root.data_mut(|d| d.insert_temp(view_id(), View::Cards));
+                crate::preview::themed(root, dark);
                 egui::CentralPanel::default().show(root, |ui| {
                     ui.heading("Destinations");
                     ui.add_space(10.0);
@@ -1321,7 +874,7 @@ mod tests {
         let mut ui = |root: &mut egui::Ui| {
             crate::preview::themed(root, true);
             if !added {
-                form.add_destination(root.ctx(), (r2.adds.unwrap())());
+                form.add_destination(root.ctx(), (r2.adds)());
                 added = true;
             }
             egui::CentralPanel::default().show(root, |ui| {

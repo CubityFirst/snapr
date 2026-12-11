@@ -116,8 +116,7 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     // Destinations
     add(Destinations, "save-to-folder", "Save to folder", "disk save screenshots");
     add(Destinations, "copy-to-clipboard", "Copy to clipboard", "paste clipboard image video recording");
-    add(Destinations, "uploads", "Add S3 upload", "upload destination r2 cloudflare amazon s3 minio backblaze b2 bucket");
-    add(Destinations, "uploads", "Add Pomf upload", "upload destination pomf uguu lain file host");
+    add(Destinations, "add-destination", "Add destination", crate::destination_picker::SEARCH_TERMS.as_str());
     add(Destinations, "uploads", "Test upload", "upload try check destination");
     add(Destinations, "uploads", "Reorder uploads", "upload destination order drag move up down sort");
     add(Destinations, "copy-link", "Copy the link after uploading", "clipboard url link upload");
@@ -419,7 +418,8 @@ mod tests {
     fn finds_settings_by_title_terms_and_tab() {
         assert_eq!(titles("sound vol").first(), Some(&"Sound volume"));
         assert!(titles("hotkey").contains(&"Capture region hotkey"));
-        assert!(titles("cloudflare").contains(&"Add S3 upload"));
+        assert!(titles("cloudflare").contains(&"Add destination"));
+        assert!(titles("pomf").contains(&"Add destination"));
         assert!(titles("COLOR").iter().any(|t| t.contains("magnifier") || t.contains("crosshair")));
         assert!(titles("capture redact").contains(&"Redaction image"), "tab name and title");
         assert!(titles("").is_empty());
