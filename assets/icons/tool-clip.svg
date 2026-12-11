@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 24 24" fill="none" stroke="#fff">
+  <mask id="lifted" maskUnits="userSpaceOnUse">
+    <rect x="-4" y="-4" width="24" height="24" fill="#fff"/>
+    <rect x="5.76" y="5.76" width="10.24" height="10.24" rx="1.5" fill="#000" stroke="none"/>
+  </mask>
+  <rect width="9.92" height="9.92" stroke-width="1.2" stroke-dasharray="2.5 2" mask="url(#lifted)"/>
+  <rect x="6.61" y="6.61" width="8.54" height="8.54" rx="0.65" stroke-width="1.7"/>
+</svg>

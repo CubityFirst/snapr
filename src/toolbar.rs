@@ -1,5 +1,5 @@
 //! The annotation toolbar and on-screen selection decorations, drawn with egui
-//! over the overlay. Icons are painted as vector shapes. The toolbar and its
+//! over the overlay. Its icons are SVGs (see icons.rs). The toolbar and its
 //! popups take the theme picked in Settings; what's drawn on the screen
 //! itself (the size label, hints, the loupe) is dark whatever the theme, to
 //! stand out on anything.
@@ -1236,17 +1236,12 @@ fn icon_button(
     } else {
         palette.icon
     };
-    let hover = palette.wash(22);
-    let bg = if selected {
+    if selected {
         p.rect_filled(rect, 7.0, ACCENT);
-        ACCENT
     } else if enabled && resp.hovered() {
-        p.rect_filled(rect, 7.0, hover);
-        palette.floating.blend(hover)
-    } else {
-        palette.floating
-    };
-    draw_icon(p, rect.shrink(8.0), icon, color, bg);
+        p.rect_filled(rect, 7.0, palette.wash(22));
+    }
+    draw_icon(p, rect, icon, color);
     let resp = resp.on_hover_text(tip);
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1255,260 +1250,35 @@ fn icon_button(
     }
 }
 
-/// `bg` is the colour behind the icon, for parts that cut into others.
-fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32, bg: Color32) {
-    let s = Stroke::new(1.7, color);
-    let at = |x: f32, y: f32| pos2(r.left() + r.width() * x, r.top() + r.height() * y);
-    match icon {
-        Icon::Tool(Tool::Select) => {
-            // Region: a dashed selection box with solid corners.
-            let b = Rect::from_min_max(at(0.05, 0.12), at(0.95, 0.88));
-            let dashed = Shape::dashed_line(
-                &[
-                    b.left_top(),
-                    b.right_top(),
-                    b.right_bottom(),
-                    b.left_bottom(),
-                    b.left_top(),
-                ],
-                Stroke::new(1.2, color),
-                2.5,
-                2.5,
-            );
-            p.extend(dashed);
-            let arm = r.width() * 0.28;
-            let corner = Stroke::new(2.2, color);
-            for (c, dx, dy) in [
-                (b.left_top(), 1.0, 1.0),
-                (b.right_top(), -1.0, 1.0),
-                (b.right_bottom(), -1.0, -1.0),
-                (b.left_bottom(), 1.0, -1.0),
-            ] {
-                p.add(Shape::line(
-                    vec![c + vec2(0.0, dy * arm), c, c + vec2(dx * arm, 0.0)],
-                    corner,
-                ));
-            }
-        }
-        Icon::Tool(Tool::Pen) => {
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let t = i as f32 / 24.0;
-                    at(
-                        0.05 + 0.9 * t,
-                        0.55 - 0.3 * (t * std::f32::consts::TAU * 1.2).sin() * (1.0 - t * 0.3),
-                    )
-                })
-                .collect();
-            p.add(Shape::line(pts, Stroke::new(2.0, color)));
-        }
-        Icon::Tool(Tool::Line) => {
-            p.line_segment([at(0.1, 0.9), at(0.9, 0.1)], Stroke::new(2.0, color));
-        }
-        Icon::Tool(Tool::Arrow) => {
-            p.line_segment([at(0.1, 0.9), at(0.78, 0.22)], Stroke::new(2.0, color));
-            p.add(Shape::convex_polygon(
-                vec![at(0.95, 0.05), at(0.5, 0.18), at(0.82, 0.5)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Tool(Tool::Rect) => {
-            p.rect_stroke(
-                Rect::from_min_max(at(0.08, 0.18), at(0.92, 0.82)),
-                1.0,
-                s,
-                StrokeKind::Middle,
-            );
-        }
-        Icon::Tool(Tool::Ellipse) => {
-            p.add(Shape::ellipse_stroke(
-                r.center(),
-                vec2(r.width() * 0.45, r.height() * 0.36),
-                s,
-            ));
-        }
+/// Paints `icon` in the middle of the button `rect`.
+fn draw_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    use crate::icons;
+    // The icons' 16 points, and 4 more each side for parts reaching past.
+    let r = rect.shrink((BUTTON - 24.0) / 2.0);
+    let svg = match icon {
+        Icon::Tool(Tool::Select) => icons::TOOL_SELECT,
+        Icon::Tool(Tool::Pen) => icons::TOOL_PEN,
+        Icon::Tool(Tool::Line) => icons::TOOL_LINE,
+        Icon::Tool(Tool::Arrow) => icons::TOOL_ARROW,
+        Icon::Tool(Tool::Rect) => icons::TOOL_RECT,
+        Icon::Tool(Tool::Ellipse) => icons::TOOL_ELLIPSE,
         Icon::Tool(Tool::Highlighter) => {
-            p.line_segment(
-                [at(0.1, 0.62), at(0.9, 0.62)],
-                Stroke::new(7.0, Color32::from_rgba_unmultiplied(255, 214, 10, 150)),
-            );
-            p.add(Shape::convex_polygon(
-                vec![
-                    at(0.55, 0.45),
-                    at(0.85, 0.05),
-                    at(1.0, 0.18),
-                    at(0.72, 0.55),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            // Its yellow stroke under it, whatever the button's colour.
+            let ink = Color32::from_rgba_unmultiplied(255, 214, 10, 150);
+            icons::TOOL_HIGHLIGHTER_INK.paint(p, r, ink);
+            icons::TOOL_HIGHLIGHTER
         }
-        Icon::Tool(Tool::Blur) => {
-            for (i, alpha) in [(0, 50u8), (1, 110), (2, 255)] {
-                let rad = r.width() * (0.48 - 0.13 * i as f32);
-                let c = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
-                p.circle_filled(r.center(), rad, c);
-            }
-        }
-        Icon::Tool(Tool::Text) => {
-            // A capital T.
-            p.line_segment([at(0.15, 0.18), at(0.85, 0.18)], Stroke::new(2.2, color));
-            p.line_segment([at(0.5, 0.18), at(0.5, 0.86)], Stroke::new(2.2, color));
-        }
-        Icon::Tool(Tool::Step) => {
-            // A filled marker with a 1 cut out of it, like the ones it places.
-            // Measured in sixteenths of the icon.
-            let u = r.width() / 16.0;
-            p.circle_filled(r.center(), 7.6 * u, color);
-            let one = vec![
-                at(6.1 / 16.0, 5.7 / 16.0),
-                at(8.6 / 16.0, 4.1 / 16.0),
-                at(8.6 / 16.0, 11.9 / 16.0),
-            ];
-            let width = 1.9 * u;
-            // Round the ends, as egui's lines stop square.
-            for end in [one[0], one[2]] {
-                p.circle_filled(end, width / 2.0, bg);
-            }
-            p.add(Shape::line(one, Stroke::new(width, bg)));
-        }
-        Icon::Tool(Tool::Eraser) => {
-            // A tilted eraser, rubber end down-left, with a sparkle cut into it.
-            // Measured in sixteenths of the icon.
-            let u = r.width() / 16.0;
-            let centre = at(0.6, 0.5875);
-            let (along, across) = (vec2(1.0, -1.0).normalized(), vec2(1.0, 1.0).normalized());
-            let place = |x: f32, y: f32| centre + (along * x + across * y) * u;
-            // The eraser from `x0` to `x1` along its length, corners rounded by `rad`.
-            let body = |x0: f32, x1: f32, rad: f32| -> Vec<Pos2> {
-                let h = 3.3;
-                let mut pts = Vec::new();
-                for (cx, cy, start) in [
-                    (x1 - rad, h - rad, 0.0f32),
-                    (x0 + rad, h - rad, 90.0),
-                    (x0 + rad, -h + rad, 180.0),
-                    (x1 - rad, -h + rad, 270.0),
-                ] {
-                    for i in 0..=4 {
-                        let a = (start + 22.5 * i as f32).to_radians();
-                        pts.push(place(cx + rad * a.cos(), cy + rad * a.sin()));
-                    }
-                }
-                pts
-            };
-            p.add(Shape::convex_polygon(body(-6.25, -1.25, 1.0), color, Stroke::NONE));
-            p.add(Shape::closed_line(body(-6.25, 6.25, 1.2), Stroke::new(1.5, color)));
-
-            // Four points joined by curves that bow in towards the middle.
-            let mid = at(0.325, 0.325);
-            let rad = 5.2 * u;
-            let tips = [vec2(0.0, -rad), vec2(rad, 0.0), vec2(0.0, rad), vec2(-rad, 0.0)];
-            let q = rad * 0.12;
-            let bends = [vec2(q, -q), vec2(q, q), vec2(-q, q), vec2(-q, -q)];
-            let mut sparkle = Vec::new();
-            for i in 0..4 {
-                let (a, b, bend) = (tips[i], tips[(i + 1) % 4], bends[i]);
-                for s in 0..8 {
-                    let t = s as f32 / 8.0;
-                    let off = a * (1.0 - t) * (1.0 - t) + bend * 2.0 * t * (1.0 - t) + b * t * t;
-                    sparkle.push(mid + off);
-                }
-            }
-            // Not convex, so filled as a fan from the middle, with an edge
-            // stroke to smooth it. The first pass, wider and in the
-            // background colour, cuts the gap into the eraser.
-            for (fill, edge) in [(bg, 2.6), (color, 0.8)] {
-                let mut mesh = egui::Mesh::default();
-                mesh.colored_vertex(mid, fill);
-                for &pt in &sparkle {
-                    mesh.colored_vertex(pt, fill);
-                }
-                let n = sparkle.len() as u32;
-                for i in 0..n {
-                    mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-                }
-                p.add(mesh);
-                p.add(Shape::closed_line(sparkle.clone(), Stroke::new(edge, fill)));
-            }
-        }
-        Icon::Tool(Tool::Clip) => {
-            // A dashed area with a copy of it lifted off, down and right.
-            let back = Rect::from_min_max(at(0.0, 0.0), at(0.62, 0.62));
-            let dashed = Shape::dashed_line(
-                &[
-                    back.left_top(),
-                    back.right_top(),
-                    back.right_bottom(),
-                    back.left_bottom(),
-                    back.left_top(),
-                ],
-                Stroke::new(1.2, color),
-                2.5,
-                2.0,
-            );
-            p.extend(dashed);
-            let front = Rect::from_min_max(at(0.36, 0.36), at(1.0, 1.0));
-            p.rect_filled(front, 1.5, bg);
-            p.rect_stroke(front, 1.5, Stroke::new(1.7, color), StrokeKind::Inside);
-        }
-        Icon::Tool(Tool::Pixelate) => {
-            let n = 4;
-            let cell = r.width() / n as f32;
-            for y in 0..n {
-                for x in 0..n {
-                    let alpha = [255u8, 90, 170, 40][(x + y * 3) % 4];
-                    let c = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
-                    let min = r.min + vec2(x as f32 * cell, y as f32 * cell);
-                    p.rect_filled(Rect::from_min_size(min, Vec2::splat(cell - 1.0)), 0.5, c);
-                }
-            }
-        }
-        Icon::Tool(Tool::Image) => {
-            // A picture: a frame with a sun and a mountain.
-            let frame = Rect::from_min_max(at(0.0, 0.1), at(1.0, 0.9));
-            p.rect_stroke(frame, 2.0, Stroke::new(1.7, color), StrokeKind::Inside);
-            p.circle_filled(at(0.7, 0.33), r.width() * 0.1, color);
-            p.add(Shape::convex_polygon(
-                vec![at(0.12, 0.78), at(0.4, 0.42), at(0.68, 0.78)],
-                color,
-                Stroke::NONE,
-            ));
-            p.add(Shape::convex_polygon(
-                vec![at(0.5, 0.78), at(0.7, 0.55), at(0.88, 0.78)],
-                color.gamma_multiply(0.6),
-                Stroke::NONE,
-            ));
-        }
-        Icon::Undo | Icon::Redo => {
-            // An arc over the top, ending in a downward arrowhead: like a
-            // counter-clockwise arrow for undo, mirrored for redo.
-            let flip = if matches!(icon, Icon::Redo) {
-                -1.0
-            } else {
-                1.0
-            };
-            let c = pos2(r.center().x, r.center().y + r.height() * 0.12);
-            let rad = r.width() * 0.4;
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let a = 0.5 - (std::f32::consts::PI + 0.5) * i as f32 / 24.0;
-                    pos2(c.x + flip * rad * a.cos(), c.y + rad * a.sin())
-                })
-                .collect();
-            let end = *pts.last().expect("non-empty");
-            p.add(Shape::line(pts, s));
-            p.add(Shape::convex_polygon(
-                vec![
-                    end + vec2(0.0, 5.5),
-                    end + vec2(-4.5, -1.5),
-                    end + vec2(4.5, -1.5),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-    }
+        Icon::Tool(Tool::Blur) => icons::TOOL_BLUR,
+        Icon::Tool(Tool::Text) => icons::TOOL_TEXT,
+        Icon::Tool(Tool::Step) => icons::TOOL_STEP,
+        Icon::Tool(Tool::Eraser) => icons::TOOL_ERASER,
+        Icon::Tool(Tool::Clip) => icons::TOOL_CLIP,
+        Icon::Tool(Tool::Pixelate) => icons::TOOL_PIXELATE,
+        Icon::Tool(Tool::Image) => icons::TOOL_IMAGE,
+        Icon::Undo => icons::TOOL_UNDO,
+        Icon::Redo => icons::TOOL_REDO,
+    };
+    svg.paint(p, r, color);
 }
 
 #[cfg(test)]

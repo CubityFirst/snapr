@@ -1056,7 +1056,7 @@ impl Gallery {
         ui.add_space((ui.available_height() / 2.0 - 140.0).max(0.0));
         ui.vertical_centered(|ui| {
             let (logo, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-            crate::settings_ui::paint_logo(ui.painter(), logo, ACCENT);
+            crate::icons::LOGO.paint(ui.painter(), logo, ACCENT);
             ui.add_space(14.0);
             ui.label(RichText::new("No screenshots yet").heading());
             if !hotkey.is_empty() {
@@ -1163,13 +1163,11 @@ fn drop_zone(ui: &egui::Ui, card: egui::Rect, pointer: egui::Pos2) -> Option<Dir
         p.rect_stroke(r, 5.0, stroke, StrokeKind::Inside);
         // A square split the way the images will be laid out.
         let icon = egui::Rect::from_center_size(r.center() - vec2(0.0, 8.0), vec2(16.0, 16.0));
-        let s = Stroke::new(1.5, text);
-        p.rect_stroke(icon, 2.0, s, StrokeKind::Inside);
-        let (a, b) = match dir {
-            Direction::Horizontal => (icon.center_top(), icon.center_bottom()),
-            Direction::Vertical => (icon.left_center(), icon.right_center()),
+        let svg = match dir {
+            Direction::Horizontal => crate::icons::SPLIT_ACROSS,
+            Direction::Vertical => crate::icons::SPLIT_DOWN,
         };
-        p.line_segment([a, b], s);
+        svg.paint(p, icon, text);
         p.text(
             egui::pos2(r.center().x, icon.bottom() + 12.0),
             egui::Align2::CENTER_CENTER,
@@ -1272,27 +1270,13 @@ fn video_controls(
     // Play / pause.
     let button = egui::Rect::from_min_size(bar.min, vec2(bar.height(), bar.height()));
     let resp = ui.interact(button, ui.id().with("video-play"), Sense::click());
-    let c = button.center();
     let color = if resp.hovered() {
         Color32::WHITE
     } else {
         Color32::from_gray(210)
     };
-    if player.is_paused() {
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![c + vec2(-5.0, -7.0), c + vec2(8.0, 0.0), c + vec2(-5.0, 7.0)],
-            color,
-            Stroke::NONE,
-        ));
-    } else {
-        for dx in [-5.0, 1.5] {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(c + vec2(dx, -7.0), vec2(3.5, 14.0)),
-                1.0,
-                color,
-            );
-        }
-    }
+    let icon = if player.is_paused() { crate::icons::PLAY } else { crate::icons::PAUSE };
+    icon.paint_centred(ui.painter(), button.center(), 20.0, color);
     let tip = if player.is_paused() { "Play" } else { "Pause" };
     if resp.on_hover_text(tip).clicked() {
         player.toggle();

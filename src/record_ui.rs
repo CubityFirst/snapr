@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use egui_wgpu::wgpu;
 use egui_wgpu::winit::Painter;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -841,57 +841,15 @@ enum Icon {
 
 /// A 14-point icon centred on `c`.
 fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.5, color);
-    match icon {
-        Icon::Stop => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(11.0)),
-                1.5,
-                stroke,
-                egui::StrokeKind::Middle,
-            );
-        }
-        Icon::Pause => {
-            for dx in [-3.0, 3.0] {
-                painter.rect_stroke(
-                    Rect::from_center_size(c + vec2(dx, 0.0), vec2(3.0, 12.0)),
-                    1.0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-        Icon::Resume => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    c + vec2(-4.0, -6.0),
-                    c + vec2(6.0, 0.0),
-                    c + vec2(-4.0, 6.0),
-                ],
-                Color32::TRANSPARENT,
-                stroke,
-            ));
-        }
-        Icon::Restart => {
-            // Most of a circle, with an arrowhead at its open end.
-            let r = 5.5;
-            let points: Vec<Pos2> = (0..=20)
-                .map(|i| {
-                    let a = -std::f32::consts::FRAC_PI_2 + 0.5 + i as f32 / 20.0 * 5.3;
-                    c + vec2(a.cos(), a.sin()) * r
-                })
-                .collect();
-            let tip = *points.last().unwrap();
-            painter.add(egui::Shape::line(points, stroke));
-            painter.line_segment([tip, tip + vec2(0.0, 4.0)], stroke);
-            painter.line_segment([tip, tip + vec2(4.0, 0.5)], stroke);
-        }
-        Icon::Abort => {
-            let d = 4.5;
-            painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
-            painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
-        }
-    }
+    use crate::icons;
+    let svg = match icon {
+        Icon::Stop => icons::RECORD_STOP,
+        Icon::Pause => icons::RECORD_PAUSE,
+        Icon::Resume => icons::RECORD_RESUME,
+        Icon::Restart => icons::RECORD_RESTART,
+        Icon::Abort => icons::RECORD_ABORT,
+    };
+    svg.paint_centred(painter, c, 14.0, color);
 }
 
 #[cfg(test)]

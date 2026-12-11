@@ -87,6 +87,25 @@ impl Offscreen {
         self.last = Some(out);
     }
 
+    /// Tessellates the last frame, as drawing it would; returns how many
+    /// triangles that made.
+    pub fn tessellate(&self) -> usize {
+        let out = self.last.as_ref().expect("ran at least once");
+        let prims = self.ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        prims
+            .iter()
+            .map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.indices.len() / 3,
+                egui::epaint::Primitive::Callback(_) => 0,
+            })
+            .sum()
+    }
+
+    /// How many textures the context holds: the font atlas, and any images.
+    pub fn textures(&self) -> usize {
+        self.ctx.tex_manager().read().num_allocated()
+    }
+
     /// Draws the last frame and saves it to `target/<name>.png`.
     pub fn save(&mut self, name: &str) {
         let [w, h] = self.size;

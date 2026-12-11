@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use egui::{
-    Color32, CornerRadius, Margin, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    Color32, CornerRadius, Margin, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
     WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 
@@ -346,18 +346,12 @@ pub fn switch(ui: &mut Ui, on: &mut bool, text: impl Into<WidgetText>) -> Respon
             let center = pos2(x, rect.center().y);
             let knob = if on { Color32::WHITE } else { p.text_weak };
             painter.circle_filled(center, radius, knob);
-            if on {
-                let mark = [vec2(-3.5, 0.0), vec2(-1.0, 2.5), vec2(3.5, -2.5)];
-                painter.add(Shape::line(
-                    mark.iter().map(|d| center + *d).collect(),
-                    Stroke::new(1.8, ACCENT),
-                ));
+            let (mark, color) = if on {
+                (crate::icons::SWITCH_ON, ACCENT)
             } else {
-                let s = Stroke::new(1.6, p.control);
-                let d = 2.5;
-                painter.line_segment([center + vec2(-d, -d), center + vec2(d, d)], s);
-                painter.line_segment([center + vec2(d, -d), center + vec2(-d, d)], s);
-            }
+                (crate::icons::SWITCH_OFF, p.control)
+            };
+            mark.paint_centred(painter, center, 10.0, color);
         },
         *on,
     );
@@ -381,16 +375,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) ->
             let radius = CornerRadius::same(5);
             if checked {
                 painter.rect_filled(rect, radius, ACCENT);
-                let at = |x: f32, y: f32| {
-                    pos2(
-                        rect.left() + rect.width() * x,
-                        rect.top() + rect.height() * y,
-                    )
-                };
-                painter.add(Shape::line(
-                    vec![at(0.26, 0.52), at(0.43, 0.69), at(0.75, 0.33)],
-                    Stroke::new(2.0, ON_ACCENT),
-                ));
+                crate::icons::CHECK.paint(painter, rect, ON_ACCENT);
             } else {
                 let (fill, stroke) = if response.hovered() && enabled {
                     (p.control_hover, p.stroke_hover)

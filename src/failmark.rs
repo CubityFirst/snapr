@@ -3,8 +3,9 @@
 //! tile with a warning triangle on its Recent card. Red where every upload
 //! failed; amber where one failed but another gave it a link.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 
+use crate::icons;
 use crate::theme::Palette;
 
 /// A file whose uploads failed at `failed` (destination names); `linked`
@@ -66,17 +67,9 @@ pub fn glyph(painter: &Painter, p: &Palette, c: Pos2, size: f32, f: &Failure) {
     } else {
         (RED, Color32::WHITE)
     };
-    let (h, w) = (size, size * 1.12);
-    let corners = vec![
-        pos2(c.x, c.y - h / 2.0),
-        pos2(c.x + w / 2.0, c.y + h / 2.0),
-        pos2(c.x - w / 2.0, c.y + h / 2.0),
-    ];
-    // The stroke rounds its corners off a little.
-    painter.add(egui::Shape::convex_polygon(corners, fill, Stroke::new(1.0, fill)));
-    let top = c.y - h * 0.12;
-    painter.line_segment([pos2(c.x, top), pos2(c.x, c.y + h * 0.18)], Stroke::new(1.3, bang));
-    painter.circle_filled(pos2(c.x, c.y + h * 0.33), 0.8, bang);
+    let rect = Rect::from_center_size(c, icons::WARNING_BOX * size);
+    icons::WARNING.paint(painter, rect, fill);
+    icons::WARNING_MARK.paint(painter, rect, bang);
 }
 
 /// The warning triangle as a widget, before the status in text.
