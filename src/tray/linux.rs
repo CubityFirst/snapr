@@ -1,6 +1,8 @@
 //! Linux tray icon via the StatusNotifierItem D-Bus protocol (KDE, most
 //! desktops; GNOME needs the AppIndicator extension).
 
+use std::sync::{Arc, Mutex};
+
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 
@@ -15,6 +17,13 @@ struct Sni {
     /// How far the uploads have got, while there are any.
     progress: Option<super::Progress>,
     color: [u8; 4],
+    /// A double-click does something, so a click waits to see if another
+    /// follows.
+    double_click: bool,
+    /// The click waiting for a second one, numbered so that a wait that's
+    /// over can tell if its click is still the one waiting.
+    pending: Arc<Mutex<Option<u64>>>,
+    clicks: u64,
 }
 
 impl ksni::Tray for Sni {
@@ -40,8 +49,30 @@ impl ksni::Tray for Sni {
         }]
     }
 
+    /// A left-click, which the host sends for each click of a double-click
+    /// too, so they're counted here.
     fn activate(&mut self, _x: i32, _y: i32) {
-        (self.callback)(TrayAction::Click);
+        if !self.double_click {
+            return (self.callback)(TrayAction::Click);
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if pending.take().is_some() {
+            drop(pending);
+            return (self.callback)(TrayAction::DoubleClick);
+        }
+        self.clicks += 1;
+        let click = self.clicks;
+        *pending = Some(click);
+        let (waiting, callback) = (self.pending.clone(), self.callback.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(super::DOUBLE_CLICK_WAIT_MIN);
+            let mut waiting = waiting.lock().unwrap();
+            if *waiting == Some(click) {
+                *waiting = None;
+                drop(waiting);
+                callback(TrayAction::Click);
+            }
+        });
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -86,6 +117,9 @@ impl Tray {
             callback,
             progress: None,
             color: super::color(TrayIconStyle::default()),
+            double_click: false,
+            pending: Arc::default(),
+            clicks: 0,
         };
         let handle = sni.spawn().map_err(|e| format!("tray unavailable: {e}"))?;
         Ok(Self { handle })
@@ -101,9 +135,11 @@ impl Tray {
         self.handle.update(|t| t.recording = recording);
     }
 
-    /// A left-click always sends `TrayAction::Click` here: the menu is only
-    /// shown by a right-click.
-    pub fn set_click(&self, _click: TrayClick) {}
+    /// A left-click always sends `TrayAction::Click` here (or makes half of
+    /// a `DoubleClick`): the menu is only shown by a right-click.
+    pub fn set_click(&self, _click: TrayClick, double_click: bool) {
+        self.handle.update(|t| t.double_click = double_click);
+    }
 
     /// Shows how far the uploads have got on the icon, or the plain icon
     /// with `None`.

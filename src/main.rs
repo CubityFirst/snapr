@@ -374,6 +374,20 @@ impl App {
         self.open_session(event_loop, purpose);
     }
 
+    /// Does what clicking or double-clicking the tray icon is set to.
+    fn tray_click(&mut self, event_loop: &ActiveEventLoop, click: TrayClick) {
+        match click {
+            // `Menu` never gets here: the tray shows the menu itself.
+            TrayClick::Open | TrayClick::Menu => self.open_main_window(event_loop, Page::Recent),
+            TrayClick::Record => self.toggle_recording(event_loop),
+            // Not a second capture on top of one already open (say, from
+            // a double-click while it does nothing).
+            _ if !self.sessions.is_empty() => {}
+            TrayClick::Capture => self.start_capture(event_loop),
+            TrayClick::Tool(action) => self.run_tool(event_loop, action),
+        }
+    }
+
     /// The record hotkey: stops the recording in progress, or picks a region
     /// to start one.
     fn toggle_recording(&mut self, event_loop: &ActiveEventLoop) {
@@ -981,7 +995,7 @@ impl App {
         }
         if let Some(t) = &self.tray {
             t.set_hotkey(tray_hotkey(&new.hotkey));
-            t.set_click(new.tray_click);
+            t.set_click(new.tray_click, new.tray_double_click.is_some());
             t.set_style(new.tray_icon);
         }
         if new.theme != self.settings.theme {
@@ -1681,7 +1695,7 @@ impl ApplicationHandler<UserEvent> for App {
             .flatten();
         match Tray::new(hotkey, callback) {
             Ok(t) => {
-                t.set_click(self.settings.tray_click);
+                t.set_click(self.settings.tray_click, self.settings.tray_double_click.is_some());
                 t.set_style(self.settings.tray_icon);
                 #[cfg(windows)]
                 {
@@ -1738,18 +1752,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.recording_done(event_loop, id, result, ctx);
                 self.quit_if_once_done(event_loop);
             }
-            UserEvent::Tray(TrayAction::Click) => match self.settings.tray_click {
-                // `Menu` never gets here: the tray shows the menu itself.
-                TrayClick::Open | TrayClick::Menu => {
-                    self.open_main_window(event_loop, Page::Recent)
+            UserEvent::Tray(TrayAction::Click) => self.tray_click(event_loop, self.settings.tray_click),
+            UserEvent::Tray(TrayAction::DoubleClick) => {
+                if let Some(click) = self.settings.tray_double_click {
+                    self.tray_click(event_loop, click);
                 }
-                TrayClick::Record => self.toggle_recording(event_loop),
-                // Not a second capture on top of one already open (say, from
-                // a double-click).
-                _ if !self.sessions.is_empty() => {}
-                TrayClick::Capture => self.start_capture(event_loop),
-                TrayClick::Tool(action) => self.run_tool(event_loop, action),
-            },
+            }
             UserEvent::Tray(TrayAction::Recent) => self.open_main_window(event_loop, Page::Recent),
             UserEvent::Tray(TrayAction::Settings) => {
                 self.open_main_window(event_loop, Page::Settings)
