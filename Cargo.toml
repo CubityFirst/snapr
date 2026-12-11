@@ -18,6 +18,8 @@ dirs = "7.0.0"
 egui = "0.36"
 egui-wgpu = { version = "0.36", features = ["winit"] }
 egui-winit = "0.36"
+# The icon bar's icons (src/icons.rs): SVGs, drawn by resvg.
+egui_extras = { version = "0.36", default-features = false, features = ["svg"] }
 epaint_default_fonts = "0.36"
 fastrand = "2.5.0"
 hmac = "0.13.0"

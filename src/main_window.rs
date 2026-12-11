@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Color32, Rect, Sense, Shape, Stroke, Vec2, vec2};
 use egui_wgpu::winit::Painter;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -18,6 +18,7 @@ use winit::window::{Icon, Window};
 use crate::capture::{self, DisplayInfo, WindowInfo};
 use crate::gallery::{self, Gallery};
 use crate::gpu::Gpu;
+use crate::icons;
 use crate::output::{Transfer, Transfers};
 use crate::settings::{Settings, SpeedUnit, ToolAction, Upload};
 use crate::settings_ui::{self, Form};
@@ -236,6 +237,22 @@ enum NavIcon {
     Folder,
     /// Checks for updates; `ready` (in the accent) once a newer snapr is.
     Update { ready: bool },
+}
+
+impl NavIcon {
+    /// Its picture, painted on the 24-point square in the middle of the
+    /// button.
+    fn svg(self) -> icons::Svg {
+        match self {
+            NavIcon::Capture => icons::NAV_CAPTURE,
+            NavIcon::Recent => icons::NAV_RECENT,
+            NavIcon::Tools => icons::NAV_TOOLS,
+            NavIcon::Stats => icons::NAV_STATS,
+            NavIcon::Settings => icons::NAV_SETTINGS,
+            NavIcon::Folder => icons::NAV_FOLDER,
+            NavIcon::Update { .. } => icons::NAV_UPDATE,
+        }
+    }
 }
 
 pub struct MainWindow {
@@ -856,30 +873,31 @@ fn settings_page(
 /// that's showing tinted with it.
 fn nav_button(ui: &mut egui::Ui, icon: NavIcon, selected: bool, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+    paint_nav_button(ui, rect, icon, selected, resp.hovered());
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// An icon bar button's background and icon, for the state it's in.
+fn paint_nav_button(ui: &egui::Ui, rect: Rect, icon: NavIcon, selected: bool, hovered: bool) {
     let palette = theme::palette(ui);
-    let capture = matches!(icon, NavIcon::Capture);
-    let accent = capture || matches!(icon, NavIcon::Update { ready: true });
+    let accent = matches!(icon, NavIcon::Capture | NavIcon::Update { ready: true });
     let (fill, fg) = if accent {
         // snapr's logo, in its blue; an update, to catch the eye.
-        if resp.hovered() {
+        if hovered {
             (palette.control_hover, theme::ACCENT_HOVER)
         } else {
             (Color32::TRANSPARENT, ACCENT)
         }
     } else if selected {
         (palette.selected, ACCENT)
-    } else if resp.hovered() {
+    } else if hovered {
         (palette.control_hover, palette.text_strong)
     } else {
         (Color32::TRANSPARENT, palette.text_weak)
     };
-    let p = ui.painter();
-    p.rect_filled(rect, 9.0, fill);
-    // The logo on its 32-unit grid comes out crisp at 24 px.
-    let inset = if capture { 8.0 } else { 10.0 };
-    draw_icon(p, rect.shrink(inset), icon, fg);
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.painter().rect_filled(rect, 9.0, fill);
+    icon.svg().paint(ui, rect.shrink(8.0), fg);
 }
 
 /// What the update button says: `None` unless a newer snapr is installed
@@ -1005,90 +1023,10 @@ fn ellipsize(s: &str, max: usize) -> String {
     out
 }
 
-fn draw_icon(p: &egui::Painter, r: Rect, icon: NavIcon, color: Color32) {
-    let s = Stroke::new(1.8, color);
-    let at = |x: f32, y: f32| pos2(r.left() + r.width() * x, r.top() + r.height() * y);
-    match icon {
-        NavIcon::Capture => crate::settings_ui::paint_logo(p, r, color),
-        NavIcon::Recent => {
-            // A 2×2 grid of pictures.
-            let gap = r.width() * 0.12;
-            let cell = (r.width() - gap) / 2.0;
-            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let min = r.min + vec2(x * (cell + gap), y * (cell + gap));
-                p.rect_stroke(
-                    Rect::from_min_size(min, Vec2::splat(cell)),
-                    2.0,
-                    s,
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        NavIcon::Tools => {
-            // A toolbox: a handle on top, the lid's seam across the
-            // middle, and a latch where it meets the front. Drawn on a
-            // 24-unit grid.
-            let g = |x: f32, y: f32| at(x / 24.0, y / 24.0);
-            let rounded = |min: Pos2, max: Pos2, round: f32| {
-                let rect = Rect::from_min_max(min, max);
-                p.rect_stroke(rect, round, s, egui::StrokeKind::Middle);
-            };
-            rounded(g(8.5, 4.0), g(15.5, 8.0), 1.25);
-            rounded(g(2.5, 8.0), g(21.5, 20.5), 1.7);
-            p.line_segment([g(2.5, 13.5), g(10.5, 13.5)], s);
-            p.line_segment([g(13.5, 13.5), g(21.5, 13.5)], s);
-            rounded(g(10.5, 12.0), g(13.5, 15.0), 0.5);
-        }
-        NavIcon::Stats => {
-            // Three columns of rising height on a baseline.
-            let w = r.width() * 0.2;
-            for (x, h) in [(0.12, 0.45), (0.5, 0.75), (0.88, 0.3)] {
-                let col = Rect::from_min_max(
-                    pos2(at(x, 0.0).x - w / 2.0, at(0.0, 0.92 - h).y),
-                    pos2(at(x, 0.0).x + w / 2.0, at(0.0, 0.92).y),
-                );
-                p.rect_filled(col, 1.5, color);
-            }
-            p.line_segment([at(-0.05, 1.0), at(1.05, 1.0)], s);
-        }
-        NavIcon::Settings => {
-            // A gear: eight teeth around a ring.
-            let c = r.center();
-            let (outer, inner) = (r.width() * 0.5, r.width() * 0.36);
-            let pts: Vec<Pos2> = (0..32)
-                .map(|i| {
-                    let a = i as f32 / 32.0 * std::f32::consts::TAU;
-                    let tooth = (i / 2) % 2 == 0;
-                    let rad = if tooth { outer } else { inner };
-                    c + vec2(a.cos(), a.sin()) * rad
-                })
-                .collect();
-            p.add(Shape::closed_line(pts, s));
-            p.circle_stroke(c, r.width() * 0.15, s);
-        }
-        NavIcon::Folder => {
-            let pts = vec![
-                at(0.0, 0.15),
-                at(0.38, 0.15),
-                at(0.48, 0.3),
-                at(1.0, 0.3),
-                at(1.0, 0.88),
-                at(0.0, 0.88),
-            ];
-            p.add(Shape::closed_line(pts, s));
-        }
-        NavIcon::Update { .. } => {
-            // An arrow pointing up out of a ring.
-            p.circle_stroke(r.center(), r.width() * 0.48, s);
-            p.line_segment([at(0.5, 0.74), at(0.5, 0.28)], s);
-            p.add(Shape::line(vec![at(0.3, 0.48), at(0.5, 0.28), at(0.7, 0.48)], s));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
 
     #[test]
     fn opening_size_fits_the_screen() {
@@ -1174,6 +1112,98 @@ mod tests {
                     });
                 egui::CentralPanel::default().show(root, |_| {});
             });
+        }
+    }
+
+    /// Renders every icon bar button at rest, hovered and selected, in the
+    /// dark theme and the light one, at 100%, 150% and 200% to
+    /// `target/nav-icons-<percent>.png`: `cargo test nav_icons_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn nav_icons_preview() {
+        let icons = [
+            NavIcon::Capture,
+            NavIcon::Recent,
+            NavIcon::Tools,
+            NavIcon::Stats,
+            NavIcon::Settings,
+            NavIcon::Folder,
+            NavIcon::Update { ready: false },
+            NavIcon::Update { ready: true },
+        ];
+        // At rest, hovered, selected.
+        let states = [(false, false), (false, true), (true, false)];
+        let (cell, pad) = (46.0, 8.0);
+        let column = pad * 2.0 + cell * states.len() as f32;
+        let size = vec2(column * 2.0, pad * 2.0 + cell * icons.len() as f32);
+        for ppp in [1.0, 1.5, 2.0] {
+            let name = format!("nav-icons-{}", (ppp * 100.0) as u32);
+            let px = [(size.x * ppp) as u32, (size.y * ppp) as u32];
+            crate::preview::render(&name, px, ppp, |root| {
+                crate::theme::apply(root.ctx());
+                for (i, theme) in [egui::Theme::Dark, egui::Theme::Light].into_iter().enumerate() {
+                    let area = Rect::from_min_size(pos2(column * i as f32, 0.0), vec2(column, size.y));
+                    let mut ui = root.new_child(egui::UiBuilder::new().max_rect(area));
+                    *ui.visuals_mut() = root.ctx().style_of(theme).visuals.clone();
+                    ui.painter().rect_filled(area, 0.0, theme::palette(&ui).nav);
+                    for (row, &icon) in icons.iter().enumerate() {
+                        for (col, &(selected, hovered)) in states.iter().enumerate() {
+                            let min = area.min + vec2(pad + cell * col as f32, pad + cell * row as f32);
+                            let rect = Rect::from_min_size(min, Vec2::splat(40.0));
+                            paint_nav_button(&ui, rect, icon, selected, hovered);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Times the icon bar's buttons in a fresh context, as the main window
+    /// opening draws them: the first frame (with any SVG rasterising and
+    /// uploading) against the ones after, and the textures it ends up with:
+    /// `cargo test --release nav_icons_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn nav_icons_timing() {
+        let icons = [
+            NavIcon::Capture,
+            NavIcon::Recent,
+            NavIcon::Tools,
+            NavIcon::Stats,
+            NavIcon::Settings,
+            NavIcon::Folder,
+            NavIcon::Update { ready: false },
+        ];
+        for ppp in [1.0f32, 1.5, 2.0] {
+            // Twice: the first context pays for setting up the GPU and fonts.
+            for round in 0..2 {
+                let px = [(60.0 * ppp) as u32, (360.0 * ppp) as u32];
+                let mut screen = crate::preview::Offscreen::new(px, ppp);
+                let mut ui = |root: &mut egui::Ui| {
+                    crate::theme::apply(root.ctx());
+                    for (i, &icon) in icons.iter().enumerate() {
+                        let rect = Rect::from_min_size(pos2(10.0, 10.0 + 48.0 * i as f32), Vec2::splat(40.0));
+                        paint_nav_button(root, rect, icon, false, false);
+                    }
+                };
+                let (mut frames, mut tessellated, mut triangles) = (Vec::new(), Vec::new(), 0);
+                for _ in 0..4 {
+                    let start = Instant::now();
+                    screen.run(Vec::new(), &mut ui);
+                    frames.push(format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0));
+                    let start = Instant::now();
+                    triangles = screen.tessellate();
+                    tessellated.push(format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0));
+                }
+                if round == 1 {
+                    println!(
+                        "ppp {ppp}: frames {} ms, tessellating {} ms, {triangles} triangles, {} textures",
+                        frames.join(", "),
+                        tessellated.join(", "),
+                        screen.textures()
+                    );
+                }
+            }
         }
     }
 

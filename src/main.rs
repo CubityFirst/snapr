@@ -32,6 +32,7 @@ mod gpu;
 mod hdr;
 mod history;
 mod hotkey;
+mod icons;
 #[cfg(windows)]
 mod install;
 mod locale;
