@@ -128,7 +128,9 @@ enum UserEvent {
     RemoteDeleted(PathBuf, String, Result<(), String>),
     /// A saved screenshot's corner preview was decoded.
     /// `None` for a file without a picture, which gets an icon.
-    ToastReady(PathBuf, Option<egui::ColorImage>),
+    /// A corner preview's picture was decoded; with the destinations its
+    /// uploads failed at.
+    ToastReady(PathBuf, Option<egui::ColorImage>, Vec<String>),
     /// Mouse input for the corner preview, when it's an X11 window.
     #[cfg(target_os = "linux")]
     ToastX11(x11::X11Event),
@@ -295,9 +297,6 @@ struct App {
     /// The latest upload's screenshot and link, for a preview that's still
     /// being decoded when the upload finishes.
     last_upload: Option<(PathBuf, String)>,
-    /// The last file whose uploads finished with some failing, and the
-    /// destinations that failed, for its preview to point out.
-    last_failed: Option<(PathBuf, Vec<String>)>,
     /// Files whose corner preview waits until their uploads finish, so it
     /// can carry the link: with the preview already made (recordings), or
     /// `None` to decode it then.
@@ -629,7 +628,7 @@ impl App {
             if uploading {
                 self.toast_after_upload.insert(path, Some(preview));
             } else {
-                self.show_toast(event_loop, path, Some(preview));
+                self.show_toast(event_loop, path, Some(preview), Vec::new());
             }
         }
     }
@@ -1306,6 +1305,11 @@ impl App {
             if let Some(w) = &mut self.main_window {
                 w.gallery.add(path.clone());
             }
+            // Its link from an earlier upload isn't this one's: if this one
+            // fails everywhere, its preview mustn't offer that link.
+            if self.last_upload.as_ref().is_some_and(|(p, _)| *p == path) {
+                self.last_upload = None;
+            }
             if self.settings.show_toast {
                 self.toast_after_upload.insert(path.clone(), None);
             }
@@ -1469,7 +1473,9 @@ impl App {
     }
 
     /// Decodes a saved screenshot for the corner preview, off the event loop.
-    fn prepare_toast(&self, path: PathBuf) {
+    /// `failed` goes along with it, so another file's uploads finishing in
+    /// the meantime can't change what this one's preview shows.
+    fn prepare_toast(&self, path: PathBuf, failed: Vec<String>) {
         let proxy = Mutex::new(self.proxy.clone());
         let ffmpeg = self.settings.ffmpeg_path.clone();
         std::thread::spawn(move || {
@@ -1477,7 +1483,7 @@ impl App {
             let _ = proxy
                 .lock()
                 .unwrap()
-                .send_event(UserEvent::ToastReady(path, image));
+                .send_event(UserEvent::ToastReady(path, image, failed));
         });
     }
 
@@ -1486,6 +1492,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         path: PathBuf,
         image: Option<egui::ColorImage>,
+        failed: Vec<String>,
     ) {
         let gpu = match self.gpu.open() {
             Ok(gpu) => gpu,
@@ -1496,12 +1503,6 @@ impl App {
             .as_ref()
             .filter(|(p, _)| *p == path)
             .map(|(_, l)| l.clone());
-        let failed = self
-            .last_failed
-            .as_ref()
-            .filter(|(p, _)| *p == path)
-            .map(|(_, f)| f.clone())
-            .unwrap_or_default();
         // A new capture replaces the previous preview.
         self.toast = None;
         #[cfg(target_os = "linux")]
@@ -1794,7 +1795,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if uploading {
                         self.toast_after_upload.insert(path.clone(), None);
                     } else {
-                        self.prepare_toast(path.clone());
+                        self.prepare_toast(path.clone(), Vec::new());
                     }
                 }
                 if let Some(w) = &mut self.main_window {
@@ -1841,15 +1842,9 @@ impl ApplicationHandler<UserEvent> for App {
                     w.gallery.set_failed(&path, failed.clone());
                     w.window.request_redraw();
                 }
-                if !failed.is_empty() {
-                    self.last_failed = Some((path.clone(), failed));
-                } else if self.last_failed.as_ref().is_some_and(|(p, _)| *p == path) {
-                    // Uploaded again, and it worked this time.
-                    self.last_failed = None;
-                }
                 match self.toast_after_upload.remove(&path) {
-                    Some(Some(preview)) => self.show_toast(event_loop, path, Some(preview)),
-                    Some(None) => self.prepare_toast(path),
+                    Some(Some(preview)) => self.show_toast(event_loop, path, Some(preview), failed),
+                    Some(None) => self.prepare_toast(path, failed),
                     None => {}
                 }
             }
@@ -1887,7 +1882,9 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 self.gallery_notice(event_loop, msg, is_error);
             }
-            UserEvent::ToastReady(path, image) => self.show_toast(event_loop, path, image),
+            UserEvent::ToastReady(path, image, failed) => {
+                self.show_toast(event_loop, path, image, failed)
+            }
             #[cfg(target_os = "linux")]
             UserEvent::ToastX11(e) => {
                 let action = self.toast.as_mut().and_then(|t| t.on_x11_event(e));
@@ -2667,7 +2664,6 @@ fn main() {
         last_event: Instant::now(),
         trimmed: false,
         last_upload: None,
-        last_failed: None,
         toast_after_upload: HashMap::new(),
         redact_image: None,
         capture_at: None,

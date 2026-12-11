@@ -164,7 +164,7 @@ impl Output {
             // Uploads still running for each file, and the destinations
             // that failed it so far.
             let mut pending: HashMap<PathBuf, usize> = HashMap::new();
-            let mut failures: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            let mut failures = Failures::default();
             let mut waiting: Vec<Sender<()>> = Vec::new();
             // Each file's uploads, to pick the link it gets.
             let mut batches: HashMap<u64, Batch> = HashMap::new();
@@ -270,12 +270,25 @@ impl Output {
                         notify(Event::UploadsStarted);
                     }
                     Job::UploadFile(file, mut ctx) => {
+                        // Failing before any upload starts finishes the
+                        // file's uploads, unless an earlier one is still
+                        // running: then that one finishes them, and reports
+                        // this failure too.
+                        let mut fail_early = |failed: Vec<String>| {
+                            if pending.contains_key(&file) {
+                                for name in failed {
+                                    failures.failed(&file, name);
+                                }
+                            } else {
+                                notify(Event::UploadsFinished {
+                                    path: file.clone(),
+                                    failed,
+                                });
+                            }
+                        };
                         if config.uploads.is_empty() {
                             notify(Event::Failed(NO_DESTINATIONS.into()));
-                            notify(Event::UploadsFinished {
-                                path: file,
-                                failed: Vec::new(),
-                            });
+                            fail_early(Vec::new());
                             continue;
                         }
                         // Read as it's sent, so big recordings aren't
@@ -283,10 +296,7 @@ impl Output {
                         let body = Body::File(file.clone());
                         if let Err(e) = body.len() {
                             notify(Event::Failed(format!("upload failed: {e}")));
-                            notify(Event::UploadsFinished {
-                                path: file,
-                                failed: everywhere(&config),
-                            });
+                            fail_early(everywhere(&config));
                             continue;
                         }
                         *pending.entry(file.clone()).or_default() += config.uploads.len();
@@ -323,6 +333,11 @@ impl Output {
                         let copy_link = b.copy_link;
                         let link = match result {
                             Ok(url) => {
+                                // Each destination's latest result counts:
+                                // a retry that got there isn't a failure.
+                                if let Some(p) = &path {
+                                    failures.worked(p, &name);
+                                }
                                 notify(Event::Uploaded {
                                     name: name.clone(),
                                     url: url.clone(),
@@ -335,7 +350,7 @@ impl Output {
                                 } else {
                                     notify(Event::Failed(format!("upload to {name} failed: {e}")));
                                     if let Some(p) = &path {
-                                        failures.entry(p.clone()).or_default().push(name);
+                                        failures.failed(p, name);
                                     }
                                 }
                                 b.failed(&id)
@@ -363,7 +378,7 @@ impl Output {
                             *left -= 1;
                             if *left == 0 {
                                 pending.remove(&p);
-                                let failed = failures.remove(&p).unwrap_or_default();
+                                let failed = failures.take(&p);
                                 notify(Event::UploadsFinished { path: p, failed });
                             }
                         }
@@ -467,6 +482,32 @@ impl Output {
 }
 
 const NO_DESTINATIONS: &str = "upload failed: no upload destinations are set up and enabled";
+
+/// The destinations each file's uploads failed at, while they run. Only
+/// each destination's latest result counts, so a file uploaded again while
+/// it's still uploading isn't marked failed somewhere the retry got to.
+#[derive(Debug, Default)]
+struct Failures(HashMap<PathBuf, Vec<String>>);
+
+impl Failures {
+    fn failed(&mut self, path: &Path, name: String) {
+        let names = self.0.entry(path.to_owned()).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    fn worked(&mut self, path: &Path, name: &str) {
+        if let Some(names) = self.0.get_mut(path) {
+            names.retain(|n| n != name);
+        }
+    }
+
+    /// The file's failures, once its uploads have all finished.
+    fn take(&mut self, path: &Path) -> Vec<String> {
+        self.0.remove(path).unwrap_or_default()
+    }
+}
 
 /// Every destination's name, for an upload that failed before any started.
 fn everywhere(config: &Config) -> Vec<String> {
@@ -958,6 +999,22 @@ mod tests {
         assert_eq!(percent_done(&[transfer(50, 200)]), Some(25));
         assert_eq!(percent_done(&[transfer(100, 100), transfer(0, 300)]), Some(25));
         assert_eq!(percent_done(&[transfer(500, 100)]), Some(100));
+    }
+
+    #[test]
+    fn a_destination_counts_as_failed_by_its_latest_result() {
+        let (a, b) = (Path::new("a.png"), Path::new("b.png"));
+        let mut f = Failures::default();
+        // The same file uploaded twice at once: R2 fails, then works, and
+        // catbox fails both times.
+        f.failed(a, "R2".into());
+        f.failed(a, "catbox".into());
+        f.worked(a, "R2");
+        f.failed(a, "catbox".into());
+        f.failed(b, "R2".into());
+        assert_eq!(f.take(a), ["catbox"]);
+        assert!(f.take(a).is_empty());
+        assert_eq!(f.take(b), ["R2"]);
     }
 
     #[test]
