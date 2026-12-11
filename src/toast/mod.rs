@@ -4,7 +4,8 @@
 //! into another app. It goes away by itself after a few seconds, unless the
 //! mouse is over it. A finger has no middle or right button, so a tap shows
 //! Open, Copy and Close buttons, and a second tap picks one; swiping it left
-//! or right dismisses it.
+//! or right dismisses it. If an upload failed, the text under or beside
+//! the picture says so (see `failmark`).
 
 // `Backend` only has its X11 variant on Linux.
 #![cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns))]
@@ -111,6 +112,8 @@ pub struct Toast {
     texture: Option<egui::TextureHandle>,
     pub path: PathBuf,
     pub link: Option<String>,
+    /// The destinations it couldn't be uploaded to, by name.
+    failed: Vec<String>,
     /// A recording rather than a screenshot: the preview is its first frame.
     pub video: bool,
     size: ToastSize,
@@ -143,13 +146,14 @@ struct Swipe {
 
 impl Toast {
     /// `send_x11` passes on an X11 toast's input, from its own thread.
-    #[cfg_attr(target_os = "linux", allow(clippy::too_many_arguments))]
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         event_loop: &ActiveEventLoop,
         gpu: &Gpu,
         path: PathBuf,
         image: Option<egui::ColorImage>,
         link: Option<String>,
+        failed: Vec<String>,
         size: ToastSize,
         icons: bool,
         #[cfg(target_os = "linux")] send_x11: impl Fn(X11Event) + Send + 'static,
@@ -200,6 +204,7 @@ impl Toast {
             texture,
             path,
             link,
+            failed,
             video,
             size,
             icons,
@@ -551,6 +556,7 @@ impl Toast {
             texture: texture.as_ref(),
             path: &self.path,
             link: self.link.as_deref(),
+            failed: &self.failed,
             video: self.video,
             size: self.size,
             icons: self.icons,
@@ -587,6 +593,8 @@ struct Contents<'a> {
     texture: Option<&'a egui::TextureHandle>,
     path: &'a std::path::Path,
     link: Option<&'a str>,
+    /// The destinations it couldn't be uploaded to.
+    failed: &'a [String],
     video: bool,
     size: ToastSize,
     icons: bool,
@@ -612,6 +620,11 @@ impl Contents<'_> {
         if self.buttons {
             self.touch_buttons(ui, window);
         }
+    }
+
+    /// How its uploads failed, if they did.
+    fn failure(&self) -> Option<crate::failmark::Failure<'_>> {
+        crate::failmark::Failure::new(self.failed, self.link.is_some())
     }
 
     /// Open, Copy and Close, over a dimmed toast, for a finger to pick.
@@ -660,19 +673,29 @@ impl Contents<'_> {
             ui.spacing_mut().item_spacing.x = ICON_GAP;
             self.caption(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.hints(ui);
+                // A failed upload takes the hints' place: it matters more.
+                match self.failure() {
+                    Some(f) => {
+                        let color = f.color(crate::theme::palette(ui));
+                        let text = RichText::new(f.text()).strong().size(12.0).color(color);
+                        ui.add(egui::Label::new(text).truncate());
+                        crate::failmark::glyph_widget(ui, &f);
+                    }
+                    None => self.hints(ui),
+                }
             });
         });
     }
 
-    /// A thumbnail, with the caption, the link (or the file's name) and the
-    /// hints beside it.
+    /// A thumbnail, with the caption, the link (or the file's name, or that
+    /// an upload failed) and the hints beside it.
     fn compact(&self, ui: &mut egui::Ui) {
         let thumb = egui::vec2(COMPACT_THUMB.0, COMPACT_THUMB.1);
         let (rect, _) = ui.allocate_exact_size(thumb, egui::Sense::hover());
         self.picture(ui, rect, 14.0);
         let p = crate::theme::palette(ui);
         let (second, color) = match self.link {
+            _ if let Some(f) = self.failure() => (f.text(), f.color(p)),
             Some(link) => (link.trim_start_matches("https://").to_owned(), p.selected_text),
             None => {
                 let name = self.path.file_name().unwrap_or_default();
@@ -915,10 +938,49 @@ mod tests {
                     texture: Some(t),
                     path,
                     link: Some("https://i.example.com/a8F3kQ2x.png"),
+                    failed: &[],
                     video,
                     size,
                     icons,
                     buttons,
+                };
+                toast.show(root);
+            });
+        }
+        // Uploads that failed: everywhere (no link), or at one of two
+        // destinations, or a file without a picture.
+        let r2 = ["Cloudflare R2".to_string()];
+        let both = ["Cloudflare R2".to_string(), "catbox".to_string()];
+        for (name, dark, size, link, failed, picture) in [
+            ("toast-failed-preview", true, ToastSize::Large, false, &r2[..], true),
+            ("toast-failed-light-preview", false, ToastSize::Large, false, &r2[..], true),
+            ("toast-failed-partly-preview", true, ToastSize::Large, true, &r2[..], true),
+            ("toast-failed-two-preview", true, ToastSize::Large, true, &both[..], true),
+            ("toast-failed-file-preview", true, ToastSize::Large, false, &r2[..], false),
+            ("toast-compact-failed-preview", true, ToastSize::Compact, false, &r2[..], true),
+            ("toast-compact-failed-light-preview", false, ToastSize::Compact, false, &r2[..], true),
+            ("toast-compact-failed-partly-preview", true, ToastSize::Compact, true, &r2[..], true),
+        ] {
+            let mut texture = None;
+            let window = match size {
+                ToastSize::Large => [332, 226],
+                ToastSize::Compact => [332, 84],
+            };
+            crate::preview::render(name, window, 1.0, |root| {
+                crate::preview::themed(root, dark);
+                let t = texture.get_or_insert_with(|| {
+                    root.ctx()
+                        .load_texture("toast", image.clone(), Default::default())
+                });
+                let toast = super::Contents {
+                    texture: picture.then_some(&*t),
+                    path: std::path::Path::new(if picture { "shot.png" } else { "notes.zip" }),
+                    link: link.then_some("https://i.example.com/a8F3kQ2x.png"),
+                    failed,
+                    video: false,
+                    size,
+                    icons: false,
+                    buttons: false,
                 };
                 toast.show(root);
             });
