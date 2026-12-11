@@ -52,7 +52,10 @@ plain region capture.
 Open it from the tray (left-click, or *Recent screenshots…*). What a left-click
 on the tray icon does can be changed under *Settings → General → Tray icon →
 Clicking it*: open snapr, show the menu (not on Linux), capture or record a region, or start one
-of the tools. A right-click (or Control-click on macOS) always shows the menu. The bar on the left has *Capture*, *Recent*,
+of the tools. *Double-clicking it*, below, can do one of those too (not show
+the menu); it does nothing unless set, since while it's set a single click
+waits a moment (a quarter-second, or half your system's double-click time if
+that's longer) to be sure a second isn't coming. A right-click (or Control-click on macOS) always shows the menu. The bar on the left has *Capture*, *Recent*,
 *Tools*, *Stats* and, at the bottom, *Open screenshots folder* and *Settings*.
 The arrow under *Capture* opens a menu: *Region*, *Last region*, a *Window*
 or *Display*, *Fullscreen*, or *Record region…*.

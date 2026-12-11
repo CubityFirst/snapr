@@ -61,6 +61,7 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     add(Settings, "toast-size", "Preview size", "toast compact small large big thumbnail corner");
     add(Settings, "toast-icons", "Show the preview's mouse buttons as icons", "toast mouse icons words hints buttons click");
     add(Settings, "tray-click", if cfg!(target_os = "macos") { "Clicking the menu bar icon" } else { "Clicking the tray icon" }, "left click system tray menu bar action");
+    add(Settings, "tray-double-click", if cfg!(target_os = "macos") { "Double-clicking the menu bar icon" } else { "Double-clicking the tray icon" }, "double click twice system tray menu bar action");
     if !cfg!(target_os = "macos") {
         add(Settings, "tray-icon", "Tray icon colour", "color colour white black blue taskbar theme system tray");
     }

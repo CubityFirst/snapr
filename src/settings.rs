@@ -92,6 +92,9 @@ pub struct Settings {
     pub tray_percentage: bool,
     /// What left-clicking the tray (menu bar) icon does.
     pub tray_click: TrayClick,
+    /// What double-clicking it does, if anything. While it does something, a
+    /// single click waits a moment to be sure it isn't the first of two.
+    pub tray_double_click: Option<TrayClick>,
     /// The tray icon's colour (Windows and Linux; macOS tints its menu bar
     /// icons itself).
     pub tray_icon: TrayIconStyle,
@@ -391,6 +394,19 @@ impl TrayClick {
         all
     }
 
+    /// The choices for a double-click, after doing nothing: the same, but
+    /// for the menu, which a single click or a right-click is quicker for.
+    pub fn all_double() -> Vec<TrayClick> {
+        let mut all = Self::all();
+        all.retain(|&c| c != TrayClick::Menu);
+        all
+    }
+
+    /// What a double-click does, or that it does nothing.
+    pub fn double_label(double: Option<TrayClick>) -> &'static str {
+        double.map_or("Does nothing", Self::label)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             TrayClick::Open => "Opens snapr",
@@ -537,6 +553,7 @@ impl Default for Settings {
             speed_unit: SpeedUnit::default(),
             tray_percentage: false,
             tray_click: TrayClick::default(),
+            tray_double_click: None,
             tray_icon: TrayIconStyle::default(),
             theme: Theme::default(),
             check_for_updates: true,
@@ -981,6 +998,21 @@ mod tests {
         assert_eq!(old.tray_click, TrayClick::default());
         let tool: Settings = toml::from_str("tray_click = { tool = \"scan_qr\" }").unwrap();
         assert_eq!(tool.tray_click, TrayClick::Tool(ToolAction::ScanQr));
+    }
+
+    #[test]
+    fn tray_double_click_round_trip() {
+        let old: Settings = toml::from_str("tray_click = \"capture\"").unwrap();
+        assert_eq!(old.tray_double_click, None);
+        for double in std::iter::once(None).chain(TrayClick::all_double().into_iter().map(Some)) {
+            let settings = Settings {
+                tray_double_click: double,
+                ..Settings::default()
+            };
+            let text = toml::to_string_pretty(&settings).unwrap();
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings, "{text}");
+        }
+        assert!(!TrayClick::all_double().contains(&TrayClick::Menu));
     }
 
     #[test]

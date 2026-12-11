@@ -384,6 +384,19 @@ impl Form {
                             }
                         });
                 });
+                row(ui, "tray-double-click", "Double-clicking it",
+                    Some("When set, a click first waits a moment for a second one"), false, |ui| {
+                    egui::ComboBox::from_id_salt("tray-double-click")
+                        .selected_text(TrayClick::double_label(self.draft.tray_double_click))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            let none = TrayClick::double_label(None);
+                            ui.selectable_value(&mut self.draft.tray_double_click, None, none);
+                            for click in TrayClick::all_double() {
+                                ui.selectable_value(&mut self.draft.tray_double_click, Some(click), click.label());
+                            }
+                        });
+                });
                 // macOS tints menu bar icons to suit the menu bar itself.
                 if !cfg!(target_os = "macos") {
                     row(ui, "tray-icon", crate::locale::spelled!("Colour"),

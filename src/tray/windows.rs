@@ -11,17 +11,18 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-    SendMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_COPYDATA, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WNDCLASSW,
+    DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, KillTimer,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SendMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 use super::{Callback, TrayAction, capture_label, record_label};
@@ -36,6 +37,9 @@ const WM_QUIT_SNAPR: u32 = WM_APP + 3;
 /// Marks a `WM_COPYDATA` from `snapr --upload` (Explorer's "Upload with
 /// Snapr"): files to upload, NUL-separated UTF-16.
 const UPLOAD_FILES: usize = 0x736e_7570;
+/// The timer a click waits on, for a second one, while a double-click does
+/// something.
+const CLICK_TIMER: usize = 1;
 
 const MENU: &[(usize, TrayAction)] = &[
     (1, TrayAction::Capture),
@@ -65,6 +69,14 @@ struct State {
     taskbar_created: u32,
     /// What a left-click does.
     click: TrayClick,
+    /// A double-click does something, so a click waits to see if another
+    /// follows.
+    double_click: bool,
+    /// A click is waiting on `CLICK_TIMER` for a second one.
+    click_pending: bool,
+    /// The button's coming up from the second click of a double-click,
+    /// which was already acted on when it went down.
+    swallow_up: bool,
     /// Gets the files another instance was asked to upload.
     on_files: Option<FilesCallback>,
 }
@@ -130,6 +142,9 @@ impl Tray {
             callback,
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             click: TrayClick::default(),
+            double_click: false,
+            click_pending: false,
+            swallow_up: false,
             on_files: None,
         };
         let added = notify(&state, NIM_ADD);
@@ -167,10 +182,12 @@ impl Tray {
         });
     }
 
-    pub fn set_click(&self, click: TrayClick) {
+    /// What a left-click does, and whether a double-click does anything.
+    pub fn set_click(&self, click: TrayClick, double_click: bool) {
         STATE.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
                 state.click = click;
+                state.double_click = double_click;
             }
         });
     }
@@ -372,6 +389,63 @@ fn click() -> TrayClick {
     STATE.with(|s| s.borrow().as_ref().map_or_else(TrayClick::default, |st| st.click))
 }
 
+/// Does what a single left-click does.
+fn single_click(hwnd: HWND) {
+    if click() == TrayClick::Menu {
+        show_menu(hwnd);
+    } else {
+        dispatch(TrayAction::Click);
+    }
+}
+
+/// What a left-button message comes to, while a double-click does
+/// something.
+enum Left {
+    /// Nothing yet, or nothing at all.
+    Wait,
+    Double,
+}
+
+/// Counts left clicks while a double-click does something: the first waits
+/// on `CLICK_TIMER`, and a second before it's up is a double-click. The
+/// second normally comes as `WM_LBUTTONDBLCLK`, as it goes down, but not
+/// if it's later than the system's double-click time (which can be under
+/// the wait) or the pointer moved, so a second release counts too.
+fn left_button(hwnd: HWND, msg: u32) -> Left {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(st) = s.as_mut() else { return Left::Wait };
+        if msg == WM_LBUTTONUP && std::mem::take(&mut st.swallow_up) {
+            return Left::Wait;
+        }
+        if st.click_pending {
+            st.click_pending = false;
+            st.swallow_up = msg == WM_LBUTTONDBLCLK;
+            // SAFETY: our own window's timer.
+            unsafe { KillTimer(hwnd, CLICK_TIMER) };
+            return Left::Double;
+        }
+        if msg == WM_LBUTTONUP {
+            let system = std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+            let wait = super::double_click_wait(system).as_millis() as u32;
+            // SAFETY: our own window, with no callback: it posts WM_TIMER.
+            st.click_pending = unsafe { SetTimer(hwnd, CLICK_TIMER, wait, None) } != 0;
+            if !st.click_pending {
+                // No timer to wait on, so no waiting.
+                drop(s);
+                single_click(hwnd);
+            }
+        }
+        // A WM_LBUTTONDBLCLK with no click waiting: the first click was
+        // already acted on, so this one starts afresh as it comes up.
+        Left::Wait
+    })
+}
+
+fn double_click() -> bool {
+    STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.double_click))
+}
+
 fn show_menu(hwnd: HWND) {
     let Some((capture, recording)) = STATE.with(|s| {
         s.borrow()
@@ -394,7 +468,7 @@ fn show_menu(hwnd: HWND) {
             let label = match action {
                 TrayAction::Capture => capture.clone(),
                 TrayAction::Record => record_label(recording).into(),
-                TrayAction::Click | TrayAction::Tool(_) => unreachable!(),
+                TrayAction::Click | TrayAction::DoubleClick | TrayAction::Tool(_) => unreachable!(),
                 TrayAction::Recent => "Recent screenshots\u{2026}".into(),
                 TrayAction::Settings => "Settings\u{2026}".into(),
                 TrayAction::OpenFolder => "Open screenshots folder".into(),
@@ -446,10 +520,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TRAY => {
             match lparam as u32 & 0xffff {
-                WM_LBUTTONUP if click() == TrayClick::Menu => show_menu(hwnd),
-                WM_LBUTTONUP => dispatch(TrayAction::Click),
+                m @ (WM_LBUTTONUP | WM_LBUTTONDBLCLK) if double_click() => {
+                    if let Left::Double = left_button(hwnd, m) {
+                        dispatch(TrayAction::DoubleClick);
+                    }
+                }
+                WM_LBUTTONUP => single_click(hwnd),
                 WM_RBUTTONUP => show_menu(hwnd),
                 _ => {}
+            }
+            0
+        }
+        WM_TIMER if wparam == CLICK_TIMER => {
+            // SAFETY: our own window's timer.
+            unsafe { KillTimer(hwnd, CLICK_TIMER) };
+            let pending = STATE.with(|s| {
+                s.borrow_mut().as_mut().is_some_and(|st| std::mem::take(&mut st.click_pending))
+            });
+            if pending {
+                single_click(hwnd);
             }
             0
         }

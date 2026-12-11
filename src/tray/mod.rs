@@ -22,6 +22,10 @@ use crate::settings::{ToolAction, TrayIconStyle};
 pub enum TrayAction {
     /// The icon was left-clicked: whatever `Settings::tray_click` says.
     Click,
+    /// The icon was double-clicked: whatever `Settings::tray_double_click`
+    /// says. Only sent while that does something, when the clicks it's made
+    /// of aren't sent as `Click`s.
+    DoubleClick,
     Capture,
     /// Start recording a region, or stop the recording in progress.
     Record,
@@ -35,6 +39,19 @@ pub enum TrayAction {
 }
 
 pub type Callback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+/// How long a click waits for a second one, while a double-click does
+/// something: half the system's double-click time, a quarter-second at
+/// its default, so a single click isn't kept waiting the whole of it.
+/// People who've slowed their double-click get longer.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn double_click_wait(system: std::time::Duration) -> std::time::Duration {
+    (system / 2).clamp(DOUBLE_CLICK_WAIT_MIN, std::time::Duration::from_secs(1))
+}
+
+/// The shortest wait for a second click, and the wait where the system
+/// doesn't say how long a double-click takes (Linux).
+const DOUBLE_CLICK_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn capture_label(hotkey: Option<&str>) -> String {
     match hotkey {
