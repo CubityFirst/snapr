@@ -10,7 +10,7 @@ use egui::{
 use image::RgbaImage;
 
 use crate::qr;
-use crate::settings::{ColorFormat, ColorPicker, DrawHotkey, ToolAction, ToolHotkey};
+use crate::settings::{ColorFormat, ColorPicker, DrawHotkey, PinKeys, ToolAction, ToolHotkey};
 use crate::settings_ui::{ERROR, block, card, heading, row};
 use crate::theme;
 
@@ -118,11 +118,13 @@ impl Tools {
     }
 
     /// `hotkeys` are the saved tool hotkeys, shown on their tools' tabs;
-    /// `picker` the colour picker's settings, changed on its tab.
+    /// `pin_keys` a pinned image's keys, listed on its tab; `picker` the
+    /// colour picker's settings, changed on its tab.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         hotkeys: &[ToolHotkey],
+        pin_keys: &PinKeys,
         picker: &mut ColorPicker,
         draw: &mut DrawHotkey,
         actions: &mut Vec<Action>,
@@ -143,12 +145,12 @@ impl Tools {
             .show(ui, |ui| match self.tool {
                 Tool::Qr => self.qr_ui(ui, hotkeys, actions),
                 Tool::Color => self.color_ui(ui, hotkeys, picker, actions),
-                Tool::Pin => self.pin_ui(ui, hotkeys, actions),
+                Tool::Pin => self.pin_ui(ui, hotkeys, pin_keys, actions),
                 Tool::Draw => draw_ui(ui, hotkeys, draw, actions),
             });
     }
 
-    fn pin_ui(&mut self, ui: &mut egui::Ui, hotkeys: &[ToolHotkey], actions: &mut Vec<Action>) {
+    fn pin_ui(&mut self, ui: &mut egui::Ui, hotkeys: &[ToolHotkey], keys: &PinKeys, actions: &mut Vec<Action>) {
         heading(ui, "Pin an image to the screen", None);
         card(ui, |ui| {
             block(ui, |ui| {
@@ -221,15 +223,7 @@ impl Tools {
                     }
                 });
             }
-            for (what, how) in [
-                ("Move it", "Drag"),
-                ("Make it bigger or smaller", "Scroll, or drag a corner"),
-                ("Back to its real size", "Double-click, or 0"),
-                ("Keep it on top of other windows, or not", "T, or the pin button"),
-                ("Copy it", "Ctrl+C"),
-                ("Save it as a PNG", "Ctrl+S"),
-                ("Close it", "Right-click, or Esc"),
-            ] {
+            for (what, how) in pin_help(keys) {
                 row(ui, what, what, None, false, |ui| {
                     ui.label(RichText::new(how).weak());
                 });
@@ -471,6 +465,44 @@ impl Tools {
 
 /// A picked colour's swatch, beside its name and the ways it's written,
 /// each with a button to copy it.
+/// What can be done to a pinned image, and how, with its keys as set in
+/// Settings (any left without a key aren't mentioned).
+fn pin_help(keys: &PinKeys) -> Vec<(&'static str, String)> {
+    use crate::keys::label;
+    // `=` is the key marked + too, and + is what zooming in is known by.
+    let zoom_in = if keys.zoom_in == "Equal" { Some("+".to_string()) } else { label(&keys.zoom_in) };
+    let zooms = match (zoom_in, label(&keys.zoom_out)) {
+        (Some(i), Some(o)) => format!(", or {i} and {o}"),
+        (Some(i), None) => format!(", or {i} to zoom in"),
+        (None, Some(o)) => format!(", or {o} to zoom out"),
+        (None, None) => String::new(),
+    };
+    let or_key = |first: &str, key: &str| match label(key) {
+        Some(k) => format!("{first}, or {k}"),
+        None => first.to_string(),
+    };
+    let resize = if zooms.is_empty() {
+        "Scroll, or drag a corner".to_string()
+    } else {
+        format!("Scroll, drag a corner{zooms}")
+    };
+    vec![
+        ("Move it", "Drag".into()),
+        ("Make it bigger or smaller", resize),
+        ("Back to its real size", or_key("Double-click", &keys.zoom_reset)),
+        (
+            "Keep it on top of other windows, or not",
+            match label(&keys.on_top) {
+                Some(k) => format!("{k}, or the pin button"),
+                None => "The pin button".into(),
+            },
+        ),
+        ("Copy it", "Ctrl+C".into()),
+        ("Save it as a PNG", "Ctrl+S".into()),
+        ("Close it", "Right-click, or Esc".into()),
+    ]
+}
+
 fn color_formats_ui(ui: &mut egui::Ui, rgb: [u8; 3], actions: &mut Vec<Action>) {
     let p = theme::palette(ui);
     ui.horizontal_top(|ui| {
@@ -571,7 +603,7 @@ fn hotkey_line(
 ) {
     let keys: Vec<&str> = hotkeys
         .iter()
-        .filter(|h| h.action == action)
+        .filter(|h| h.action == action && !h.hotkey.trim().is_empty())
         .map(|h| h.hotkey.as_str())
         .collect();
     ui.horizontal(|ui| {
@@ -776,6 +808,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pin_help_follows_the_keys() {
+        let how = |keys: &PinKeys, what: &str| {
+            pin_help(keys).into_iter().find(|(w, _)| *w == what).map(|(_, h)| h).unwrap()
+        };
+        let keys = PinKeys::default();
+        assert_eq!(how(&keys, "Make it bigger or smaller"), "Scroll, drag a corner, or + and -");
+        assert_eq!(how(&keys, "Back to its real size"), "Double-click, or 0");
+        assert_eq!(how(&keys, "Keep it on top of other windows, or not"), "T, or the pin button");
+        let keys = PinKeys {
+            on_top: String::new(),
+            zoom_in: String::new(),
+            zoom_out: String::new(),
+            zoom_reset: "KeyR".into(),
+        };
+        assert_eq!(how(&keys, "Make it bigger or smaller"), "Scroll, or drag a corner");
+        assert_eq!(how(&keys, "Back to its real size"), "Double-click, or R");
+        assert_eq!(how(&keys, "Keep it on top of other windows, or not"), "The pin button");
+    }
+
+    #[test]
     fn color_formats() {
         let f = formats([0x3d, 0x9b, 0xff]);
         assert_eq!(f[0].1, "#3D9BFF");
@@ -812,7 +864,7 @@ mod tests {
                 action: ToolAction::PickColor,
                 hotkey: "Ctrl + Shift + KeyC".into(),
             }];
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &hotkeys, &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &hotkeys, &PinKeys::default(), &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 
@@ -826,7 +878,7 @@ mod tests {
         tools.pinned = 2;
         crate::preview::render("tools-pin-preview", [920, 720], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &PinKeys::default(), &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 
@@ -846,7 +898,7 @@ mod tests {
         tools.text = "Hello from snapr".into();
         crate::preview::render("tools-preview", [920, 640], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &PinKeys::default(), &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
 
         let mut tools = Tools::new();
@@ -855,7 +907,7 @@ mod tests {
         tools.scanned(Vec::new(), preview);
         crate::preview::render("tools-qr-empty-preview", [640, 560], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(root, |ui| tools.ui(ui, &[], &PinKeys::default(), &mut ColorPicker::default(), &mut DrawHotkey::default(), &mut Vec::new()));
         });
     }
 }

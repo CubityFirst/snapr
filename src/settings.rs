@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use livesplit_hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
 
+use crate::annotate::Tool;
 use crate::naming::{Naming, Template, migrate_legacy};
 use crate::pomf::PomfTarget;
 use crate::atomic;
@@ -88,6 +89,10 @@ pub struct Settings {
     pub microphone: String,
     /// Global hotkeys that run a tool straight away.
     pub tool_hotkeys: Vec<ToolHotkey>,
+    /// Single keys inside snapr's own windows: the capture overlay's tools,
+    /// a pinned image's zoom. Boxed: there are a lot of them, and settings
+    /// are passed around by value.
+    pub keys: Box<Keys>,
     /// How upload speeds are shown.
     pub speed_unit: SpeedUnit,
     /// Show the percentage uploaded on the tray icon, above its progress bar.
@@ -121,6 +126,189 @@ pub struct Settings {
     /// snapr has kept NVIDIA's in-game overlay out of itself, or been told
     /// not to (Windows, `nvidia::offer`).
     pub nvidia_checked: bool,
+}
+
+/// Single keys that work inside snapr's own windows (see `crate::keys`).
+/// Each is a key's name, as hotkeys name them (`KeyP`, `Equal`, `Digit0`);
+/// empty for none, which stays none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keys {
+    /// Ctrl and + / - / 0 zoom the main window's text and controls.
+    pub window_zoom: bool,
+    /// Picking a tool in the capture overlay.
+    pub tools: ToolKeys,
+    /// A pinned image's keys.
+    pub pin: PinKeys,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            window_zoom: true,
+            tools: ToolKeys::default(),
+            pin: PinKeys::default(),
+        }
+    }
+}
+
+/// The capture overlay's keys for its tools. Pen has two (F for freehand).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolKeys {
+    pub select: String,
+    pub pen: String,
+    pub pen_alt: String,
+    pub line: String,
+    pub arrow: String,
+    pub text: String,
+    pub step: String,
+    pub rect: String,
+    pub ellipse: String,
+    pub highlighter: String,
+    pub blur: String,
+    pub pixelate: String,
+    pub image: String,
+    pub eraser: String,
+    pub clip: String,
+}
+
+impl Default for ToolKeys {
+    fn default() -> Self {
+        let k = |s: &str| s.to_string();
+        Self {
+            select: k("KeyS"),
+            pen: k("KeyP"),
+            pen_alt: k("KeyF"),
+            line: k("KeyL"),
+            arrow: k("KeyA"),
+            text: k("KeyT"),
+            step: k("KeyN"),
+            rect: k("KeyR"),
+            ellipse: k("KeyE"),
+            highlighter: k("KeyH"),
+            blur: k("KeyB"),
+            pixelate: k("KeyX"),
+            image: k("KeyI"),
+            eraser: k("KeyD"),
+            clip: k("KeyC"),
+        }
+    }
+}
+
+/// The tool keys' rows in Settings, in `ToolKeys::all`'s order: the id the
+/// search points them out by, and their titles.
+pub const TOOL_KEY_ROWS: [(&str, &str); 15] = [
+    ("key-tool-select", "Select a region"),
+    ("key-tool-pen", "Pen"),
+    ("key-tool-pen-alt", "Pen (second key)"),
+    ("key-tool-line", "Line"),
+    ("key-tool-arrow", "Arrow"),
+    ("key-tool-text", "Text"),
+    ("key-tool-step", "Step"),
+    ("key-tool-rect", "Box"),
+    ("key-tool-ellipse", "Ellipse"),
+    ("key-tool-highlighter", "Highlighter"),
+    ("key-tool-blur", "Blur"),
+    ("key-tool-pixelate", "Pixelate"),
+    ("key-tool-image", "Image redaction"),
+    ("key-tool-eraser", "Smart eraser"),
+    ("key-tool-clip", "Clip"),
+];
+
+impl ToolKeys {
+    /// Each key and the tool it picks.
+    pub fn all(&self) -> [(Tool, &str); 15] {
+        [
+            (Tool::Select, &self.select),
+            (Tool::Pen, &self.pen),
+            (Tool::Pen, &self.pen_alt),
+            (Tool::Line, &self.line),
+            (Tool::Arrow, &self.arrow),
+            (Tool::Text, &self.text),
+            (Tool::Step, &self.step),
+            (Tool::Rect, &self.rect),
+            (Tool::Ellipse, &self.ellipse),
+            (Tool::Highlighter, &self.highlighter),
+            (Tool::Blur, &self.blur),
+            (Tool::Pixelate, &self.pixelate),
+            (Tool::Image, &self.image),
+            (Tool::Eraser, &self.eraser),
+            (Tool::Clip, &self.clip),
+        ]
+    }
+
+    /// The keys to edit, in [`Self::all`]'s order.
+    pub fn all_mut(&mut self) -> [&mut String; 15] {
+        [
+            &mut self.select,
+            &mut self.pen,
+            &mut self.pen_alt,
+            &mut self.line,
+            &mut self.arrow,
+            &mut self.text,
+            &mut self.step,
+            &mut self.rect,
+            &mut self.ellipse,
+            &mut self.highlighter,
+            &mut self.blur,
+            &mut self.pixelate,
+            &mut self.image,
+            &mut self.eraser,
+            &mut self.clip,
+        ]
+    }
+
+    /// The tool `code` picks, if any.
+    pub fn tool_for(&self, code: winit::keyboard::KeyCode) -> Option<Tool> {
+        self.all().into_iter().find(|(_, k)| crate::keys::matches(k, code)).map(|(t, _)| t)
+    }
+
+    /// The keys that pick `tool`, shown, e.g. "P or F"; `None` without any.
+    pub fn label(&self, tool: Tool) -> Option<String> {
+        crate::keys::labels(self.all().into_iter().filter(|(t, _)| *t == tool).map(|(_, k)| k))
+    }
+}
+
+/// A pinned image's keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinKeys {
+    /// Keep it on top of other windows, or not.
+    pub on_top: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    /// Back to its real size.
+    pub zoom_reset: String,
+}
+
+impl Default for PinKeys {
+    fn default() -> Self {
+        Self {
+            on_top: "KeyT".into(),
+            zoom_in: "Equal".into(),
+            zoom_out: "Minus".into(),
+            zoom_reset: "Digit0".into(),
+        }
+    }
+}
+
+/// The pin keys' rows in Settings, in `PinKeys::all_mut`'s order.
+pub const PIN_KEY_ROWS: [(&str, &str); 4] = [
+    ("key-pin-on-top", "Keep on top, or not"),
+    ("key-pin-zoom-in", "Zoom in"),
+    ("key-pin-zoom-out", "Zoom out"),
+    ("key-pin-zoom-reset", "Back to real size"),
+];
+
+impl PinKeys {
+    pub fn all(&self) -> [&str; 4] {
+        [&self.on_top, &self.zoom_in, &self.zoom_out, &self.zoom_reset]
+    }
+
+    pub fn all_mut(&mut self) -> [&mut String; 4] {
+        [&mut self.on_top, &mut self.zoom_in, &mut self.zoom_out, &mut self.zoom_reset]
+    }
 }
 
 /// Details shown beside the crosshair while selecting a region. The colour
@@ -570,6 +758,7 @@ impl Default for Settings {
             record_microphone: false,
             microphone: String::new(),
             tool_hotkeys: Vec::new(),
+            keys: Box::default(),
             speed_unit: SpeedUnit::default(),
             tray_percentage: false,
             tray_click: TrayClick::default(),
@@ -973,6 +1162,23 @@ mod tests {
     }
 
     #[test]
+    fn cleared_hotkeys_stay_cleared() {
+        let settings = Settings {
+            hotkey: String::new(),
+            record_hotkey: String::new(),
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.hotkey, "");
+        assert_eq!(back.record_hotkey, "");
+        // Missing, they're the defaults.
+        let old: Settings = toml::from_str("folder = \"x\"").unwrap();
+        assert_eq!(old.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(old.record_hotkey, DEFAULT_RECORD_HOTKEY);
+    }
+
+    #[test]
     fn tool_hotkeys_round_trip() {
         let settings = Settings {
             tool_hotkeys: vec![ToolHotkey {
@@ -1061,5 +1267,51 @@ mod tests {
         assert!(old.setup_done);
         let unfinished: Settings = toml::from_str("setup_done = false").unwrap();
         assert!(!unfinished.setup_done);
+    }
+
+    #[test]
+    fn window_keys_default_for_older_configs() {
+        let old: Settings = toml::from_str("hotkey = \"Alt + Shift + KeyS\"").unwrap();
+        assert_eq!(*old.keys, Keys::default());
+        assert_eq!(old.keys.tools.pen, "KeyP");
+        assert_eq!(old.keys.tools.pen_alt, "KeyF");
+        assert_eq!(old.keys.pin.zoom_reset, "Digit0");
+        assert!(old.keys.window_zoom);
+        // A table with only some keys: the rest are the defaults.
+        let some: Settings = toml::from_str("[keys.tools]\npen = \"KeyQ\"\n").unwrap();
+        assert_eq!(some.keys.tools.pen, "KeyQ");
+        assert_eq!(some.keys.tools.line, "KeyL");
+        assert_eq!(some.keys.pin, PinKeys::default());
+    }
+
+    #[test]
+    fn cleared_window_keys_stay_cleared() {
+        let mut settings = Settings::default();
+        settings.keys.tools.pen_alt.clear();
+        settings.keys.pin.on_top.clear();
+        settings.keys.window_zoom = false;
+        let text = toml::to_string_pretty(&settings).unwrap();
+        assert!(text.contains("[keys.tools]"), "{text}");
+        assert!(text.contains("pen_alt = \"\""), "{text}");
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back, settings);
+        assert_eq!(back.keys.tools.pen_alt, "");
+        assert_eq!(back.keys.pin.on_top, "");
+        assert!(!back.keys.window_zoom);
+        assert_eq!(back.keys.tools.label(Tool::Pen).as_deref(), Some("P"));
+    }
+
+    #[test]
+    fn rebound_window_keys_are_kept() {
+        let mut settings = Settings::default();
+        settings.keys.tools.arrow = "KeyQ".into();
+        settings.keys.pin.zoom_in = "BracketRight".into();
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(back.keys.tools.arrow, "KeyQ");
+        assert_eq!(back.keys.pin.zoom_in, "BracketRight");
+        use winit::keyboard::KeyCode;
+        assert_eq!(back.keys.tools.tool_for(KeyCode::KeyQ), Some(Tool::Arrow));
+        assert_eq!(back.keys.tools.tool_for(KeyCode::KeyA), None);
+        assert_eq!(back.keys.tools.tool_for(KeyCode::KeyF), Some(Tool::Pen));
     }
 }

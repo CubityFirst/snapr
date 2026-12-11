@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText, TextEdit};
-use winit::event::ElementState;
-use winit::keyboard::{KeyCode, ModifiersState};
+use winit::event::{ElementState, KeyEvent};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
 use crate::naming::{CATEGORIES, Context};
 use crate::output;
 use crate::secrets;
 use crate::settings_search::found;
 use crate::settings::{
-    MagnifierScroll, Settings, Theme, ToastSize, ToolAction, ToolHotkey, TrayClick, TrayIconStyle, Upload, parse_hotkey,
+    Keys, MagnifierScroll, Settings, Theme, ToastSize, ToolAction, ToolHotkey, TrayClick, TrayIconStyle, Upload, parse_hotkey,
 };
 use crate::sound::{self, Sound};
 use crate::theme;
@@ -56,6 +56,14 @@ enum HotkeyField {
     Tool(usize),
 }
 
+/// A key in snapr's own windows (see `crate::keys`), by its index in
+/// `ToolKeys::all` or `PinKeys::all`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKey {
+    Tool(usize),
+    Pin(usize),
+}
+
 /// How long the form waits after the last edit before saving, so typing
 /// doesn't save (and re-register hotkeys) on every keystroke.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
@@ -81,6 +89,8 @@ pub struct Form {
     pub recording: bool,
     /// Which hotkey `recording` fills in.
     recording_field: HotkeyField,
+    /// The key in snapr's own windows being recorded, if one is.
+    window_key_recording: Option<WindowKey>,
     /// Message from the app, e.g. a save or hotkey error. `true` = error.
     pub status: Option<(String, bool)>,
     /// The saved hotkeys that couldn't be registered, by id (see
@@ -130,6 +140,7 @@ impl Form {
             saved: settings.clone(),
             recording: false,
             recording_field: HotkeyField::Capture,
+            window_key_recording: None,
             status: None,
             hotkey_failures: Vec::new(),
             last_capture: None,
@@ -171,7 +182,7 @@ impl Form {
 
     /// Why the draft can't be saved, if it can't.
     fn problem(&self) -> Option<String> {
-        if let Err(e) = parse_hotkey(&self.draft.hotkey) {
+        if let Some(e) = self.capture_hotkey_problem() {
             return Some(format!("Hotkey: {e}"));
         }
         if let Some(e) = self.record_hotkey_problem() {
@@ -793,28 +804,46 @@ impl Form {
         });
     }
 
+    /// Why the capture hotkey can't be used: its keys can't be registered
+    /// here. Empty is fine: no hotkey.
+    fn capture_hotkey_problem(&self) -> Option<String> {
+        let spec = self.draft.hotkey.trim();
+        // The desktop picks the keys, and checks them.
+        if spec.is_empty() || crate::hotkey::desktop_picks_keys() {
+            return None;
+        }
+        crate::hotkey::check(spec).err()
+    }
+
     fn record_hotkey_problem(&self) -> Option<String> {
         let spec = self.draft.record_hotkey.trim();
         // The desktop picks the keys, and checks them.
         if spec.is_empty() || crate::hotkey::desktop_picks_keys() {
             return None;
         }
-        match (parse_hotkey(spec), parse_hotkey(&self.draft.hotkey)) {
-            (Err(e), _) => Some(e),
-            (Ok(a), Ok(b)) if a == b => Some("same as the capture hotkey".into()),
+        if let Err(e) = crate::hotkey::check(spec) {
+            return Some(e);
+        }
+        let capture = self.draft.hotkey.trim();
+        match (parse_hotkey(spec), parse_hotkey(capture)) {
+            (Ok(a), Ok(b)) if !capture.is_empty() && a == b => Some("same as the capture hotkey".into()),
             _ => None,
         }
     }
 
-    /// Why a tool hotkey can't be used: it's missing, invalid, or taken by
-    /// another hotkey (only the later of two equal tool hotkeys complains).
+    /// Why a tool hotkey can't be used: it's invalid, or taken by another
+    /// hotkey (only the later of two equal tool hotkeys complains). Empty
+    /// is fine: no hotkey, until one's recorded.
     fn tool_hotkey_problem(&self, i: usize) -> Option<String> {
         if crate::hotkey::desktop_picks_keys() {
             return None;
         }
         let spec = self.draft.tool_hotkeys[i].hotkey.trim();
         if spec.is_empty() {
-            return Some("press Record, then the key combination".into());
+            return None;
+        }
+        if let Err(e) = crate::hotkey::check(spec) {
+            return Some(e);
         }
         let key = match parse_hotkey(spec) {
             Ok(k) => k,
@@ -847,10 +876,35 @@ impl Form {
         self.recording_field = HotkeyField::Tool(self.draft.tool_hotkeys.len() - 1);
     }
 
+    /// The capture or record hotkey's setting, and what it is by default.
+    /// `None` for a tool's, which is turned off by removing it.
+    fn optional_hotkey(&mut self, field: HotkeyField) -> Option<(&mut String, &'static str)> {
+        match field {
+            HotkeyField::Capture => Some((&mut self.draft.hotkey, crate::settings::DEFAULT_HOTKEY)),
+            HotkeyField::Record => Some((&mut self.draft.record_hotkey, crate::settings::DEFAULT_RECORD_HOTKEY)),
+            HotkeyField::Tool(_) => None,
+        }
+    }
+
     /// A hotkey text box with a Record button that captures the next key
-    /// combination.
+    /// combination, and a Clear button for no hotkey.
     fn hotkey_editor(&mut self, ui: &mut egui::Ui, field: HotkeyField) {
         if crate::hotkey::desktop_picks_keys() {
+            // The desktop keeps the keys, but the capture and record
+            // hotkeys can be turned off (and on again: the desktop asks).
+            if let Some((spec, default)) = self.optional_hotkey(field) {
+                if spec.trim().is_empty() {
+                    ui.label(RichText::new("Off").weak());
+                    if ui.button("Turn on").clicked() {
+                        *spec = default.into();
+                    }
+                    return;
+                }
+                if ui.button("Turn off").on_hover_text("No hotkey: the desktop lets go of its keys").clicked() {
+                    spec.clear();
+                    return;
+                }
+            }
             let id = match field {
                 HotkeyField::Capture => crate::hotkey::CAPTURE.to_string(),
                 HotkeyField::Record => crate::hotkey::RECORD.to_string(),
@@ -889,6 +943,12 @@ impl Form {
             self.recording = true;
             self.recording_field = field;
         }
+        if let Some((spec, _)) = self.optional_hotkey(field)
+            && !spec.trim().is_empty()
+            && ui.button("Clear").on_hover_text("No hotkey").clicked()
+        {
+            spec.clear();
+        }
     }
 
     /// Why the saved hotkey `field` couldn't be registered, if it couldn't
@@ -918,7 +978,7 @@ impl Form {
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, field: HotkeyField) {
         let err = match field {
-            HotkeyField::Capture => parse_hotkey(&self.draft.hotkey).err(),
+            HotkeyField::Capture => self.capture_hotkey_problem(),
             HotkeyField::Record => self.record_hotkey_problem(),
             HotkeyField::Tool(i) => self.tool_hotkey_problem(i),
         };
@@ -1039,12 +1099,8 @@ impl Form {
                 let r = group(ui, "Capture and record", |ui| {
                     self.hotkey_row(ui, "capture-hotkey", "Capture region",
                         "Then drag a region, or click for a whole screen", HotkeyField::Capture);
-                    let note = if crate::hotkey::desktop_picks_keys() {
-                        "Press it again to stop"
-                    } else {
-                        "Press it again to stop. Leave it empty for no hotkey"
-                    };
-                    self.hotkey_row(ui, "record-hotkey", "Record region", note, HotkeyField::Record);
+                    self.hotkey_row(ui, "record-hotkey", "Record region", "Press it again to stop",
+                        HotkeyField::Record);
                     // Captures with nothing to pick, e.g. the active display.
                     if self.tool_hotkey_rows(ui, true, &ToolAction::CAPTURES) {
                         removed = true;
@@ -1064,6 +1120,8 @@ impl Form {
                 if removed {
                     self.recording = false;
                 }
+
+                self.window_keys_ui(ui);
 
                 self.save_bar(ui, actions);
             });
@@ -1186,6 +1244,146 @@ impl Form {
         true
     }
 }
+
+/// Keys in snapr's own windows (see `crate::keys`), on the Hotkeys tab.
+impl Form {
+    /// Whether a key for one of snapr's own windows is being recorded.
+    pub fn recording_window_key(&self) -> bool {
+        self.window_key_recording.is_some()
+    }
+
+    /// The key being recorded is the next one pressed, whatever modifiers
+    /// are held. Esc stops recording. Returns whether the event was used.
+    pub fn record_window_key(&mut self, event: &KeyEvent) -> bool {
+        let PhysicalKey::Code(physical) = event.physical_key else {
+            return self.recording_window_key();
+        };
+        self.record_window_key_code(event.state, physical, crate::keys::pressed(event))
+    }
+
+    /// [`Self::record_window_key`] for a key at `physical` on the keyboard
+    /// that counts as `code` (`crate::keys::pressed`).
+    fn record_window_key_code(&mut self, state: ElementState, physical: KeyCode, code: Option<KeyCode>) -> bool {
+        let Some(which) = self.window_key_recording else {
+            return false;
+        };
+        if state != ElementState::Pressed {
+            return true;
+        }
+        if physical == KeyCode::Escape {
+            self.window_key_recording = None;
+            return true;
+        }
+        if !crate::keys::recordable(physical) {
+            return true;
+        }
+        if let Some(code) = code {
+            *self.window_key_mut(which) = crate::keys::name(code);
+            self.window_key_recording = None;
+        }
+        true
+    }
+
+    fn window_key(&self, which: WindowKey) -> &str {
+        match which {
+            WindowKey::Tool(i) => self.draft.keys.tools.all()[i].1,
+            WindowKey::Pin(i) => self.draft.keys.pin.all()[i],
+        }
+    }
+
+    fn window_key_mut(&mut self, which: WindowKey) -> &mut String {
+        match which {
+            WindowKey::Tool(i) => self.draft.keys.tools.all_mut().into_iter().nth(i).expect("a tool key"),
+            WindowKey::Pin(i) => self.draft.keys.pin.all_mut().into_iter().nth(i).expect("a pin key"),
+        }
+    }
+
+    /// A key shown as a key cap, with buttons to record another or clear it.
+    fn window_key_editor(&mut self, ui: &mut egui::Ui, which: WindowKey) {
+        if self.window_key_recording == Some(which) {
+            ui.add(egui::Button::new("Press a key\u{2026}").selected(true));
+            if ui.button("Cancel").clicked() {
+                self.window_key_recording = None;
+            }
+            return;
+        }
+        let shown = crate::keys::label(self.window_key(which));
+        let bound = shown.is_some();
+        match shown {
+            Some(key) => keycaps(ui, &[vec![key]]),
+            None => ui.label(RichText::new("None").weak()),
+        };
+        if ui.button("Record").clicked() {
+            self.recording = false;
+            self.window_key_recording = Some(which);
+        }
+        if ui.add_enabled(bound, egui::Button::new("Clear")).clicked() {
+            self.window_key_mut(which).clear();
+        }
+    }
+
+    /// The rows of one window's keys, each warned about if an earlier one
+    /// has the same key (the earlier one is what it does).
+    fn window_key_rows(&mut self, ui: &mut egui::Ui, rows: &[(&str, &str)], which: fn(usize) -> WindowKey) {
+        for (i, (key, title)) in rows.iter().enumerate() {
+            row(ui, key, *title, None, false, |ui| self.window_key_editor(ui, which(i)));
+            let binding = self.window_key(which(i));
+            let same = (0..i).find(|&j| !binding.is_empty() && self.window_key(which(j)) == binding);
+            if let Some(j) = same {
+                let warning = format!("Same key as {}, so it does that instead", rows[j].1);
+                row(ui, &format!("{key}-same"), RichText::new(warning).color(WARNING), None, true, |_| {});
+            }
+        }
+    }
+
+    /// The keys that work inside snapr's own windows, below the global
+    /// hotkeys.
+    fn window_keys_ui(&mut self, ui: &mut egui::Ui) {
+        // One recording at a time: a global hotkey's wins.
+        if self.recording {
+            self.window_key_recording = None;
+        }
+        heading(
+            ui,
+            "Keys in snapr's windows",
+            Some("Single keys that work only in snapr's own windows. Clear one to turn it off."),
+        );
+        heading(ui, "Capture overlay tools", Some("Pick a tool while capturing (not while typing text)"));
+        let r = card(ui, |ui| {
+            self.window_key_rows(ui, &crate::settings::TOOL_KEY_ROWS, WindowKey::Tool);
+        });
+        found(ui, "window-keys", r);
+        group(ui, "Pinned images", |ui| {
+            self.window_key_rows(ui, &crate::settings::PIN_KEY_ROWS, WindowKey::Pin);
+        });
+        group(ui, "This window", |ui| {
+            row(ui, "window-zoom", WINDOW_ZOOM, Some(WINDOW_ZOOM_NOTE), false, |ui| {
+                theme::switch(ui, &mut self.draft.keys.window_zoom, "");
+            });
+        });
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(*self.draft.keys != Keys::default(), egui::Button::new("Reset these keys to their defaults"))
+            .clicked()
+        {
+            *self.draft.keys = Keys::default();
+            self.window_key_recording = None;
+        }
+    }
+}
+
+/// The setting for egui's keyboard zoom of the main window, in Settings
+/// and its search.
+pub const WINDOW_ZOOM: &str =
+    if cfg!(target_os = "macos") { "Zoom with Cmd and + or -" } else { "Zoom with Ctrl and + or -" };
+const WINDOW_ZOOM_NOTE: &str = if cfg!(target_os = "macos") {
+    "Makes the text and controls in this window bigger or smaller. Cmd+0 goes back to normal"
+} else {
+    "Makes the text and controls in this window bigger or smaller. Ctrl+0 goes back to normal"
+};
+
+/// Something that works, but maybe not as meant.
+const WARNING: Color32 = Color32::from_rgb(0xd9, 0x8a, 0x00);
 
 /// A template text box with an "Insert" menu of placeholders by category,
 /// which inserts at the text cursor.
@@ -1633,11 +1831,11 @@ mod tests {
     use winit::keyboard::{KeyCode, ModifiersState};
 
     #[test]
-    fn tool_hotkeys_must_be_set_and_unique() {
+    fn tool_hotkeys_must_be_unique() {
         let mut form = Form::new(&Settings::default());
         form.add_tool_hotkey(ToolAction::PickColor);
         assert!(form.recording);
-        assert!(form.problem().is_some(), "no key combination yet");
+        assert_eq!(form.problem(), None, "no key combination yet is no hotkey");
         form.record(
             ModifiersState::CONTROL | ModifiersState::SHIFT,
             KeyCode::KeyC,
@@ -1662,6 +1860,68 @@ mod tests {
         );
         form.draft.tool_hotkeys[1].hotkey = "Ctrl + Alt + KeyQ".into();
         assert_eq!(form.problem(), None);
+    }
+
+    #[test]
+    fn every_hotkey_can_be_cleared() {
+        let mut form = Form::new(&Settings::default());
+        form.draft.tool_hotkeys.push(ToolHotkey {
+            action: ToolAction::PickColor,
+            hotkey: String::new(),
+        });
+        form.draft.hotkey.clear();
+        form.draft.record_hotkey.clear();
+        assert_eq!(form.problem(), None);
+        // With no capture hotkey, nothing is the same as it.
+        form.draft.record_hotkey = "Alt + Shift + KeyV".into();
+        form.draft.tool_hotkeys[0].hotkey = "Ctrl + KeyQ".into();
+        assert_eq!(form.problem(), None);
+    }
+
+    #[test]
+    fn window_keys_record_bare_keys() {
+        use super::WindowKey;
+        let mut form = Form::new(&Settings::default());
+        assert!(!form.record_window_key_code(ElementState::Pressed, KeyCode::KeyQ, Some(KeyCode::KeyQ)));
+        form.window_key_recording = Some(WindowKey::Tool(2)); // Pen's second key
+        // Modifiers alone and released keys wait for a key.
+        assert!(form.record_window_key_code(ElementState::Pressed, KeyCode::ShiftLeft, Some(KeyCode::ShiftLeft)));
+        assert!(form.record_window_key_code(ElementState::Released, KeyCode::KeyG, Some(KeyCode::KeyG)));
+        assert!(form.recording_window_key());
+        // AZERTY's key marked Q is where A is on a US keyboard.
+        assert!(form.record_window_key_code(ElementState::Pressed, KeyCode::KeyA, Some(KeyCode::KeyQ)));
+        assert!(!form.recording_window_key());
+        assert_eq!(form.draft.keys.tools.pen_alt, "KeyQ");
+        // Esc stops recording and keeps the key.
+        form.window_key_recording = Some(WindowKey::Pin(1));
+        assert!(form.record_window_key_code(ElementState::Pressed, KeyCode::Escape, None));
+        assert!(!form.recording_window_key());
+        assert_eq!(form.draft.keys.pin.zoom_in, "Equal");
+        // Enter is for confirming: not taken.
+        form.window_key_recording = Some(WindowKey::Pin(1));
+        assert!(form.record_window_key_code(ElementState::Pressed, KeyCode::Enter, None));
+        assert!(form.recording_window_key());
+        assert!(form.record_window_key_code(ElementState::Pressed, KeyCode::BracketRight, Some(KeyCode::BracketRight)));
+        assert_eq!(form.draft.keys.pin.zoom_in, "BracketRight");
+        // A window key changed in the form is saved like anything else.
+        assert!(form.problem().is_none());
+        assert!(form.dirty());
+    }
+
+    /// Renders the Hotkeys tab whole, down to the keys in snapr's own
+    /// windows, to `target/settings-window-keys-preview.png`:
+    /// `cargo test window_keys_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn window_keys_preview() {
+        let mut form = Form::new(&Settings::default());
+        form.draft.keys.tools.pen_alt.clear();
+        form.draft.keys.tools.blur = "KeyP".into();
+        form.window_key_recording = Some(super::WindowKey::Pin(0));
+        crate::preview::render("settings-window-keys-preview", [920, 2300], 1.0, |root| {
+            crate::theme::apply(root.ctx());
+            egui::CentralPanel::default().show(root, |ui| form.hotkeys_ui(ui, &mut Vec::new()));
+        });
     }
 
     /// Renders the General, Hotkeys, Paths & naming and Recording tabs to

@@ -36,7 +36,8 @@ struct Bind {
 struct State {
     /// The binds snapr's settings ask for.
     wanted: Vec<Bind>,
-    /// The binds snapr added, which it takes away again.
+    /// The binds snapr added, or found already bound to its shortcuts,
+    /// which it takes away again.
     added: Vec<Bind>,
     /// The wanted binds whose keys Hyprland has bound to something else,
     /// said once each.
@@ -140,8 +141,11 @@ fn sync(state: &mut State) {
     for b in missing {
         match existing.iter().find(|e| e.is(&b)) {
             // Bound already, by the user's config or a copy of snapr that
-            // didn't get to unbind it: used as it is, and left alone.
-            Some(e) if e.dispatcher == "global" && e.arg == action(&b.id) => {}
+            // didn't get to unbind it: used as it is, but taken away like
+            // snapr's own once the hotkey's keys change or it's turned off,
+            // so the old keys don't go on firing it. One from the config
+            // comes back with the next reload.
+            Some(e) if e.dispatcher == "global" && e.arg == action(&b.id) => state.added.push(b),
             Some(_) if state.taken.contains(&b) => {}
             Some(e) => {
                 super::report(format!(

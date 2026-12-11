@@ -2,9 +2,10 @@
 //! screenshot (or any image) at its real size. Drag it to move it, scroll or
 //! drag a corner to make it bigger or smaller (it keeps its shape),
 //! double-click or `0` for its real size again. It stays on top of other
-//! windows unless that's turned off (`T`, or its button). Ctrl+C copies it,
-//! Ctrl+S saves it, right-click or Esc closes it. Hovering shows the zoom
-//! level and buttons for those.
+//! windows unless that's turned off (`T`, or its button). Those keys, and
+//! `+`/`-` to zoom, are the defaults: they're set in Settings (`PinKeys`).
+//! Ctrl+C copies it, Ctrl+S saves it, right-click or Esc closes it. Hovering
+//! shows the zoom level and buttons for those.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use winit::window::{CursorIcon, Window, WindowLevel};
 
 use crate::gpu::Gpu;
 use crate::icons;
+use crate::settings::PinKeys;
 use crate::touch::Finger;
 
 const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x9b, 0xff);
@@ -202,6 +204,9 @@ impl Pin {
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
+        // Not egui's Ctrl +/-/0 zoom: the pin's buttons are placed by the
+        // monitor's scale, and its own +/- zoom the picture.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let config = egui_wgpu::WgpuConfiguration {
             wgpu_setup: gpu.egui_setup(),
             ..Default::default()
@@ -252,7 +257,8 @@ impl Pin {
         Ok(pin)
     }
 
-    pub fn on_event(&mut self, event: &WindowEvent) -> Option<Action> {
+    /// `keys` are the pin's keys, as set in Settings.
+    pub fn on_event(&mut self, event: &WindowEvent, keys: &PinKeys) -> Option<Action> {
         // Kept up to date for egui's sizes; the pin draws its own buttons.
         let _ = self.state.on_window_event(&self.window, event);
         match event {
@@ -273,7 +279,7 @@ impl Pin {
                 let _ = writer.request_inner_size(self.window.inner_size());
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::Touch(touch) => return self.on_touch(touch),
+            WindowEvent::Touch(touch) => return self.on_touch(touch, keys),
             WindowEvent::CursorMoved { position, .. } => {
                 let before = self.button_at();
                 self.cursor = Some(*position);
@@ -333,11 +339,21 @@ impl Pin {
                         return self.click(Button::Copy);
                     }
                     Key::Character(c) if ctrl && c.eq_ignore_ascii_case("s") => self.save_as(),
-                    Key::Character("+" | "=") => self.set_zoom(self.zoom * WHEEL_STEP, None),
-                    Key::Character("-" | "_") => self.set_zoom(self.zoom / WHEEL_STEP, None),
-                    Key::Character("0") => self.set_zoom(1.0, None),
-                    Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("t") => {
-                        self.set_on_top(!self.on_top);
+                    // The keys set in Settings.
+                    _ if crate::keys::plain(self.modifiers) => {
+                        let code = crate::keys::pressed(event)?;
+                        let is = |binding: &str| crate::keys::matches(binding, code);
+                        // In `PinKeys::all`'s order: of two with the same
+                        // key, Settings says the first is what it does.
+                        if is(&keys.on_top) {
+                            self.set_on_top(!self.on_top);
+                        } else if is(&keys.zoom_in) {
+                            self.set_zoom(self.zoom * WHEEL_STEP, None);
+                        } else if is(&keys.zoom_out) {
+                            self.set_zoom(self.zoom / WHEEL_STEP, None);
+                        } else if is(&keys.zoom_reset) {
+                            self.set_zoom(1.0, None);
+                        }
                     }
                     _ => {}
                 }
@@ -369,7 +385,7 @@ impl Pin {
     /// A finger works the pin like the mouse, but moves it itself: the
     /// system's moving follows only the mouse. Lifting it leaves the hover
     /// buttons up, for tapping next.
-    fn on_touch(&mut self, touch: &Touch) -> Option<Action> {
+    fn on_touch(&mut self, touch: &Touch, keys: &PinKeys) -> Option<Action> {
         let mut action = None;
         for event in self.finger.mouse_events(touch) {
             match event {
@@ -385,7 +401,7 @@ impl Pin {
                         self.window.set_outer_position(PhysicalPosition::new(x, y));
                     }
                 }
-                event => action = action.or(self.on_event(&event)),
+                event => action = action.or(self.on_event(&event, keys)),
             }
         }
         action

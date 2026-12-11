@@ -2,6 +2,7 @@
 //! region to save. Releasing the region drag takes the screenshot.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::CursorIcon;
@@ -17,7 +18,7 @@ use crate::capture::{self, Rect};
 use crate::gpu::Gpu;
 use crate::naming::Context;
 use crate::overlay::{Frame, Overlay};
-use crate::settings::{CrosshairInfo, MagnifierScroll};
+use crate::settings::{CrosshairInfo, MagnifierScroll, ToolKeys};
 use crate::toolbar::{Action, CursorInfo};
 use crate::touch::Finger;
 
@@ -170,6 +171,8 @@ pub struct Session {
     pub style: Style,
     /// What the image redaction tool covers areas with; black boxes without.
     pub redact_image: Option<RedactImage>,
+    /// The keys that pick the tools, set in Settings.
+    pub tool_keys: Arc<ToolKeys>,
     modifiers: ModifiersState,
     /// A right-click that will close the capture when the button is released,
     /// so the release doesn't reach the window underneath (and, say, open
@@ -283,6 +286,7 @@ impl Session {
             tool,
             style,
             redact_image: None,
+            tool_keys: Arc::default(),
             modifiers: ModifiersState::empty(),
             close_on_right_release: false,
             finger: Finger::default(),
@@ -453,6 +457,7 @@ impl Session {
             dim_all: region_tool && !picking,
             decorate: selection.is_some(),
             show_toolbar: !dragging && self.toolbar_host() == Some(id),
+            tool_keys: self.tool_keys.clone(),
             tool: self.tool,
             style: self.style,
             can_undo: self.canvas.as_ref().is_some_and(|c| c.can_undo()),
@@ -1228,23 +1233,21 @@ impl Session {
                 }
             }
             Key::Named(NamedKey::Enter) if self.annotate => return self.finish_monitor(true),
-            Key::Character(c) if self.annotate => {
+            Key::Character(c) if self.annotate && ctrl => {
                 let c = c.to_ascii_uppercase();
-                match (ctrl, c.as_str()) {
-                    (true, "C") => return self.finish_monitor(false),
-                    (true, "S") => return self.finish_monitor(true),
-                    (true, "Z") if self.modifiers.shift_key() => return self.apply(Action::Redo),
-                    (true, "Z") => return self.apply(Action::Undo),
-                    (true, "Y") => return self.apply(Action::Redo),
-                    (false, key) => {
-                        let picks = |t: &Tool| {
-                            key.starts_with(t.key()) || t.alias().is_some_and(|a| key.starts_with(a))
-                        };
-                        if let Some(t) = Tool::ALL.into_iter().find(picks) {
-                            return self.apply(Action::Tool(t));
-                        }
-                    }
+                match c.as_str() {
+                    "C" => return self.finish_monitor(false),
+                    "S" => return self.finish_monitor(true),
+                    "Z" if self.modifiers.shift_key() => return self.apply(Action::Redo),
+                    "Z" => return self.apply(Action::Undo),
+                    "Y" => return self.apply(Action::Redo),
                     _ => {}
+                }
+            }
+            // The tools' keys, set in Settings.
+            _ if self.annotate && crate::keys::plain(self.modifiers) => {
+                if let Some(t) = crate::keys::pressed(event).and_then(|code| self.tool_keys.tool_for(code)) {
+                    return self.apply(Action::Tool(t));
                 }
             }
             _ => {}
@@ -1329,6 +1332,7 @@ mod tests {
             tool: Tool::Clip,
             style: Style::default(),
             redact_image: None,
+            tool_keys: Arc::default(),
             modifiers: ModifiersState::CONTROL,
             close_on_right_release: false,
             finger: Finger::default(),

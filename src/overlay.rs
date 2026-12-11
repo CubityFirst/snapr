@@ -28,6 +28,8 @@ pub struct Frame {
     /// Show the selection's size label.
     pub decorate: bool,
     pub show_toolbar: bool,
+    /// The keys that pick the tools, named in the toolbar's tooltips.
+    pub tool_keys: Arc<crate::settings::ToolKeys>,
     pub tool: Tool,
     pub style: Style,
     pub can_undo: bool,
@@ -212,6 +214,9 @@ impl Overlay {
         // The toolbar's tooltips name its tools and their keys: show them
         // soon after the pointer stops (egui waits half a second).
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.1);
+        // Not egui's Ctrl +/-/0 zoom: the overlay places what it draws by
+        // the monitor's scale, which a zoomed toolbar would come loose from.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let state = egui_winit::State::new(
             ctx,
             egui::ViewportId::ROOT,
@@ -454,6 +459,7 @@ impl Overlay {
             can_undo: frame.can_undo,
             can_redo: frame.can_redo,
             show_toolbar: frame.show_toolbar,
+            tool_keys: frame.tool_keys.clone(),
             top_inset: self.top_inset,
             selection,
             cursor: frame.cursor,
@@ -790,6 +796,7 @@ mod close_timing {
             dim_all: false,
             decorate: false,
             show_toolbar: false,
+            tool_keys: Arc::default(),
             tool: Tool::Select,
             style: Style::default(),
             can_undo: false,
