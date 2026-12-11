@@ -1,12 +1,8 @@
-//! The page "+ Add destination" opens on the Destinations tab: every service
-//! snapr can upload to, as cards with its logo, and a search box to find one
-//! by its name or what it's for. Picking one adds a destination with what's
-//! known about that service filled in (its region, endpoint, path-style), and
-//! opens it for editing. A new kind of uploader is one more entry in
-//! [`SERVICES`].
-//!
-//! The logos are from Simple Icons (CC0), filled white so a tint gives them
-//! their brand colour. The brands are their owners' trademarks.
+//! The page "+ Add destination" opens on the Destinations tab: every kind of
+//! destination snapr can upload to, as cards, and a search box to find one by
+//! its name, what it's for, or a provider that speaks it. Picking one adds a
+//! destination of that kind and opens it for editing. A new kind of uploader
+//! is one more entry in [`SERVICES`].
 
 use std::sync::LazyLock;
 
@@ -26,7 +22,7 @@ const PAD: f32 = 14.0;
 /// The corners of cards and controls, as the theme's.
 const RADIUS: u8 = 8;
 const MIN_CARD_WIDTH: f32 = 260.0;
-/// The square a logo fills on a card.
+/// The square a service's mark fills on a card.
 const LOGO: f32 = 30.0;
 
 /// The search, and the service Enter would add, while the page is open.
@@ -49,160 +45,38 @@ fn search_id() -> Id {
     Id::new("destination-picker-search")
 }
 
-enum Logo {
-    /// A Simple Icons SVG, filled white.
-    Svg(&'static str, &'static [u8]),
-    /// Letters in its place, for a brand with no logo to hand.
-    Mark(&'static str),
-}
-
 struct Service {
     name: &'static str,
+    /// Under its name: what it takes to set up.
     category: &'static str,
     blurb: &'static str,
-    logo: Logo,
-    color: Color32,
-    /// Searched as well as the name, category and blurb.
+    /// Letters standing in for a logo.
+    mark: &'static str,
+    /// Searched as well as the name, category and blurb: e.g. the providers
+    /// that speak its protocol, so "wasabi" finds S3-compatible storage.
     keywords: &'static str,
     /// The destination it adds.
     adds: fn() -> Upload,
 }
 
-macro_rules! svg {
-    ($slug:literal) => {
-        Logo::Svg(
-            concat!("bytes://destinations/", $slug, ".svg"),
-            include_bytes!(concat!("../assets/destinations/", $slug, ".svg")),
-        )
-    };
-}
-
-const fn hex(rgb: u32) -> Color32 {
-    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
-}
-
-/// An S3-compatible destination named `name`, in `region`, at `endpoint`
-/// if there's one address for everyone. Left empty, they're for the user
-/// to fill in from their account.
-fn s3(name: &str, region: &str, endpoint: &str) -> Upload {
-    Upload {
-        name: name.into(),
-        region: region.into(),
-        endpoint: endpoint.into(),
-        ..Upload::default()
-    }
-}
-
-/// Every service, in alphabetical order.
+/// Every kind of destination, in alphabetical order.
 const SERVICES: &[Service] = &[
     Service {
-        name: "Amazon S3",
-        category: "S3-compatible storage",
-        blurb: "A bucket on AWS, in any region.",
-        logo: Logo::Mark("S3"),
-        color: hex(0xE25444),
-        keywords: "aws amazon bucket object",
-        adds: || {
-            s3(
-                "Amazon S3",
-                "us-east-1",
-                "https://s3.us-east-1.amazonaws.com",
-            )
-        },
-    },
-    Service {
-        name: "Backblaze B2",
-        category: "S3-compatible storage",
-        blurb: "Low-cost object storage, through B2's S3-compatible API.",
-        logo: svg!("backblaze"),
-        color: hex(0xE21E29),
-        keywords: "b2 s3 bucket object",
-        // Its region is in the endpoint the bucket's page shows, which
-        // differs from account to account.
-        adds: || s3("Backblaze B2", "", ""),
-    },
-    Service {
-        name: "Cloudflare R2",
-        category: "S3-compatible storage",
-        blurb: "Object storage with no fees for downloads. Links from r2.dev or your own domain.",
-        logo: svg!("cloudflare"),
-        color: hex(0xF38020),
-        keywords: "r2 s3 bucket object",
-        adds: || s3("Cloudflare R2", "auto", ""),
-    },
-    Service {
-        name: "DigitalOcean Spaces",
-        category: "S3-compatible storage",
-        blurb: "Object storage with a built-in CDN.",
-        logo: svg!("digitalocean"),
-        color: hex(0x0080FF),
-        keywords: "do spaces s3 bucket cdn",
-        adds: || {
-            s3(
-                "DigitalOcean Spaces",
-                "nyc3",
-                "https://nyc3.digitaloceanspaces.com",
-            )
-        },
-    },
-    Service {
-        name: "Google Cloud Storage",
-        category: "S3-compatible storage",
-        blurb: "A bucket on Google Cloud, through its S3 interoperability.",
-        logo: svg!("googlecloudstorage"),
-        color: hex(0x4285F4),
-        keywords: "gcs gcp google bucket",
-        adds: || {
-            s3(
-                "Google Cloud Storage",
-                "auto",
-                "https://storage.googleapis.com",
-            )
-        },
-    },
-    Service {
-        name: "MinIO",
-        category: "S3-compatible storage",
-        blurb: "Object storage on a server of your own.",
-        logo: svg!("minio"),
-        color: hex(0xC72E49),
-        keywords: "self-hosted selfhosted s3 bucket",
-        adds: || Upload {
-            path_style: true,
-            ..s3("MinIO", "us-east-1", "")
-        },
-    },
-    Service {
-        name: "Pomf host",
-        category: "File host",
-        blurb: "pomf.lain.la, uguu.se and the other Pomf clones. No account needed.",
-        logo: Logo::Mark("P"),
-        color: theme::ACCENT,
+        name: "Pomf file host",
+        category: "No account needed",
+        blurb: "pomf.lain.la, uguu.se, qu.ax and the other hosts running Pomf.",
+        mark: "P",
         keywords: "pomf uguu lain qu.ax anonymous temporary",
         adds: Upload::pomf,
     },
     Service {
-        name: "Supabase Storage",
-        category: "S3-compatible storage",
-        blurb: "The storage of a Supabase project, over its S3 protocol.",
-        logo: svg!("supabase"),
-        color: hex(0x3FCF8E),
-        keywords: "s3 bucket postgres",
-        // The endpoint and region are the project's own; Supabase only
-        // takes path-style requests.
-        adds: || Upload {
-            path_style: true,
-            ..s3("Supabase Storage", "", "")
-        },
-    },
-    Service {
-        name: "Wasabi",
-        category: "S3-compatible storage",
-        blurb: "Hot cloud storage at a flat price per terabyte.",
-        logo: svg!("wasabi"),
-        color: hex(0x01CD3E),
-        keywords: "s3 bucket object",
-        adds: || s3("Wasabi", "us-east-1", "https://s3.wasabisys.com"),
+        name: "S3-compatible storage",
+        category: "A bucket and its keys",
+        blurb: "Cloudflare R2, Amazon S3, Backblaze B2, Wasabi, MinIO, or any other storage with an S3 API.",
+        mark: "S3",
+        keywords: "bucket object cloudflare r2 amazon aws backblaze b2 wasabi digitalocean spaces \
+                   minio self-hosted selfhosted google cloud gcs supabase",
+        adds: Upload::default,
     },
 ];
 
@@ -252,7 +126,6 @@ impl Form {
     /// The page for picking a destination to add, in place of the
     /// Destinations tab while [`Form::picker`] is set.
     pub(crate) fn destination_picker_ui(&mut self, ui: &mut Ui) {
-        egui_extras::install_image_loaders(ui.ctx());
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
@@ -512,7 +385,7 @@ fn service_card(ui: &mut Ui, s: &Service, size: egui::Vec2, picked: bool) -> Res
 
     let inner = rect.shrink(PAD);
     let logo = Rect::from_min_size(inner.min, vec2(LOGO, LOGO));
-    paint_logo(ui, s, logo, logo_color(s.color, p));
+    paint_mark(ui, s.mark, logo, logo_color(theme::ACCENT, p));
     let add = paint_add(
         ui,
         pos2(inner.right(), logo.center().y),
@@ -576,36 +449,28 @@ fn paint_add(ui: &Ui, right_center: Pos2, hot: bool) -> Rect {
     rect
 }
 
-fn paint_logo(ui: &Ui, s: &Service, rect: Rect, color: Color32) {
-    match s.logo {
-        Logo::Svg(uri, bytes) => {
-            egui::Image::from_bytes(uri, bytes)
-                .tint(color)
-                .paint_at(ui, rect);
-        }
-        Logo::Mark(letters) => {
-            let size = rect.height()
-                * if letters.chars().count() > 1 {
-                    0.62
-                } else {
-                    0.8
-                };
-            // Twice, a little apart: the UI font has no bold.
-            for dx in [0.0, 0.6] {
-                ui.painter().text(
-                    rect.center() + vec2(dx, 0.0),
-                    Align2::CENTER_CENTER,
-                    letters,
-                    FontId::proportional(size),
-                    color,
-                );
-            }
-        }
+/// A service's letters, filling `rect`.
+fn paint_mark(ui: &Ui, letters: &str, rect: Rect, color: Color32) {
+    let size = rect.height()
+        * if letters.chars().count() > 1 {
+            0.62
+        } else {
+            0.8
+        };
+    // Twice, a little apart: the UI font has no bold.
+    for dx in [0.0, 0.6] {
+        ui.painter().text(
+            rect.center() + vec2(dx, 0.0),
+            Align2::CENTER_CENTER,
+            letters,
+            FontId::proportional(size),
+            color,
+        );
     }
 }
 
-/// The brand colour, moved toward the text's until it stands out from the
-/// card at 3:1, as graphics need to.
+/// `color`, moved toward the text's until it stands out from the card at
+/// 3:1, as graphics need to.
 fn logo_color(brand: Color32, p: &theme::Palette) -> Color32 {
     if p.dark && luminance(brand) < 0.06 {
         return p.text_strong;
@@ -648,14 +513,24 @@ mod tests {
     use crate::settings_ui::Form;
     use egui::Key;
 
+    const S3: &str = "S3-compatible storage";
+
+    /// The name of what the service at `i` adds.
+    fn adds(i: usize) -> String {
+        (SERVICES[i].adds)().name
+    }
+
     #[test]
     fn search_narrows_the_services() {
         let names = |q: &str| found(q).iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names("aws"), ["Amazon S3"]);
-        assert_eq!(names("Self-Hosted"), ["MinIO"]);
-        assert_eq!(names("cloudflare r2"), ["Cloudflare R2"], "every word");
+        assert_eq!(names("pomf"), ["Pomf file host"]);
+        assert_eq!(names("s3"), [S3]);
+        assert_eq!(names("Self-Hosted"), [S3]);
+        assert_eq!(names("cloudflare r2"), [S3], "every word");
+        for provider in ["aws", "wasabi", "backblaze", "minio", "digitalocean", "gcs", "supabase"] {
+            assert_eq!(names(provider), [S3], "{provider}");
+        }
         assert_eq!(names("").len(), SERVICES.len());
-        assert!(names("s3").len() > 5);
         assert!(names("zzz").is_empty());
     }
 
@@ -675,39 +550,20 @@ mod tests {
         assert_eq!(*SEARCH_TERMS, SEARCH_TERMS.to_lowercase());
     }
 
-    /// What each service adds is a destination of the right kind, named
-    /// after it, that only lacks what has to come from the user's account.
+    /// Each adds a destination of its own kind.
     #[test]
-    fn services_add_their_own_destination() {
-        for s in SERVICES {
-            let u = (s.adds)();
-            if u.kind == UploadKind::Pomf {
-                assert_eq!(s.name, "Pomf host");
-                continue;
-            }
-            assert_eq!(u.name, s.name);
-            assert!(u.bucket.is_empty() && u.access_key_id.is_empty(), "{}", s.name);
-            assert!(
-                u.endpoint.is_empty() || u.endpoint.starts_with("https://"),
-                "{}",
-                s.name
-            );
-        }
+    fn services_add_their_own_kind() {
+        let kind = |name: &str| (SERVICES.iter().find(|s| s.name == name).unwrap().adds)().kind;
+        assert_eq!(kind(S3), UploadKind::S3);
+        assert_eq!(kind("Pomf file host"), UploadKind::Pomf);
     }
 
-    /// Every logo stands out from the card at 3:1, in both themes.
+    /// The marks stand out from the card at 3:1, in both themes.
     #[test]
-    fn logos_stand_out_from_the_card() {
+    fn marks_stand_out_from_the_card() {
         for p in [&crate::theme::DARK, &crate::theme::LIGHT] {
-            for s in SERVICES {
-                let ratio = contrast(logo_color(s.color, p), p.card);
-                assert!(
-                    ratio >= 3.0,
-                    "{} at {ratio:.2} in the {} theme",
-                    s.name,
-                    if p.dark { "dark" } else { "light" }
-                );
-            }
+            let ratio = contrast(logo_color(crate::theme::ACCENT, p), p.card);
+            assert!(ratio >= 3.0, "{ratio:.2} in the {} theme", if p.dark { "dark" } else { "light" });
         }
     }
 
@@ -717,16 +573,10 @@ mod tests {
         let mut form = Form::new(&Settings::default());
         let ctx = egui::Context::default();
         for _ in 0..3 {
-            form.add_destination(
-                &ctx,
-                Upload {
-                    name: "Wasabi".into(),
-                    ..Upload::default()
-                },
-            );
+            form.add_destination(&ctx, Upload::default());
         }
         let names: Vec<_> = form.draft.uploads.iter().map(|u| u.name.as_str()).collect();
-        assert_eq!(names, ["Wasabi", "Wasabi 2", "Wasabi 3"]);
+        assert_eq!(names, ["S3", "S3 2", "S3 3"]);
         assert_eq!(form.expanded.as_ref(), Some(&form.draft.uploads[2].id));
     }
 
@@ -793,25 +643,29 @@ mod tests {
         assert!(form.draft.uploads.is_empty());
     }
 
-    /// Typing picks out the first match, which Enter adds.
+    /// Typing picks out the first match, which Enter adds: a provider's name
+    /// finds the kind of destination it is.
     #[test]
     fn enter_adds_the_first_match() {
-        let (form, added) = press(&[egui::Event::Text("storage".into()), key(Key::Enter)]);
+        let (form, added) = press(&[egui::Event::Text("wasabi".into()), key(Key::Enter)]);
         assert!(form.picker.is_none());
-        assert_eq!(added, [found("storage")[0].name]);
+        assert_eq!(added, ["S3"]);
     }
 
     /// The arrow keys move through the services, round from either end.
     #[test]
     fn arrow_keys_pick_the_one_enter_adds() {
+        let last = SERVICES.len() - 1;
+        let (_, added) = press(&[key(Key::ArrowDown), key(Key::Enter)]);
+        assert_eq!(added, [adds(0)], "the first down picks the first");
         let (_, added) = press(&[key(Key::ArrowDown), key(Key::ArrowDown), key(Key::Enter)]);
-        assert_eq!(added, [SERVICES[1].name]);
+        assert_eq!(added, [adds(1)]);
         let (_, added) = press(&[key(Key::ArrowUp), key(Key::Enter)]);
-        assert_eq!(added, [SERVICES[SERVICES.len() - 1].name]);
+        assert_eq!(added, [adds(last)], "the first up picks the last");
         let (_, added) = press(&[key(Key::ArrowDown), key(Key::ArrowUp), key(Key::Enter)]);
-        assert_eq!(added, [SERVICES[SERVICES.len() - 1].name], "up from the first");
+        assert_eq!(added, [adds(last)], "up from the first");
         let (_, added) = press(&[key(Key::ArrowUp), key(Key::ArrowDown), key(Key::Enter)]);
-        assert_eq!(added, [SERVICES[0].name], "down from the last");
+        assert_eq!(added, [adds(0)], "down from the last");
     }
 
     /// With nothing typed or picked out, Enter adds nothing.
@@ -823,10 +677,10 @@ mod tests {
     }
 
     /// Renders the picker at the settings window's opening size to
-    /// `target/destination-picker-*.png`: in both themes, all of it, found
-    /// by a search, with nothing found, in a narrow window, hovered, tabbed
-    /// to, picked out with the arrow keys, and the Destinations tab after
-    /// adding one: `cargo test destination_picker_preview -- --ignored`.
+    /// `target/destination-picker-*.png`: in both themes, found by a
+    /// provider's name, with nothing found, in a narrow window, hovered,
+    /// tabbed to, picked out with the arrow keys, and the Destinations tab
+    /// after adding one: `cargo test destination_picker_preview -- --ignored`.
     #[test]
     #[ignore]
     fn destination_picker_preview() {
@@ -834,14 +688,13 @@ mod tests {
         for (name, dark, query, size, events) in [
             ("dark", true, "", [700, 640], vec![]),
             ("light", false, "", [700, 640], vec![]),
-            ("all", true, "", [700, 820], vec![]),
-            ("search", true, "self-hosted", [700, 640], vec![]),
+            ("search", true, "wasabi", [700, 640], vec![]),
             ("nothing", true, "flickr", [700, 640], vec![]),
             ("narrow", true, "", [420, 640], vec![]),
             ("hover", true, "", [700, 640], vec![hover]),
             ("focus", true, "", [700, 640], vec![key(Key::Tab); 2]),
-            ("arrows", true, "", [700, 640], vec![key(Key::ArrowDown); 4]),
-            ("arrows-light", false, "", [700, 640], vec![key(Key::ArrowDown); 4]),
+            ("arrows", true, "", [700, 640], vec![key(Key::ArrowDown); 2]),
+            ("arrows-light", false, "", [700, 640], vec![key(Key::ArrowDown); 2]),
         ] {
             let mut form = Form::new(&Settings::default());
             form.picker = Some(Picker {
@@ -867,14 +720,13 @@ mod tests {
             screen.save(&format!("destination-picker-{name}"));
         }
 
-        let r2 = SERVICES.iter().find(|s| s.name == "Cloudflare R2").unwrap();
         let mut form = Form::new(&Settings::default());
         let mut screen = crate::preview::Offscreen::new([700, 640], 1.0);
         let mut added = false;
         let mut ui = |root: &mut egui::Ui| {
             crate::preview::themed(root, true);
             if !added {
-                form.add_destination(root.ctx(), (r2.adds)());
+                form.add_destination(root.ctx(), Upload::default());
                 added = true;
             }
             egui::CentralPanel::default().show(root, |ui| {

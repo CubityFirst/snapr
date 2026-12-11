@@ -146,14 +146,13 @@ first finger acts as the mouse.
 
 The *Destinations* tab of Settings sets where each screenshot goes: **Save to folder**,
 **Copy to clipboard** (a recording goes on as the file, to paste into a folder or chat), and any number of uploads:
-**S3-compatible buckets** (Cloudflare R2, Amazon S3, Backblaze B2, Wasabi,
-DigitalOcean Spaces, MinIO, Google Cloud Storage, Supabase) and **Pomf file
-hosts**. *+ Add destination* lists them, with a search box: Enter adds the first
-match, the arrow keys pick another, and Esc clears the search, then goes
-back. Picking one adds it with what's known about that service filled in,
-such as Wasabi's endpoint or MinIO's path-style requests. Fill in the rest: the
-endpoint (for R2, `https://<account>.r2.cloudflarestorage.com`), bucket and
-keys, and press **Test** to upload and delete a tiny
+**S3-compatible storage** (Cloudflare R2, Amazon S3, MinIO, Backblaze B2,
+Wasabi, ...) and **Pomf file hosts**. *+ Add destination* lists the kinds
+snapr can upload to, with a search box that also knows the providers' names:
+Enter adds the first match, the arrow keys pick another, and Esc clears the
+search, then goes back. Pick **S3-compatible storage**, fill in the endpoint
+(for R2, `https://<account>.r2.cloudflarestorage.com`, region `auto`), bucket
+and keys, and press **Test** to upload and delete a tiny
 file. **Test upload** sends snapr's icon to every ticked destination, named
 as a screenshot would be, and shows its link; that file stays. The object
 key uses the same placeholders as file names (default `%y-%mo/%rna{10}.png`); **Public URL** is the base for links, e.g. an
@@ -166,7 +165,7 @@ reorder them. Right-click an uploaded screenshot there and choose *Delete remote
 remove the uploaded copy (the local file is kept); *Clear recent* empties the
 list without deleting any files.
 
-Picking **Pomf host** there adds a [Pomf](https://github.com/pomf/pomf)-compatible
+Picking **Pomf file host** there adds a [Pomf](https://github.com/pomf/pomf)-compatible
 file host instead (version 1 of its API: pomf.lain.la, uguu.se, qu.ax, ...).
 Give it the host's upload address, e.g. `https://pomf.lain.la/upload.php`;
 there are no keys. Most hosts pick the file's name and link themselves (set
