@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 24 24">
+  <mask id="one" maskUnits="userSpaceOnUse">
+    <rect x="-4" y="-4" width="24" height="24" fill="#fff"/>
+    <polyline points="6.1 5.7 8.6 4.1 8.6 11.9" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round"/>
+  </mask>
+  <circle cx="8" cy="8" r="7.6" fill="#fff" mask="url(#one)"/>
+</svg>

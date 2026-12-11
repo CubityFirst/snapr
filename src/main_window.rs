@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Rect, Sense, Shape, Stroke, Vec2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, Vec2, vec2};
 use egui_wgpu::winit::Painter;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -897,7 +897,7 @@ fn paint_nav_button(ui: &egui::Ui, rect: Rect, icon: NavIcon, selected: bool, ho
         (Color32::TRANSPARENT, palette.text_weak)
     };
     ui.painter().rect_filled(rect, 9.0, fill);
-    icon.svg().paint(ui, rect.shrink(8.0), fg);
+    icon.svg().paint(ui.painter(), rect.shrink(8.0), fg);
 }
 
 /// What the update button says: `None` unless a newer snapr is installed
@@ -983,11 +983,7 @@ fn chevron_button(ui: &mut egui::Ui) -> egui::Response {
     if resp.hovered() {
         p.rect_filled(rect, 4.0, palette.control_hover);
     }
-    let c = rect.center();
-    p.add(Shape::line(
-        vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)],
-        Stroke::new(1.6, fg),
-    ));
+    icons::CHEVRON_DOWN.paint(p, Rect::from_center_size(rect.center(), vec2(12.0, 8.0)), fg);
     resp.on_hover_text("More ways to capture")
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

@@ -368,11 +368,7 @@ fn grab_handle(ui: &mut egui::Ui, id: &str) -> egui::Response {
     let r = ui.interact(rect, grab_id(id), egui::Sense::drag());
     let p = theme::palette(ui);
     let color = if r.hovered() || r.dragged() { p.text } else { p.text_weak };
-    for row in [-1.0, 0.0, 1.0] {
-        for col in [-0.5, 0.5] {
-            ui.painter().circle_filled(rect.center() + egui::vec2(col, row) * 5.0, 1.4, color);
-        }
-    }
+    crate::icons::GRAB.paint(ui.painter(), rect, color);
     r.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to reorder")
 }
 

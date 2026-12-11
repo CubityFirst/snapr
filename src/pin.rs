@@ -20,6 +20,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, Window, WindowLevel};
 
 use crate::gpu::Gpu;
+use crate::icons;
 use crate::touch::Finger;
 
 const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x9b, 0xff);
@@ -797,8 +798,6 @@ fn draw(
         }
     }
     let ink = p.icon;
-    // Behind the icons' parts that cover others.
-    let behind = p.hud.to_opaque();
     painter.text(
         zoom_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -806,30 +805,14 @@ fn draw(
         FontId::proportional(12.0),
         ink,
     );
-    let stroke = Stroke::new(1.3, ink);
     // On top: a push pin, filled in while it's on.
-    let c = top_rect.center();
-    let head = c + vec2(2.0, -2.0);
-    let tip = c + vec2(-5.0, 5.0);
     if on_top {
-        painter.line_segment([head, tip], Stroke::new(1.5, ACCENT));
-        painter.circle_filled(head, 4.0, ACCENT);
+        icons::PIN_ON.paint_centred(painter, top_rect.center(), 16.0, ACCENT);
     } else {
-        painter.line_segment([head, tip], stroke);
-        painter.circle(head, 3.5, behind, stroke);
+        icons::PIN_OFF.paint_centred(painter, top_rect.center(), 16.0, ink);
     }
-    // Copy: two overlapping sheets.
-    let c = copy_rect.center();
-    let back = Rect::from_center_size(c + vec2(-1.5, -1.5), vec2(8.0, 9.0));
-    let front = Rect::from_center_size(c + vec2(1.5, 1.5), vec2(8.0, 9.0));
-    painter.rect_stroke(back, 1.5, stroke, egui::StrokeKind::Middle);
-    painter.rect_filled(front, 1.5, behind);
-    painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
-    // Close: a cross.
-    let c = close_rect.center();
-    let d = 4.5;
-    painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
-    painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+    icons::PIN_COPY.paint_centred(painter, copy_rect.center(), 16.0, ink);
+    icons::PIN_CLOSE.paint_centred(painter, close_rect.center(), 16.0, ink);
     if let Some(text) = notice {
         let at = pos2(bar.right(), bar.bottom() + 4.0);
         let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.0), ink);

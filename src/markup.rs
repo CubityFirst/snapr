@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, FontId, Sense, Shape, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Sense, pos2, vec2};
 use egui_wgpu::wgpu;
 use livesplit_hotkey::Hotkey;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
@@ -660,10 +660,10 @@ fn bar_contents(ui: &mut egui::Ui, view: &BarView, actions: &mut Vec<Action>) {
     if toolbar::undo_button(ui, true, view.can_redo, "Redo  (Ctrl+Y)").clicked() {
         actions.push(Action::Redo);
     }
-    if icon_button(ui, view.can_clear, "Clear  (C or Delete)", draw_clear_icon).clicked() {
+    if icon_button(ui, view.can_clear, "Clear  (C or Delete)", crate::icons::MARKUP_CLEAR).clicked() {
         actions.push(Action::Clear);
     }
-    if !view.held && icon_button(ui, true, "Close  (Esc)", draw_close_icon).clicked() {
+    if !view.held && icon_button(ui, true, "Close  (Esc)", crate::icons::MARKUP_CLOSE).clicked() {
         actions.push(Action::Close);
     }
 }
@@ -688,12 +688,12 @@ fn width_readout(ui: &mut egui::Ui, view: &BarView) {
     resp.on_hover_text("Thickness: scroll anywhere to change it");
 }
 
-/// A bar button with an icon `paint` draws in the given rect and colour.
+/// A bar button showing `icon`, like the toolbar's.
 fn icon_button(
     ui: &mut egui::Ui,
     enabled: bool,
     tip: &str,
-    paint: fn(&egui::Painter, egui::Rect, Color32),
+    icon: crate::icons::Svg,
 ) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(toolbar::BUTTON, toolbar::BUTTON), sense);
@@ -702,28 +702,10 @@ fn icon_button(
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 7.0, palette.wash(22));
     }
-    paint(ui.painter(), rect.shrink(8.0), color);
+    // As the toolbar paints its icons, over the middle 24 points.
+    icon.paint(ui.painter(), rect.shrink((toolbar::BUTTON - 24.0) / 2.0), color);
     let resp = resp.on_hover_text(tip);
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
-}
-
-/// A bin.
-fn draw_clear_icon(p: &egui::Painter, r: egui::Rect, color: Color32) {
-    let s = egui::Stroke::new(1.7, color);
-    let at = |x: f32, y: f32| pos2(r.left() + r.width() * x, r.top() + r.height() * y);
-    p.line_segment([at(0.1, 0.22), at(0.9, 0.22)], s);
-    p.add(Shape::line(vec![at(0.36, 0.22), at(0.38, 0.06), at(0.62, 0.06), at(0.64, 0.22)], s));
-    p.add(Shape::line(vec![at(0.2, 0.22), at(0.27, 0.94), at(0.73, 0.94), at(0.8, 0.22)], s));
-    p.line_segment([at(0.42, 0.4), at(0.43, 0.76)], s);
-    p.line_segment([at(0.58, 0.4), at(0.57, 0.76)], s);
-}
-
-/// A cross.
-fn draw_close_icon(p: &egui::Painter, r: egui::Rect, color: Color32) {
-    let s = egui::Stroke::new(1.7, color);
-    let r = r.shrink(2.0);
-    p.line_segment([r.left_top(), r.right_bottom()], s);
-    p.line_segment([r.right_top(), r.left_bottom()], s);
 }
 
 /// A ring at the cursor as big as the line it draws (`width` across, in

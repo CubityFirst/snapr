@@ -785,46 +785,16 @@ impl Contents<'_> {
 
 /// A mouse with `button` lit up, about as tall as small text.
 fn mouse_icon(ui: &mut egui::Ui, button: MouseButton) {
-    use std::f32::consts::PI;
+    use crate::icons;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
     let p = crate::theme::palette(ui);
-    let painter = ui.painter();
-    let r = rect.width() / 2.0;
-    let (top, left, right) = (rect.top(), rect.left(), rect.right());
-    let centre = egui::pos2(rect.center().x, top + r);
-    // Where the buttons end and the body begins.
-    let split = top + rect.height() * 0.45;
-    let lit = crate::theme::ACCENT;
-    match button {
-        MouseButton::Left | MouseButton::Right => {
-            // The quarter of the rounded top over the button, down to the split.
-            let (from, edge) = if button == MouseButton::Left {
-                (PI, left)
-            } else {
-                (1.5 * PI, right)
-            };
-            let mut points: Vec<egui::Pos2> = (0..=6)
-                .map(|i| from + 0.5 * PI * i as f32 / 6.0)
-                .map(|a| centre + r * egui::vec2(a.cos(), a.sin()))
-                .collect();
-            if button == MouseButton::Left {
-                points.extend([egui::pos2(centre.x, split), egui::pos2(edge, split)]);
-            } else {
-                points.extend([egui::pos2(edge, split), egui::pos2(centre.x, split)]);
-            }
-            painter.add(egui::Shape::convex_polygon(points, lit, egui::Stroke::NONE));
-        }
-        _ => {
-            let wheel = egui::Rect::from_center_size(
-                egui::pos2(centre.x, top + 4.0),
-                egui::vec2(2.0, 4.5),
-            );
-            painter.rect_filled(wheel, 1.0, lit);
-        }
-    }
-    let line = egui::Stroke::new(1.0, p.text_weak);
-    painter.line_segment([egui::pos2(left, split), egui::pos2(right, split)], line);
-    painter.rect_stroke(rect, r, line, egui::StrokeKind::Inside);
+    let lit = match button {
+        MouseButton::Left => icons::MOUSE_LEFT,
+        MouseButton::Right => icons::MOUSE_RIGHT,
+        _ => icons::MOUSE_WHEEL,
+    };
+    lit.paint(ui.painter(), rect, crate::theme::ACCENT);
+    icons::MOUSE.paint(ui.painter(), rect, p.text_weak);
 }
 
 /// Bottom-right of the primary screen's work area (above the taskbar).

@@ -1610,7 +1610,7 @@ fn tray_icon_choice(ui: &mut egui::Ui, picked: &mut TrayIconStyle, style: TrayIc
     painter.rect_filled(light, CornerRadius { ne: 5, se: 5, ..Default::default() }, LIGHT_TASKBAR);
     for (half, is_light) in [(dark, false), (light, true)] {
         let [r, g, b, _] = crate::tray::color_on(style, is_light);
-        paint_logo(painter, Rect::from_center_size(half.center(), vec2(18.0, 18.0)), Color32::from_rgb(r, g, b));
+        crate::icons::LOGO_18.paint_centred(painter, half.center(), 18.0, Color32::from_rgb(r, g, b));
     }
     let text = if on { p.selected_text } else { p.text };
     painter.text(
@@ -1620,30 +1620,6 @@ fn tray_icon_choice(ui: &mut egui::Ui, picked: &mut TrayIconStyle, style: TrayIc
         FontId::proportional(12.0),
         text,
     );
-}
-
-/// The viewfinder logo filling `rect`, as in assets/icon.svg: its 32-unit
-/// grid scaled to fit.
-pub(crate) fn paint_logo(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
-    const PARTS: [[f32; 4]; 9] = [
-        [2.0, 2.0, 13.0, 6.0],
-        [2.0, 6.0, 6.0, 13.0],
-        [19.0, 2.0, 30.0, 6.0],
-        [26.0, 6.0, 30.0, 13.0],
-        [2.0, 26.0, 13.0, 30.0],
-        [2.0, 19.0, 6.0, 26.0],
-        [19.0, 26.0, 30.0, 30.0],
-        [26.0, 19.0, 30.0, 26.0],
-        [12.0, 12.0, 20.0, 20.0],
-    ];
-    let unit = rect.width() / 32.0;
-    for [x0, y0, x1, y1] in PARTS {
-        let part = egui::Rect::from_min_max(
-            rect.min + egui::vec2(x0, y0) * unit,
-            rect.min + egui::vec2(x1, y1) * unit,
-        );
-        painter.rect_filled(part, 0.0, color);
-    }
 }
 
 #[cfg(test)]

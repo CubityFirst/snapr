@@ -385,21 +385,14 @@ fn clear_button(ui: &mut egui::Ui, field: Rect, id: Id) -> egui::Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = theme::palette(ui);
     let color = if response.hovered() { p.text_strong } else { p.text_weak };
-    let (c, d) = (rect.center(), 3.5);
-    let stroke = Stroke::new(1.5, color);
-    ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
-    ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+    crate::icons::SEARCH_CLEAR.paint(ui.painter(), rect, color);
     response
 }
 
 /// A magnifying glass at the left end of the search box `field`.
 fn magnifier(painter: &egui::Painter, field: Rect, color: Color32) {
-    let center = pos2(field.left() + 15.0, field.center().y - 1.0);
-    let radius = 5.0;
-    let stroke = Stroke::new(1.5, color);
-    painter.circle_stroke(center, radius, stroke);
-    let dir = vec2(1.0, 1.0).normalized();
-    painter.line_segment([center + dir * radius, center + dir * (radius + 4.5)], stroke);
+    let c = pos2(field.left() + 15.0, field.center().y);
+    crate::icons::SEARCH.paint_centred(painter, c, 20.0, color);
 }
 
 #[cfg(test)]

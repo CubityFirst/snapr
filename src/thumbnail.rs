@@ -185,16 +185,9 @@ pub fn draw_file_icon(painter: &egui::Painter, area: Rect, path: &Path) {
 /// A round play button over a video's preview.
 pub fn draw_play_badge(painter: &egui::Painter, center: Pos2, radius: f32) {
     painter.circle_filled(center, radius, Color32::from_black_alpha(150));
-    let r = radius * 0.5;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            center + vec2(-r * 0.6, -r),
-            center + vec2(r * 1.1, 0.0),
-            center + vec2(-r * 0.6, r),
-        ],
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+    // The triangle half the circle's radius tall each side of its middle:
+    // 7 of the icon's 20 points.
+    crate::icons::PLAY.paint_centred(painter, center, radius * 0.5 * 20.0 / 7.0, Color32::WHITE);
 }
 
 #[cfg(test)]
