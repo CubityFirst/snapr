@@ -47,6 +47,14 @@ const HIGHLIGHTER_WIDTH: f32 = 22.0;
 const HIGHLIGHTER_ALPHA: u8 = 110;
 /// How often to check that the hotkey's key is still held.
 const HOLD_POLL: Duration = Duration::from_millis(15);
+/// How often to look for the shortcuts portal starting to say when the
+/// hotkey's let go of.
+#[cfg(target_os = "linux")]
+const PORTAL_POLL: Duration = Duration::from_millis(50);
+/// How long the focus can be off every board before the held hotkey counts
+/// as let go of, where that can't be seen: it may just be moving to another
+/// board.
+const FOCUS_GRACE: Duration = Duration::from_millis(150);
 /// How long the thickness shows beside the cursor after scrolling.
 const WIDTH_SHOWN: Duration = Duration::from_millis(900);
 /// A freehand point closer than this (pixels) to the last isn't added.
@@ -60,12 +68,14 @@ pub enum Outcome {
     Close,
 }
 
-/// Something drawn. Points are in global pixels.
+/// Something drawn. Points are in global units: pixels on Windows and X11,
+/// points on macOS and Wayland. Those two give each monitor's position in
+/// its own pixels, which don't line up across monitors of different scales.
 #[derive(Debug, Clone)]
 struct Mark {
     tool: Tool,
     color: [u8; 3],
-    /// Line thickness in pixels.
+    /// Line thickness in global units.
     width: f32,
     /// Freehand marks' every point; the others' two ends.
     points: Vec<Point>,
@@ -110,9 +120,8 @@ impl Mark {
         .bounds()
     }
 
-    /// Draws it on `pm`, whose top-left corner is at `origin` (global).
-    fn draw(&self, pm: &mut Pixmap, origin: Point) {
-        let t = Transform::from_translate(-origin.0, -origin.1);
+    /// Draws it on `pm`, `t` taking global units to `pm`'s pixels.
+    fn draw(&self, pm: &mut Pixmap, t: Transform) {
         let [r, g, b] = self.color;
         let mut paint = Paint {
             anti_alias: true,
@@ -289,8 +298,12 @@ struct Board {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
-    /// Where it is, in global pixels.
-    rect: Rect,
+    /// Its top-left corner, in global units (see `Mark`).
+    origin: (f64, f64),
+    /// Its size in pixels.
+    size: (u32, u32),
+    /// Whether global units are points, not pixels (see `Mark`).
+    in_points: bool,
     /// What's drawn on this monitor, made once something is.
     texture: Option<egui::TextureHandle>,
     /// Whether the bar is on this monitor.
@@ -346,19 +359,23 @@ impl Board {
             window.theme(),
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
+        let in_points = global_units_are_points(event_loop);
         let (p, s) = (monitor.position(), monitor.size());
+        let origin = if in_points {
+            let p = p.to_logical::<f64>(monitor.scale_factor());
+            (p.x, p.y)
+        } else {
+            (p.x as f64, p.y as f64)
+        };
         Ok(Self {
             window,
             state,
             surface,
             config,
             renderer,
-            rect: Rect {
-                x: p.x,
-                y: p.y,
-                w: s.width,
-                h: s.height,
-            },
+            origin,
+            size: (s.width, s.height),
+            in_points,
             texture: None,
             has_bar,
             bar: None,
@@ -366,18 +383,62 @@ impl Board {
         })
     }
 
-    /// Shows `pm`, whose top-left corner is at `at` (global pixels).
-    fn update(&mut self, pm: &Pixmap, at: (i32, i32)) {
+    /// Window pixels per global unit.
+    fn scale(&self) -> f32 {
+        if self.in_points { self.window.scale_factor() as f32 } else { 1.0 }
+    }
+
+    /// The area it covers, in global units.
+    fn rect(&self) -> Rect {
+        let s = self.scale() as f64;
+        let (x, y) = self.origin;
+        Rect::from_points((x, y), (x + self.size.0 as f64 / s, y + self.size.1 as f64 / s))
+    }
+
+    /// Window pixels to global units.
+    fn to_global(&self, p: Point) -> Point {
+        let s = self.scale();
+        (self.origin.0 as f32 + p.0 / s, self.origin.1 as f32 + p.1 / s)
+    }
+
+    /// Global units to window pixels.
+    fn to_local(&self, p: Point) -> Point {
+        let s = self.scale();
+        ((p.0 - self.origin.0 as f32) * s, (p.1 - self.origin.1 as f32) * s)
+    }
+
+    /// Shows `pm`, whose top-left corner is at `at` (window pixels).
+    fn update(&mut self, pm: &Pixmap, at: (u32, u32)) {
         let ctx = self.state.egui_ctx();
         let options = egui::TextureOptions::NEAREST;
         let texture = self.texture.get_or_insert_with(|| {
-            let size = [self.rect.w as usize, self.rect.h as usize];
+            let size = [self.size.0 as usize, self.size.1 as usize];
             ctx.load_texture("markup", egui::ColorImage::filled(size, Color32::TRANSPARENT), options)
         });
         let image = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
-        let pos = [(at.0 - self.rect.x) as usize, (at.1 - self.rect.y) as usize];
-        texture.set_partial(pos, image, options);
+        texture.set_partial([at.0 as usize, at.1 as usize], image, options);
         self.window.request_redraw();
+    }
+
+    /// Draws again what of `marks` is in `area` (global units) here.
+    fn redraw<'a>(&mut self, area: Rect, marks: impl Iterator<Item = &'a Mark> + Clone) {
+        let Some(r) = area.intersect(&self.rect()) else { return };
+        let touches = |m: &&Mark| m.bounds().is_some_and(|mb| mb.intersect(&r).is_some());
+        // Nothing drawn here yet, and nothing to draw.
+        if self.texture.is_none() && !marks.clone().any(|m| touches(&m)) {
+            return;
+        }
+        let (s, (ox, oy)) = (self.scale(), (self.origin.0 as f32, self.origin.1 as f32));
+        let x0 = ((r.x as f32 - ox) * s).floor().max(0.0) as u32;
+        let y0 = ((r.y as f32 - oy) * s).floor().max(0.0) as u32;
+        let x1 = (((r.right() as f32 - ox) * s).ceil().max(0.0) as u32).min(self.size.0);
+        let y1 = (((r.bottom() as f32 - oy) * s).ceil().max(0.0) as u32).min(self.size.1);
+        let Some(mut pm) = Pixmap::new(x1.saturating_sub(x0), y1.saturating_sub(y0)) else { return };
+        let t = Transform::from_row(s, 0.0, 0.0, s, -ox * s - x0 as f32, -oy * s - y0 as f32);
+        for m in marks.filter(touches) {
+            m.draw(&mut pm, t);
+        }
+        self.update(&pm, (x0, y0));
     }
 
     /// Draws a frame: the marks, the ring showing the thickness at the
@@ -395,7 +456,7 @@ impl Board {
             let ppp = ctx.pixels_per_point();
             let screen = ctx.content_rect();
             if let Some(id) = texture {
-                let size = vec2(self.rect.w as f32, self.rect.h as f32) / ppp;
+                let size = vec2(self.size.0 as f32, self.size.1 as f32) / ppp;
                 let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 ui.painter().image(id, egui::Rect::from_min_size(screen.min, size), uv, Color32::WHITE);
             }
@@ -723,10 +784,15 @@ pub struct Markup {
     /// its key is let go of: X11 repeats it while it's held, and those
     /// mustn't turn it off again.
     pressed: Option<Hotkey>,
-    /// The board the mouse is over and where it is (global pixels).
+    /// The board with the keyboard focus, if one has it.
+    focus: Option<usize>,
+    /// When the focus went to another app, having been on a board. Where
+    /// the hotkey can't be watched, its release then goes there unseen.
+    focus_lost_at: Option<Instant>,
+    /// The board the mouse is over and where it is (global units).
     cursor: Option<(usize, Point)>,
     modifiers: ModifiersState,
-    /// The area to draw again (global pixels).
+    /// The area to draw again (global units).
     dirty: Option<Rect>,
     /// When to stop showing the thickness beside the cursor.
     width_shown_until: Option<Instant>,
@@ -772,6 +838,8 @@ impl Markup {
             pens,
             hold,
             pressed,
+            focus: None,
+            focus_lost_at: None,
             cursor: cursor.and_then(|c| {
                 let i = board_at(&monitors, c)?;
                 Some((i, (c.0 as f32, c.1 as f32)))
@@ -823,19 +891,32 @@ impl Markup {
     /// look again.
     pub fn poll(&mut self, now: Instant) -> (Outcome, Option<Instant>) {
         let mut wake = None;
-        if let Some(hotkey) = self.hold
-            && let Some(down) = crate::hotkey::key_down(hotkey)
-        {
-            if !down {
-                return (Outcome::Close, None);
+        let mut wake_at = |t: Instant| wake = Some(wake.map_or(t, |w: Instant| w.min(t)));
+        if let Some(hotkey) = self.hold {
+            match crate::hotkey::key_down(hotkey) {
+                Some(false) => return (Outcome::Close, None),
+                Some(true) => wake_at(now + HOLD_POLL),
+                None => {
+                    // Its release goes to the window with the focus; with
+                    // the focus in another app, it's let go of unseen.
+                    if let Some(lost) = self.focus_lost_at {
+                        if lost + FOCUS_GRACE <= now {
+                            return (Outcome::Close, None);
+                        }
+                        wake_at(lost + FOCUS_GRACE);
+                    }
+                    // The shortcuts portal may yet say when it's let go
+                    // of (see `hotkey::key_down`).
+                    #[cfg(target_os = "linux")]
+                    wake_at(now + PORTAL_POLL);
+                }
             }
-            wake = Some(now + HOLD_POLL);
         }
         if let Some(hotkey) = self.pressed
             && let Some(down) = crate::hotkey::key_down(hotkey)
         {
             if down {
-                wake = Some(now + HOLD_POLL);
+                wake_at(now + HOLD_POLL);
             } else {
                 self.pressed = None;
             }
@@ -845,7 +926,7 @@ impl Markup {
                 self.width_shown_until = None;
                 self.redraw_cursor();
             } else {
-                wake = Some(wake.map_or(until, |w: Instant| w.min(until)));
+                wake_at(until);
             }
         }
         for b in &mut self.boards {
@@ -854,7 +935,7 @@ impl Markup {
                     b.repaint_at = None;
                     b.window.request_redraw();
                 } else {
-                    wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
+                    wake_at(at);
                 }
             }
         }
@@ -893,21 +974,7 @@ impl Markup {
     fn flush(&mut self) {
         let Some(area) = self.dirty.take() else { return };
         for b in &mut self.boards {
-            let Some(r) = area.intersect(&b.rect) else { continue };
-            // Nothing drawn here yet, and nothing to draw.
-            if b.texture.is_none() && !self.marks.iter().chain(&self.active).any(|m| {
-                m.bounds().is_some_and(|mb| mb.intersect(&r).is_some())
-            }) {
-                continue;
-            }
-            let Some(mut pm) = Pixmap::new(r.w, r.h) else { continue };
-            let origin = (r.x as f32, r.y as f32);
-            for m in self.marks.iter().chain(&self.active) {
-                if m.bounds().is_some_and(|mb| mb.intersect(&r).is_some()) {
-                    m.draw(&mut pm, origin);
-                }
-            }
-            b.update(&pm, (r.x, r.y));
+            b.redraw(area, self.marks.iter().chain(&self.active));
         }
     }
 
@@ -923,10 +990,7 @@ impl Markup {
             held: self.hold.is_some(),
             drawing: self.active.is_some(),
         };
-        let cursor = self.cursor.filter(|(c, _)| *c == i).map(|(_, p)| {
-            let r = self.boards[i].rect;
-            (p.0 - r.x as f32, p.1 - r.y as f32)
-        });
+        let cursor = self.cursor.filter(|(c, _)| *c == i).map(|(_, p)| self.boards[i].to_local(p));
         let width_px = view.width * self.scale(i);
         let show_width = self.width_shown_until.is_some();
         let actions = self.boards[i].paint(gpu, &view, cursor, width_px, show_width);
@@ -1005,7 +1069,7 @@ impl Markup {
     }
 
     fn begin(&mut self, board: usize, at: Point) {
-        let width = self.width_points() * self.scale(board);
+        let width = self.width_points() * self.scale(board) / self.boards[board].scale();
         let mark = Mark {
             tool: self.pens.tool,
             color: self.color(),
@@ -1084,11 +1148,19 @@ impl Markup {
         }
         match event {
             WindowEvent::CloseRequested => return Outcome::Close,
+            WindowEvent::Focused(true) => {
+                self.focus = Some(i);
+                self.focus_lost_at = None;
+            }
+            // Not when it's gone to another board (which may say so first).
+            WindowEvent::Focused(false) if self.focus == Some(i) => {
+                self.focus = None;
+                self.focus_lost_at = Some(Instant::now());
+            }
             WindowEvent::RedrawRequested => return self.paint(gpu, i),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
-                let r = self.boards[i].rect;
-                let at = (r.x as f32 + position.x as f32, r.y as f32 + position.y as f32);
+                let at = self.boards[i].to_global((position.x as f32, position.y as f32));
                 if std::mem::take(&mut self.bar_unplaced) && !self.boards[i].has_bar {
                     for (j, b) in self.boards.iter_mut().enumerate() {
                         if b.has_bar || j == i {
@@ -1123,8 +1195,7 @@ impl Markup {
                 if let Some((c, at)) = self.cursor
                     && c == i
                 {
-                    let r = self.boards[i].rect;
-                    let local = (at.0 - r.x as f32, at.1 - r.y as f32);
+                    let local = self.boards[i].to_local(at);
                     if !self.boards[i].over_bar(local) {
                         self.begin(i, at);
                     }
@@ -1241,6 +1312,20 @@ fn is_key(hotkey: Option<Hotkey>, code: PhysicalKey) -> bool {
     }
 }
 
+/// Whether marks are kept in points rather than pixels (see `Mark`).
+fn global_units_are_points(event_loop: &ActiveEventLoop) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::wayland::ActiveEventLoopExtWayland;
+        event_loop.is_wayland()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event_loop;
+        cfg!(target_os = "macos")
+    }
+}
+
 fn board_at(monitors: &[MonitorHandle], c: (f64, f64)) -> Option<usize> {
     monitors.iter().position(|m| {
         let (p, s) = (m.position(), m.size());
@@ -1271,11 +1356,28 @@ mod tests {
         let line = mark(Tool::Line, &[(1900.0, 100.0), (2020.0, 100.0)]);
         let mut left = Pixmap::new(1920, 200).unwrap();
         let mut right = Pixmap::new(1920, 200).unwrap();
-        line.draw(&mut left, (0.0, 0.0));
-        line.draw(&mut right, (1920.0, 0.0));
+        line.draw(&mut left, Transform::identity());
+        line.draw(&mut right, Transform::from_translate(-1920.0, 0.0));
         assert_eq!(alpha_at(&left, 1910, 100), 255);
         assert_eq!(alpha_at(&right, 50, 100), 255);
         assert_eq!(alpha_at(&right, 50, 150), 0);
+    }
+
+    #[test]
+    fn a_mark_in_points_lands_in_the_same_place_at_any_scale() {
+        // A 2x monitor at (1920, 0) points beside a 1x one: a line across
+        // the edge carries on at the same height and thickness.
+        let line = mark(Tool::Line, &[(1900.0, 100.0), (1940.0, 100.0)]);
+        let mut left = Pixmap::new(1920, 200).unwrap();
+        let mut right = Pixmap::new(3840, 400).unwrap();
+        line.draw(&mut left, Transform::identity());
+        line.draw(&mut right, Transform::from_row(2.0, 0.0, 0.0, 2.0, -1920.0 * 2.0, 0.0));
+        assert_eq!(alpha_at(&left, 1910, 100), 255);
+        assert_eq!(alpha_at(&right, 20, 200), 255);
+        // 6 points thick: 12 pixels there.
+        assert_eq!(alpha_at(&right, 20, 205), 255);
+        assert_eq!(alpha_at(&right, 20, 208), 0);
+        assert_eq!(alpha_at(&right, 100, 200), 0);
     }
 
     #[test]
@@ -1283,7 +1385,7 @@ mod tests {
         // Crossing itself, the stroke is still one wash.
         let h = mark(Tool::Highlighter, &[(10.0, 50.0), (90.0, 50.0), (50.0, 10.0), (50.0, 90.0)]);
         let mut pm = Pixmap::new(100, 100).unwrap();
-        h.draw(&mut pm, (0.0, 0.0));
+        h.draw(&mut pm, Transform::identity());
         let a = alpha_at(&pm, 50, 50);
         assert!(a > 0 && a <= HIGHLIGHTER_ALPHA + 1, "alpha {a}");
     }
@@ -1295,7 +1397,7 @@ mod tests {
             let m = if m.freehand() { m } else { Mark { points: vec![(40.0, 40.0), (90.0, 70.0)], ..m } };
             let b = m.bounds().unwrap();
             let mut pm = Pixmap::new(200, 200).unwrap();
-            m.draw(&mut pm, (0.0, 0.0));
+            m.draw(&mut pm, Transform::identity());
             for y in 0..200 {
                 for x in 0..200 {
                     if alpha_at(&pm, x, y) > 0 {

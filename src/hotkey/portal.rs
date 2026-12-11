@@ -11,7 +11,7 @@
 //! has stored for snapr in each session, and a session's shortcuts can only
 //! be bound once, so any change closes it and binds them all again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -54,6 +54,11 @@ struct State {
     keys: HashMap<String, String>,
     /// A bind is waiting for the desktop, which may be asking the user.
     binding: bool,
+    /// The shortcuts held down, by id.
+    held: HashSet<String>,
+    /// Whether the desktop says when shortcuts are let go of: once it has,
+    /// `held` can be trusted.
+    releases: bool,
 }
 
 /// A shortcut as it's bound: id, description and suggested keys.
@@ -95,6 +100,7 @@ impl Portal {
         let shortcuts = proxy(&conn, PATH, INTERFACE)?;
         let version = shortcuts.get_property::<u32>("version")?;
         let activated = shortcuts.receive_signal("Activated")?;
+        let deactivated = shortcuts.receive_signal("Deactivated")?;
         let keys_changed = shortcuts.receive_signal("ShortcutsChanged")?;
 
         let state: Arc<Mutex<State>> = Arc::default();
@@ -114,10 +120,11 @@ impl Portal {
                         continue;
                     };
                     let callback = {
-                        let state = pressed.lock().unwrap();
+                        let mut state = pressed.lock().unwrap();
                         if state.session.as_ref() != Some(&session) {
                             continue;
                         }
+                        state.held.insert(id.clone());
                         state
                             .slots
                             .values()
@@ -126,6 +133,27 @@ impl Portal {
                     };
                     if let Some(callback) = callback {
                         callback();
+                    }
+                }
+            })
+            .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+        let released = state.clone();
+        thread::Builder::new()
+            .name("shortcuts-released".into())
+            .spawn(move || {
+                for msg in deactivated {
+                    let Ok((session, id, _, _)) = msg.body().deserialize::<(
+                        OwnedObjectPath,
+                        String,
+                        u64,
+                        HashMap<String, OwnedValue>,
+                    )>() else {
+                        continue;
+                    };
+                    let mut state = released.lock().unwrap();
+                    if state.session.as_ref() == Some(&session) {
+                        state.held.remove(&id);
+                        state.releases = true;
                     }
                 }
             })
@@ -171,6 +199,18 @@ impl Portal {
     /// "Press <Control>j". `None` if it has none, or isn't bound yet.
     pub fn keys(&self, id: &str) -> Option<String> {
         self.state.lock().unwrap().keys.get(id).cloned()
+    }
+
+    /// Whether the shortcut that `hotkey` was suggested for is held down,
+    /// whatever keys the desktop has given it. `None` until the desktop has
+    /// been seen to say when a shortcut is let go of.
+    pub fn held(&self, hotkey: Hotkey) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        if !state.releases {
+            return None;
+        }
+        let slot = state.slots.values().find(|s| s.wanted && s.hotkey == Some(hotkey))?;
+        Some(state.held.contains(&slot.id))
     }
 
     /// Whether a bind is waiting for the desktop: GNOME asks the user about
@@ -304,6 +344,8 @@ fn run(conn: Connection, state: Arc<Mutex<State>>, changes: Receiver<()>) {
         {
             let mut s = state.lock().unwrap();
             s.keys.clear();
+            // Its releases won't come.
+            s.held.clear();
             s.binding = !wanted.is_empty();
         }
         super::keys_changed();

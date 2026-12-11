@@ -669,10 +669,12 @@ mod platform {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
 
-    /// Whether `hotkey`'s key is held, under X11. Its grab sends the key's
+    /// Whether `hotkey`'s key is held. Under X11 the grab sends the key's
     /// release to the hotkey's listener, not the window with the focus, so
-    /// that window can't tell. Under Wayland the window with the focus gets
-    /// it, and XWayland's keyboard would be out of date.
+    /// that window can't tell; the keyboard's state can be asked for
+    /// instead. Under Wayland the shortcuts portal says (and the keys it
+    /// uses may not be snapr's); otherwise the window with the focus gets
+    /// the release, and XWayland's keyboard would be out of date.
     #[cfg(target_os = "linux")]
     pub fn key_down(hotkey: Hotkey) -> Option<bool> {
         use std::sync::OnceLock;
@@ -682,7 +684,7 @@ mod platform {
         use x11rb::xcb_ffi::XCBConnection;
 
         if wayland() {
-            return None;
+            return super::portal::Portal::get()?.held(hotkey);
         }
         let name = hotkey.key_code.name();
         // X11 key codes are the kernel's (evdev) plus 8, as winit's scan

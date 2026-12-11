@@ -420,7 +420,9 @@ impl App {
             Ok(g) => g,
             Err(e) => return self.report(event_loop, e, true),
         };
-        let (hold, pressed) = if toggle { (None, by) } else { (by, None) };
+        // Only X11 repeats a held hotkey, and there its key can be watched;
+        // elsewhere each press is a press.
+        let (hold, pressed) = if toggle { (None, by.filter(|h| hotkey::key_down(*h).is_some())) } else { (by, None) };
         match markup::Markup::open(event_loop, gpu, hold, pressed, self.pens) {
             Ok(m) => self.markup = Some(m),
             Err(e) => self.report(event_loop, e, true),
