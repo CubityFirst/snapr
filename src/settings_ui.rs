@@ -1474,9 +1474,22 @@ pub(crate) fn row(
     let painter = ui.painter();
     let y = if stacked { inner.top() } else { inner.center().y - text_height / 2.0 };
     let below = y + title.size().y + 2.0;
+    // The row laid out just before this one in this pass: where it ended,
+    // and where its elbow turned, if it had one.
+    #[derive(Clone, Copy)]
+    struct LastRow {
+        pass: u64,
+        bottom: f32,
+        elbow: Option<egui::Pos2>,
+    }
+    let last_id = egui::Id::new("settings-row-last");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let last: Option<LastRow> = ui.data(|d| d.get_temp(last_id));
+    let mut elbow = None;
     if indent {
         // An elbow from the row above into the title, to show it belongs to it.
         const R: f32 = 4.0;
+        let stroke = egui::Stroke::new(1.5, p.text_weak);
         let x = full.left() + PAD.x + 4.5;
         let mid = (y + title.size().y / 2.0).round() + 0.5;
         let mut points = vec![pos2(x, inner.top() - 1.0)];
@@ -1485,8 +1498,19 @@ pub(crate) fn row(
             pos2(x + R - R * a.cos(), mid - R + R * a.sin())
         }));
         points.push(pos2(left - 6.0, mid));
-        painter.line(points, egui::Stroke::new(1.5, p.text_weak));
+        painter.line(points, stroke);
+        // Right under another one: carry its line on down to this one, so
+        // the two read as branches of the same setting, not one ending.
+        if let Some(above) = last
+            .filter(|l| l.pass == pass && (l.bottom - rect.top()).abs() < 0.5)
+            .and_then(|l| l.elbow)
+            && (above.x - x).abs() < 0.5
+        {
+            painter.line_segment([pos2(x, above.y - R), pos2(x, inner.top() - 1.0)], stroke);
+        }
+        elbow = Some(pos2(x, mid));
     }
+    ui.data_mut(|d| d.insert_temp(last_id, LastRow { pass, bottom: rect.bottom(), elbow }));
     painter.galley(pos2(left, y), title, text_color);
     if let Some(note) = note {
         painter.galley(pos2(left, below), note, p.text_weak);
