@@ -174,6 +174,20 @@ impl Gallery {
         }
     }
 
+    /// A file's uploads finished, failing at these destinations.
+    pub fn set_failed(&mut self, path: &Path, failed: Vec<String>) {
+        if let Some(e) = self.items.iter_mut().find(|e| e.path == path) {
+            e.failed = failed;
+        }
+    }
+
+    fn failed_at(&self, path: &Path) -> Option<&Entry> {
+        self.items
+            .iter()
+            .find(|e| e.path == path)
+            .filter(|e| !e.failed.is_empty())
+    }
+
     pub fn remove(&mut self, path: &Path) {
         self.items.retain(|e| e.path != path);
         self.thumbs.retain(|(p, _), _| p != path);
@@ -447,11 +461,19 @@ impl Gallery {
                     .unwrap_or_default();
                 ui.label(RichText::new(name).strong());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(details(selected, full_size))
-                            .weak()
-                            .font(egui::FontId::proportional(11.5)),
-                    );
+                    let font = egui::FontId::proportional(11.5);
+                    ui.label(RichText::new(details(selected, full_size)).weak().font(font.clone()));
+                    // Then whether an upload failed.
+                    if let Some(e) = self.failed_at(selected)
+                        && let Some(f) = crate::failmark::Failure::new(&e.failed, e.link.is_some())
+                    {
+                        ui.add_space(2.0);
+                        crate::failmark::glyph_widget(ui, &f);
+                        ui.add_space(-4.0);
+                        let color = f.color(theme::palette(ui));
+                        ui.label(RichText::new(f.text()).color(color).font(font))
+                            .on_hover_text(f.detail());
+                    }
                     // The header that shows it is hidden behind the preview.
                     if self.show_preview {
                         self.notice_label(ui);
@@ -806,6 +828,9 @@ impl Gallery {
         };
         ui.painter()
             .rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+        if let Some(f) = crate::failmark::Failure::new(&entry.failed, entry.link.is_some()) {
+            crate::failmark::card_tile(ui.painter(), theme::palette(ui), rect, &f);
+        }
         if let Some(i) = order {
             let center = rect.left_top() + vec2(14.0, 14.0);
             ui.painter()
@@ -842,7 +867,11 @@ impl Gallery {
         let resp = if self.dragging.is_some() {
             resp
         } else {
-            resp.on_hover_text(format!("{name}\n{}", details(path, None)))
+            let mut hover = format!("{name}\n{}", details(path, None));
+            if let Some(f) = crate::failmark::Failure::new(&entry.failed, entry.link.is_some()) {
+                hover = format!("{hover}\n{}", f.detail());
+            }
+            resp.on_hover_text(hover)
         };
         if resp.clicked() {
             if ui.input(|i| i.modifiers.shift) {
@@ -1579,6 +1608,30 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         screen.save("recent-page");
+    }
+
+    /// Renders the page with uploads that failed, the shown one everywhere
+    /// and another at one of two destinations, in both themes, to
+    /// `target/recent-failed-preview.png` and `recent-failed-light-preview.png`:
+    /// `cargo test recent_failed_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn recent_failed_preview() {
+        for (name, dark) in [("recent-failed-preview", true), ("recent-failed-light-preview", false)] {
+            let mut g = test_gallery();
+            g.items[0].failed = vec!["Cloudflare R2".into()];
+            g.items[2].link = Some("https://files.catbox.moe/abc.png".into());
+            g.items[2].failed = vec!["Cloudflare R2".into()];
+            crate::preview::render(name, [920, 628], 1.0, |root| {
+                crate::preview::themed(root, dark);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(root.style())
+                            .inner_margin(egui::Margin::ZERO),
+                    )
+                    .show(root, |ui| g.ui(ui, crate::settings::DEFAULT_HOTKEY, &mut Vec::new()));
+            });
+        }
     }
 
     /// Renders the page with nothing in it to `target/recent-empty-preview.png`:

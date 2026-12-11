@@ -1,6 +1,9 @@
 //! The list of saved screenshots shown on the Recent page, stored in the
 //! config folder as one line per screenshot (oldest first):
-//! `path`, or `path<TAB>link<TAB>upload id<TAB>object key` once uploaded.
+//! `path`, or `path<TAB>link<TAB>upload id<TAB>object key` once uploaded,
+//! followed, if some of its uploads failed, by a field for each destination
+//! that failed (by name), with any of the others left empty if there's no
+//! link.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,8 @@ pub struct Entry {
     /// The uploaded object, so it can be deleted again. Missing for uploads
     /// recorded before this was kept.
     pub remote: Option<Remote>,
+    /// The destinations its last uploads failed at, by name.
+    pub failed: Vec<String>,
 }
 
 impl Entry {
@@ -25,6 +30,7 @@ impl Entry {
             path,
             link: None,
             remote: None,
+            failed: Vec::new(),
         }
     }
 }
@@ -51,7 +57,7 @@ fn read() -> Vec<Entry> {
 }
 
 fn parse(line: &str) -> Entry {
-    let mut fields = line.splitn(4, '\t');
+    let mut fields = line.splitn(5, '\t');
     let path = fields.next().unwrap_or_default();
     let link = fields.next().filter(|l| !l.is_empty()).map(str::to_string);
     let remote = match (fields.next(), fields.next()) {
@@ -61,21 +67,35 @@ fn parse(line: &str) -> Entry {
         }),
         _ => None,
     };
+    let failed = fields
+        .next()
+        .into_iter()
+        .flat_map(|f| f.split('\t'))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
     Entry {
         path: path.into(),
         link,
         remote,
+        failed,
     }
 }
 
 fn format(e: &Entry) -> String {
-    match (&e.link, &e.remote) {
-        (Some(link), Some(r)) => {
-            format!("{}\t{link}\t{}\t{}\n", e.path.display(), r.upload_id, r.key)
-        }
-        (Some(link), None) => format!("{}\t{link}\n", e.path.display()),
-        _ => format!("{}\n", e.path.display()),
+    let mut fields = vec![e.path.display().to_string()];
+    if let Some(link) = &e.link {
+        fields.push(link.clone());
     }
+    if let Some(r) = e.remote.as_ref().filter(|_| e.link.is_some()) {
+        fields.extend([r.upload_id.clone(), r.key.clone()]);
+    }
+    if !e.failed.is_empty() {
+        fields.resize(4, String::new());
+        // A tab in a name would split it in two.
+        fields.extend(e.failed.iter().map(|n| n.replace(['\t', '\r', '\n'], " ")));
+    }
+    fields.join("\t") + "\n"
 }
 
 fn write(entries: &[Entry]) {
@@ -123,6 +143,25 @@ pub fn set_link(path: &Path, link: Option<&str>, remote: Option<Remote>) {
     };
     entry.link = link.map(str::to_string);
     entry.remote = remote;
+    write(&entries);
+}
+
+/// Records which destinations a file's uploads failed at (none, if they all
+/// worked).
+pub fn set_failed(path: &Path, failed: &[String]) {
+    let mut entries = read();
+    let entry = match entries.iter().rposition(|e| e.path == path) {
+        Some(i) => &mut entries[i],
+        None if failed.is_empty() => return,
+        None => {
+            entries.push(Entry::new(path.to_owned()));
+            entries.last_mut().expect("just pushed")
+        }
+    };
+    if entry.failed == failed {
+        return;
+    }
+    entry.failed = failed.to_vec();
     write(&entries);
 }
 
@@ -177,6 +216,7 @@ mod tests {
                 path: "/home/me/x.png".into(),
                 link: Some("https://img.example.com/2026-10/x.png".into()),
                 remote: None,
+                failed: Vec::new(),
             },
             Entry {
                 path: "/home/me/y.png".into(),
@@ -185,9 +225,40 @@ mod tests {
                     upload_id: "pt5uva7kmher".into(),
                     key: "y.png".into(),
                 }),
+                failed: Vec::new(),
+            },
+            // Failed everywhere.
+            Entry {
+                failed: vec!["Cloudflare R2".into(), "catbox".into()],
+                ..Entry::new("/home/me/z.png".into())
+            },
+            // Failed at one, linked from another that can't delete.
+            Entry {
+                link: Some("https://files.catbox.moe/abc.png".into()),
+                failed: vec!["Cloudflare R2".into()],
+                ..Entry::new("/home/me/w.png".into())
+            },
+            // Failed at one, linked from another that can.
+            Entry {
+                link: Some("https://img.example.com/v.png".into()),
+                remote: Some(Remote {
+                    upload_id: "pt5uva7kmher".into(),
+                    key: "v.png".into(),
+                }),
+                failed: vec!["catbox".into()],
+                ..Entry::new("/home/me/v.png".into())
             },
         ] {
             assert_eq!(parse(format(&e).trim_end_matches('\n')), e);
         }
+    }
+
+    /// Lines written before failures were kept still read the same.
+    #[test]
+    fn reads_older_lines() {
+        let e = parse("/home/me/y.png\thttps://img.example.com/y.png\tpt5uva7kmher\ty.png");
+        assert_eq!(e.remote.unwrap().key, "y.png");
+        assert!(e.failed.is_empty());
+        assert!(parse("/home/me/a.png").failed.is_empty());
     }
 }

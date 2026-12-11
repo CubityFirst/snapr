@@ -23,6 +23,7 @@ mod dxgi;
 mod encode;
 #[cfg(windows)]
 mod explorer_menu;
+mod failmark;
 mod focus;
 mod fonts;
 mod gallery;
@@ -294,6 +295,9 @@ struct App {
     /// The latest upload's screenshot and link, for a preview that's still
     /// being decoded when the upload finishes.
     last_upload: Option<(PathBuf, String)>,
+    /// The last file whose uploads finished with some failing, and the
+    /// destinations that failed, for its preview to point out.
+    last_failed: Option<(PathBuf, Vec<String>)>,
     /// Files whose corner preview waits until their uploads finish, so it
     /// can carry the link: with the preview already made (recordings), or
     /// `None` to decode it then.
@@ -1492,6 +1496,12 @@ impl App {
             .as_ref()
             .filter(|(p, _)| *p == path)
             .map(|(_, l)| l.clone());
+        let failed = self
+            .last_failed
+            .as_ref()
+            .filter(|(p, _)| *p == path)
+            .map(|(_, f)| f.clone())
+            .unwrap_or_default();
         // A new capture replaces the previous preview.
         self.toast = None;
         #[cfg(target_os = "linux")]
@@ -1507,6 +1517,7 @@ impl App {
             path,
             image,
             link,
+            failed,
             self.settings.toast_size,
             self.settings.toast_icons,
             #[cfg(target_os = "linux")]
@@ -1824,7 +1835,18 @@ impl ApplicationHandler<UserEvent> for App {
                     w.window.request_redraw();
                 }
             }
-            UserEvent::Output(output::Event::UploadsFinished(path)) => {
+            UserEvent::Output(output::Event::UploadsFinished { path, failed }) => {
+                history::set_failed(&path, &failed);
+                if let Some(w) = &mut self.main_window {
+                    w.gallery.set_failed(&path, failed.clone());
+                    w.window.request_redraw();
+                }
+                if !failed.is_empty() {
+                    self.last_failed = Some((path.clone(), failed));
+                } else if self.last_failed.as_ref().is_some_and(|(p, _)| *p == path) {
+                    // Uploaded again, and it worked this time.
+                    self.last_failed = None;
+                }
                 match self.toast_after_upload.remove(&path) {
                     Some(Some(preview)) => self.show_toast(event_loop, path, Some(preview)),
                     Some(None) => self.prepare_toast(path),
@@ -2645,6 +2667,7 @@ fn main() {
         last_event: Instant::now(),
         trimmed: false,
         last_upload: None,
+        last_failed: None,
         toast_after_upload: HashMap::new(),
         redact_image: None,
         capture_at: None,
