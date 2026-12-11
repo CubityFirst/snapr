@@ -15,7 +15,16 @@ const FIELD_WIDTH: f32 = 320.0;
 
 impl Form {
     pub fn destinations_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // The search going to a setting on this tab shows the tab.
+        if crate::policy::uploads_disabled() || crate::settings_search::revealing(ui.ctx()) {
+            self.picker = None;
+        }
+        if self.picker.is_some() {
+            self.destination_picker_ui(ui);
+            return;
+        }
         egui::ScrollArea::vertical()
+            .id_salt("destinations")
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.label(RichText::new("Where each screenshot goes after you capture it.").weak());
@@ -58,23 +67,8 @@ impl Form {
                         self.drag_to_reorder(ui, &cards);
                     }
                     ui.horizontal(|ui| {
-                        for (label, hover, new) in [
-                            (
-                                "+ Add S3 upload",
-                                "A bucket on Cloudflare R2, Amazon S3, MinIO, Backblaze B2, ...",
-                                Upload::default as fn() -> Upload,
-                            ),
-                            (
-                                "+ Add Pomf upload",
-                                "A Pomf-compatible file host, e.g. pomf.lain.la or uguu.se",
-                                Upload::pomf,
-                            ),
-                        ] {
-                            if ui.button(label).on_hover_text(hover).clicked() {
-                                let u = new();
-                                self.expanded = Some(u.id.clone());
-                                self.draft.uploads.push(u);
-                            }
+                        if ui.button("+ Add destination").clicked() {
+                            self.picker = Some(Default::default());
                         }
                         let ticked: Vec<Upload> =
                             self.draft.uploads.iter().filter(|u| u.enabled).cloned().collect();
@@ -221,7 +215,8 @@ impl Form {
                         UploadKind::S3 if u.bucket.is_empty() => "no bucket",
                         UploadKind::S3 => &u.bucket,
                     };
-                    ui.label(RichText::new(format!("{what} \u{00b7} {host}")).weak().size(11.5));
+                    let about = if host.is_empty() { what.to_string() } else { format!("{what} \u{00b7} {host}") };
+                    ui.label(RichText::new(about).weak().size(11.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::danger(ui, "Remove")).clicked() {
                             remove = true;
@@ -357,6 +352,8 @@ impl Form {
             }
         }))
         .inner;
+        // Scrolled to and outlined when it's just been added.
+        found(ui, &id, rect);
         (remove, rect, handle)
     }
 }

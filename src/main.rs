@@ -17,6 +17,7 @@ mod color_names;
 mod combine;
 mod cursor;
 mod decode;
+mod destination_picker;
 mod destinations_ui;
 #[cfg(windows)]
 mod dxgi;

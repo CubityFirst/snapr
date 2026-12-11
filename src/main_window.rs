@@ -845,6 +845,9 @@ fn settings_page(
     if *page != Page::Hotkeys {
         form.recording = false;
     }
+    if *page != Page::Destinations {
+        form.picker = None;
+    }
     egui::Frame::new()
         .inner_margin(egui::Margin { left: 20, ..Default::default() })
         .show(ui, |ui| {

@@ -188,7 +188,7 @@ fn matches(query: &str) -> Vec<&'static Entry> {
 /// pointed out.
 #[derive(Clone)]
 struct Reveal {
-    key: &'static str,
+    key: String,
     /// When it was picked, in egui's time.
     at: f64,
     scrolled: bool,
@@ -196,6 +196,18 @@ struct Reveal {
 
 fn reveal_id() -> Id {
     Id::new("settings-search-reveal")
+}
+
+/// Points out the row [`found`] is called with `key` for, as if the search
+/// had gone to it: e.g. a destination that was just added.
+pub fn reveal(ctx: &egui::Context, key: impl Into<String>) {
+    let reveal = Reveal { key: key.into(), at: ctx.input(|i| i.time), scrolled: false };
+    ctx.data_mut(|d| d.insert_temp(reveal_id(), reveal));
+}
+
+/// Whether a row is about to be pointed out, and not scrolled to yet.
+pub fn revealing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Reveal>(reveal_id())).is_some_and(|r| !r.scrolled)
 }
 
 /// Call with each setting's row as it's laid out: if the search just went
@@ -324,7 +336,7 @@ impl Search {
             let e = results[i];
             *page = e.page;
             let at = ui.input(|i| i.time);
-            let reveal = Reveal { key: shown_key(e.key, settings), at, scrolled: false };
+            let reveal = Reveal { key: shown_key(e.key, settings).into(), at, scrolled: false };
             ui.data_mut(|d| d.insert_temp(reveal_id(), reveal));
             if entered {
                 // Stay in the box, to go on to another with the arrow keys.
@@ -377,7 +389,7 @@ fn item(ui: &mut egui::Ui, selected: bool, title: &str, section: Option<&str>) -
 }
 
 /// A cross at the right end of the search box `field`, which empties it.
-fn clear_button(ui: &mut egui::Ui, field: Rect, id: Id) -> egui::Response {
+pub(crate) fn clear_button(ui: &mut egui::Ui, field: Rect, id: Id) -> egui::Response {
     let rect = Rect::from_center_size(pos2(field.right() - 15.0, field.center().y), Vec2::splat(20.0));
     let response = ui
         .interact(rect, id, Sense::click())
@@ -390,7 +402,7 @@ fn clear_button(ui: &mut egui::Ui, field: Rect, id: Id) -> egui::Response {
 }
 
 /// A magnifying glass at the left end of the search box `field`.
-fn magnifier(painter: &egui::Painter, field: Rect, color: Color32) {
+pub(crate) fn magnifier(painter: &egui::Painter, field: Rect, color: Color32) {
     let c = pos2(field.left() + 15.0, field.center().y);
     crate::icons::SEARCH.paint_centred(painter, c, 20.0, color);
 }
@@ -449,7 +461,7 @@ mod tests {
         let mut form = crate::settings_ui::Form::new(&Settings::default());
         crate::preview::render("settings-found-preview", [820, 700], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            let reveal = Reveal { key: "record-microphone", at: root.input(|i| i.time), scrolled: false };
+            let reveal = Reveal { key: "record-microphone".into(), at: root.input(|i| i.time), scrolled: false };
             root.data_mut(|d| d.insert_temp(reveal_id(), reveal));
             egui::CentralPanel::default().show(root, |ui| form.recording_ui(ui, &mut Vec::new()));
         });

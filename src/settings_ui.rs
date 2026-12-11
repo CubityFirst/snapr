@@ -96,6 +96,8 @@ pub struct Form {
     pub tests: HashMap<String, Test>,
     /// The upload destination being edited.
     pub(crate) expanded: Option<String>,
+    /// The page for adding a destination, while it's open.
+    pub(crate) picker: Option<crate::destination_picker::Picker>,
     /// Connected microphones, listed when the General tab first shows.
     microphones: Option<Vec<String>>,
     /// The draft and secret keys as last seen, and when they last changed.
@@ -141,6 +143,7 @@ impl Form {
                 .collect(),
             tests: HashMap::new(),
             expanded: None,
+            picker: None,
             microphones: None,
             seen: (settings.clone(), HashMap::new(), Instant::now()),
             submitted: None,
