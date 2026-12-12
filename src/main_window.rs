@@ -970,9 +970,28 @@ fn update_menu(ui: &mut egui::Ui, status: &crate::update::Status, actions: &mut 
         _ => return,
     };
     theme::compact_menu(ui);
-    ui.label(egui::RichText::new(heading).strong());
-    if matches!(status, Status::Installed(..)) {
-        ui.weak("It runs from the next start.");
+    let installed = matches!(status, Status::Installed(..));
+    // The text lines up with the buttons' labels, which sit in by the
+    // button padding, and stands a little apart from them.
+    let pad = ui.spacing().button_padding;
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: pad.x as i8,
+            right: pad.x as i8,
+            top: pad.y as i8,
+            bottom: pad.y as i8 + 2,
+        })
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(heading).strong());
+            ui.weak(if installed {
+                "It runs from the next start."
+            } else if update::packaged() {
+                "Install its .deb from the release."
+            } else {
+                "Development builds don't install it."
+            });
+        });
+    if installed {
         if ui.button("Restart now").clicked() {
             actions.push(Action::RestartToUpdate);
             ui.close();
@@ -981,16 +1000,9 @@ fn update_menu(ui: &mut egui::Ui, status: &crate::update::Status, actions: &mut 
             actions.push(Action::OpenUrl(page.clone()));
             ui.close();
         }
-    } else {
-        ui.weak(if update::packaged() {
-            "Install its .deb from the release."
-        } else {
-            "Development builds don't install it."
-        });
-        if ui.button("Open the release").clicked() {
-            actions.push(Action::OpenUrl(page.clone()));
-            ui.close();
-        }
+    } else if ui.button("Open the release").clicked() {
+        actions.push(Action::OpenUrl(page.clone()));
+        ui.close();
     }
 }
 
