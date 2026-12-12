@@ -800,7 +800,7 @@ impl Session {
                     ElementState::Pressed
                         if event.repeat
                             && !*is_synthetic
-                            && (self.grab == Grab::Type
+                            && (matches!(self.grab, Grab::Type | Grab::Caret { .. })
                                 || matches!(&event.logical_key, Key::Named(k) if is_arrow(k)))
                             && self.keys_down.contains(&key) =>
                     {
@@ -1039,6 +1039,8 @@ impl Session {
             // Dragging the text being typed: finish it, and move it.
             Grab::Caret { at } if self.dragged => {
                 self.finish_typing();
+                // Dragged onto another monitor: grow the canvas to cover it.
+                self.ensure_canvas_at(p);
                 if let Some(c) = &mut self.canvas
                     && c.begin_move((at.0 as f32, at.1 as f32), Tool::Text)
                 {
