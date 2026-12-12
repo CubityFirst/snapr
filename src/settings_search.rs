@@ -107,6 +107,14 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     add(Hotkeys, "record-hotkey", "Record region hotkey", "shortcut keyboard key combination video recording");
     add(Hotkeys, "capture-hotkeys", "Capture active display hotkey", "shortcut keyboard key combination screenshot monitor screen focused window fullscreen");
     add(Hotkeys, "tool-hotkeys", "Tool hotkeys", "shortcut keyboard colour color picker qr code pin tools upload clipboard paste");
+    add(Hotkeys, "window-keys", "Keys in snapr's windows", "shortcut keyboard single key letter overlay annotation toolbar tools pinned images rebind clear");
+    for (key, title) in crate::settings::TOOL_KEY_ROWS {
+        add(Hotkeys, key, title, "tool key shortcut keyboard letter capture overlay annotation toolbar");
+    }
+    for (key, title) in crate::settings::PIN_KEY_ROWS {
+        add(Hotkeys, key, title, "pin pinned image key shortcut keyboard zoom always on top");
+    }
+    add(Hotkeys, "window-zoom", crate::settings_ui::WINDOW_ZOOM, "zoom scale bigger smaller text size ui interface ctrl plus minus 0");
 
     // Paths & naming
     add(Naming, "folder", "Save folder", "directory location path where screenshots are saved");

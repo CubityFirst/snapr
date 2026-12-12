@@ -390,6 +390,13 @@ impl MainWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            // A key for one of snapr's own windows, with no modifiers.
+            WindowEvent::KeyboardInput { event, .. } if self.form.recording_window_key() => {
+                if !event.repeat && self.form.record_window_key(event) {
+                    self.window.request_redraw();
+                }
+                return; // keep the keys away from egui while recording
+            }
             WindowEvent::KeyboardInput { event, .. } if self.form.recording => {
                 if let PhysicalKey::Code(code) = event.physical_key
                     && !event.repeat
@@ -434,7 +441,10 @@ impl MainWindow {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
                 ui.vertical_centered(|ui| {
-                    let capture_tip = format!("Capture region  ({})", self.hotkey);
+                    let capture_tip = match self.hotkey.trim() {
+                        "" => "Capture region".to_string(),
+                        hotkey => format!("Capture region  ({hotkey})"),
+                    };
                     if nav_button(ui, NavIcon::Capture, false, &capture_tip).clicked() {
                         actions.push(Action::Capture);
                     }
@@ -534,6 +544,7 @@ impl MainWindow {
                     self.tools.ui(
                         ui,
                         &self.form.saved.tool_hotkeys,
+                        &self.form.saved.keys.pin,
                         &mut self.form.draft.color_picker,
                         &mut self.form.draft.draw_hotkey,
                         &mut tool_actions,
@@ -628,7 +639,10 @@ impl MainWindow {
         // keys, snapr doesn't know them.
         let tool_hotkeys = &self.form.saved.tool_hotkeys;
         let hotkey = |action: ToolAction| {
-            tool_hotkeys.iter().find(|h| h.action == action).map_or("", |h| h.hotkey.as_str())
+            tool_hotkeys
+                .iter()
+                .find(|h| h.action == action && !h.hotkey.trim().is_empty())
+                .map_or("", |h| h.hotkey.as_str())
         };
         egui::Popup::menu(&chevron)
             .align(egui::RectAlign::RIGHT_START)
@@ -779,6 +793,13 @@ impl MainWindow {
                 egui::ThemePreference::Light => Some(winit::window::Theme::Light),
                 egui::ThemePreference::Dark => Some(winit::window::Theme::Dark),
             });
+        }
+        // egui's Ctrl +/-/0 zoom, unless it's turned off in Settings, which
+        // also puts the size back.
+        let zoom_keys = self.form.draft.keys.window_zoom;
+        ctx.options_mut(|o| o.zoom_with_keyboard = zoom_keys);
+        if !zoom_keys {
+            ctx.set_zoom_factor(1.0);
         }
         let mut output = ctx.run_ui(input, |ui| self.ui(ui, &mut actions));
         self.state

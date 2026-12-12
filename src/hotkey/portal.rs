@@ -278,8 +278,8 @@ impl Shortcut {
     /// and problems are reported through `super::report`.
     pub fn register(&self, hotkey: Hotkey) -> Result<(), String> {
         // Elsewhere the desktop asks for keys it can't be told.
-        if super::hyprland::running() && trigger(hotkey).is_none() {
-            return Err(format!("Hyprland can't bind {}: choose another key", hotkey.key_code.name()));
+        if super::hyprland::running() {
+            check(hotkey)?;
         }
         self.set(true, Some(hotkey));
         Ok(())
@@ -480,6 +480,15 @@ fn keys<'a>(
 
 /// The hotkey as the XDG shortcuts spec writes it, e.g. `CTRL+SHIFT+s`.
 /// `None` for keys it has no name for: the desktop then asks for one.
+/// Why Hyprland can't bind `hotkey`, if it can't: its key has no keysym
+/// snapr knows.
+pub fn check(hotkey: Hotkey) -> Result<(), String> {
+    match trigger(hotkey) {
+        Some(_) => Ok(()),
+        None => Err(format!("Hyprland can't bind {}: choose another key", hotkey.key_code.name())),
+    }
+}
+
 fn trigger(hotkey: Hotkey) -> Option<String> {
     let mut trigger = String::new();
     for (m, name) in [
@@ -546,6 +555,30 @@ fn keysym(name: &str) -> Option<String> {
         "NumpadMultiply" => "KP_Multiply",
         "NumpadDivide" => "KP_Divide",
         "NumpadDecimal" => "KP_Decimal",
+        "NumpadEnter" => "KP_Enter",
+        "NumpadEqual" => "KP_Equal",
+        "CapsLock" => "Caps_Lock",
+        "NumLock" => "Num_Lock",
+        "ContextMenu" => "Menu",
+        "IntlBackslash" => "less",
+        "MediaPlayPause" => "XF86AudioPlay",
+        "MediaStop" => "XF86AudioStop",
+        "MediaTrackNext" => "XF86AudioNext",
+        "MediaTrackPrevious" => "XF86AudioPrev",
+        "MediaSelect" => "XF86AudioMedia",
+        "AudioVolumeMute" => "XF86AudioMute",
+        "AudioVolumeDown" => "XF86AudioLowerVolume",
+        "AudioVolumeUp" => "XF86AudioRaiseVolume",
+        "BrowserBack" => "XF86Back",
+        "BrowserForward" => "XF86Forward",
+        "BrowserRefresh" => "XF86Refresh",
+        "BrowserStop" => "XF86Stop",
+        "BrowserSearch" => "XF86Search",
+        "BrowserFavorites" => "XF86Favorites",
+        "BrowserHome" => "XF86HomePage",
+        "LaunchMail" => "XF86Mail",
+        "LaunchApp1" => "XF86MyComputer",
+        "LaunchApp2" => "XF86Calculator",
         _ => return None,
     };
     Some(keysym.into())
@@ -578,7 +611,8 @@ mod tests {
 
     #[test]
     fn leaves_unknown_keys_to_the_desktop() {
-        assert_eq!(trigger_of("Ctrl + MediaPlayPause"), None);
+        assert_eq!(trigger_of("Ctrl + Help"), None);
+        assert_eq!(trigger_of("Ctrl + MediaPlayPause").as_deref(), Some("CTRL+XF86AudioPlay"));
     }
 
     #[test]

@@ -85,34 +85,6 @@ impl Tool {
             }
         }
     }
-
-    /// Keyboard shortcut.
-    pub fn key(self) -> char {
-        match self {
-            Tool::Select => 'S',
-            Tool::Pen => 'P',
-            Tool::Line => 'L',
-            Tool::Arrow => 'A',
-            Tool::Text => 'T',
-            Tool::Step => 'N',
-            Tool::Rect => 'R',
-            Tool::Ellipse => 'E',
-            Tool::Highlighter => 'H',
-            Tool::Blur => 'B',
-            Tool::Pixelate => 'X',
-            Tool::Image => 'I',
-            Tool::Eraser => 'D',
-            Tool::Clip => 'C',
-        }
-    }
-
-    /// A second shortcut, for tools with one.
-    pub fn alias(self) -> Option<char> {
-        match self {
-            Tool::Pen => Some('F'), // freehand
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

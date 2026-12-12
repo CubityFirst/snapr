@@ -15,7 +15,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Sense, pos2, vec2};
 use egui_wgpu::wgpu;
 use livesplit_hotkey::Hotkey;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
@@ -24,6 +24,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 use crate::annotate::{COLORS, Tool};
 use crate::capture::Rect;
 use crate::gpu::Gpu;
+use crate::settings::ToolKeys;
 use crate::theme;
 use crate::toolbar;
 
@@ -286,6 +287,8 @@ struct BarView {
     held: bool,
     /// A mark is being drawn: the bar fades so it doesn't get in the way.
     drawing: bool,
+    /// The keys that pick the tools, for their tooltips.
+    tool_keys: Arc<ToolKeys>,
 }
 
 /// The clear window over one monitor. Drawn with egui's renderer straight
@@ -635,9 +638,9 @@ fn bar_ui(ctx: &egui::Context, view: &BarView, actions: &mut Vec<Action>) -> egu
 
 fn bar_contents(ui: &mut egui::Ui, view: &BarView, actions: &mut Vec<Action>) {
     for tool in TOOLS {
-        let tip = match tool.alias() {
-            Some(alias) => format!("{}  ({} or {alias})", tool.name(), tool.key()),
-            None => format!("{}  ({})", tool.name(), tool.key()),
+        let tip = match view.tool_keys.label(tool) {
+            Some(keys) => format!("{}  ({keys})", tool.name()),
+            None => tool.name().to_string(),
         };
         if toolbar::tool_button(ui, tool, view.tool == tool, &tip).clicked() {
             actions.push(Action::Tool(tool));
@@ -752,6 +755,9 @@ impl Default for Pens {
 }
 
 pub struct Markup {
+    /// The keys that pick the tools, set in Settings (the capture
+    /// overlay's).
+    pub tool_keys: Arc<ToolKeys>,
     boards: Vec<Board>,
     marks: Vec<Mark>,
     /// Earlier and undone states of `marks`.
@@ -818,6 +824,7 @@ impl Markup {
             redo: Vec::new(),
             active: None,
             pens,
+            tool_keys: Arc::default(),
             hold,
             pressed,
             focus: None,
@@ -971,6 +978,7 @@ impl Markup {
             can_clear: !self.marks.is_empty(),
             held: self.hold.is_some(),
             drawing: self.active.is_some(),
+            tool_keys: self.tool_keys.clone(),
         };
         let cursor = self.cursor.filter(|(c, _)| *c == i).map(|(_, p)| self.boards[i].to_local(p));
         let width_px = view.width * self.scale(i);
@@ -1231,15 +1239,26 @@ impl Markup {
                 if event.repeat || self.is_hold_key(event.physical_key) || is_key(self.pressed, event.physical_key) {
                     return Outcome::Continue;
                 }
-                return self.key(&event.logical_key, event.physical_key);
+                return self.key(event);
             }
             _ => {}
         }
         Outcome::Continue
     }
 
-    fn key(&mut self, key: &Key, code: PhysicalKey) -> Outcome {
+    fn key(&mut self, event: &KeyEvent) -> Outcome {
+        let (key, code) = (&event.logical_key, event.physical_key);
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        // A tool's key, as set in Settings, before the fixed keys below: one
+        // bound to a digit or C picks the tool.
+        let tool = crate::keys::plain(self.modifiers)
+            .then(|| crate::keys::pressed(event))
+            .flatten()
+            .and_then(|code| self.tool_keys.tool_for(code))
+            .filter(|t| TOOLS.contains(t));
+        if let Some(tool) = tool {
+            return self.act(Action::Tool(tool));
+        }
         let digit = match code {
             PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1) => Some(0),
             PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Numpad2) => Some(1),
@@ -1268,17 +1287,6 @@ impl Markup {
             _ if ctrl => return Outcome::Continue,
             _ if digit.is_some() => Action::Color(COLORS[digit.unwrap_or(0)]),
             Key::Character(c) if c.eq_ignore_ascii_case("c") => Action::Clear,
-            Key::Character(c) => {
-                let mut chars = c.chars();
-                let (Some(ch), None) = (chars.next(), chars.next()) else {
-                    return Outcome::Continue;
-                };
-                let ch = ch.to_ascii_uppercase();
-                match TOOLS.into_iter().find(|t| t.key() == ch || t.alias() == Some(ch)) {
-                    Some(tool) => Action::Tool(tool),
-                    None => return Outcome::Continue,
-                }
-            }
             _ => return Outcome::Continue,
         };
         self.act(action)

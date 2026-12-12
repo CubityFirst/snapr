@@ -51,6 +51,8 @@ pub struct View {
     pub can_undo: bool,
     pub can_redo: bool,
     pub show_toolbar: bool,
+    /// The keys that pick the tools, named in their tooltips.
+    pub tool_keys: std::sync::Arc<crate::settings::ToolKeys>,
     /// The top of the screen to keep clear (the camera notch on MacBooks),
     /// in points.
     pub top_inset: f32,
@@ -636,9 +638,9 @@ fn popup_button(
 /// Draws the toolbar's buttons. Returns where the popup buttons are.
 fn toolbar_contents(ui: &mut egui::Ui, view: &View, actions: &mut Vec<Action>) -> PopupButtons {
     for tool in Tool::ALL {
-        let tip = match tool.alias() {
-            Some(alias) => format!("{}  ({} or {alias})", tool.name(), tool.key()),
-            None => format!("{}  ({})", tool.name(), tool.key()),
+        let tip = match view.tool_keys.label(tool) {
+            Some(keys) => format!("{}  ({keys})", tool.name()),
+            None => tool.name().to_string(),
         };
         if icon_button(ui, Icon::Tool(tool), view.tool == tool, true, &tip).clicked() {
             actions.push(Action::Tool(tool));
@@ -1317,6 +1319,7 @@ mod tests {
             can_undo: true,
             can_redo: false,
             show_toolbar: true,
+            tool_keys: Default::default(),
             top_inset: 0.0,
             selection: Some((
                 Rect::from_min_size(pos2(120.0, 90.0), vec2(500.0, 60.0)),
@@ -1366,6 +1369,7 @@ mod tests {
                 can_undo: true,
                 can_redo: false,
                 show_toolbar: true,
+            tool_keys: Default::default(),
                 top_inset: 0.0,
                 selection: None,
                 cursor: CursorIcon::Crosshair,
@@ -1399,6 +1403,7 @@ mod tests {
             can_undo: true,
             can_redo: false,
             show_toolbar: true,
+            tool_keys: Default::default(),
             top_inset: 0.0,
             selection: None,
             cursor: CursorIcon::Crosshair,
@@ -1438,6 +1443,7 @@ mod tests {
             can_undo: false,
             can_redo: false,
             show_toolbar: false,
+            tool_keys: Default::default(),
             top_inset: 0.0,
             selection: None,
             cursor: CursorIcon::Crosshair,
@@ -1473,6 +1479,7 @@ mod tests {
             can_undo: false,
             can_redo: false,
             show_toolbar: false,
+            tool_keys: Default::default(),
             top_inset: 0.0,
             selection: None,
             cursor: CursorIcon::Crosshair,

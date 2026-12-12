@@ -300,10 +300,12 @@ fn install(ui: &mut egui::Ui, stay_put: &mut bool) -> bool {
 fn done(ui: &mut egui::Ui, form: &mut Form, actions: &mut Vec<Action>) -> bool {
     heading(ui, "You're all set");
     let draft = &form.draft;
-    let mut how = format!("Press {} to capture a region", draft.hotkey);
-    if !draft.record_hotkey.is_empty() {
-        how += &format!(", or {} to record one", draft.record_hotkey);
-    }
+    let how = match (draft.hotkey.trim(), draft.record_hotkey.trim()) {
+        ("", "") => "Capture a region from snapr's icon".to_string(),
+        ("", record) => format!("Press {record} to record a region"),
+        (capture, "") => format!("Press {capture} to capture a region"),
+        (capture, record) => format!("Press {capture} to capture a region, or {record} to record one"),
+    };
     ui.add(Label::new(RichText::new(how + ".").size(15.0)).wrap());
     ui.add_space(8.0);
     let home = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };

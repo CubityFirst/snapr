@@ -631,6 +631,8 @@ enum BarWindow {
 fn bar_context() -> egui::Context {
     let ctx = egui::Context::default();
     crate::theme::apply(&ctx);
+    // Not egui's Ctrl +/-/0 zoom: the bar is a set size.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx
 }
 

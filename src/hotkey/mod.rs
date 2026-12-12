@@ -243,6 +243,13 @@ pub fn open_desktop_settings() -> Result<(), String> {
     Err("open your desktop's keyboard shortcut settings to change them".into())
 }
 
+/// Why `spec` can't be a hotkey, if it can't: it doesn't parse, or its key
+/// can't be registered on this platform. For Settings to say so before
+/// saving rather than after.
+pub fn check(spec: &str) -> Result<(), String> {
+    platform::check(parse_hotkey(spec)?)
+}
+
 pub struct GlobalHotkey {
     inner: platform::Registrar,
     current: Option<Hotkey>,
@@ -386,12 +393,8 @@ mod platform {
         }
 
         pub fn register(&self, hotkey: Hotkey) -> Result<(), String> {
-            let vk = virtual_key(hotkey.key_code.name()).ok_or_else(|| {
-                format!(
-                    "{} can't be used as a hotkey on Windows",
-                    hotkey.key_code.name()
-                )
-            })?;
+            check(hotkey)?;
+            let vk = virtual_key(hotkey.key_code.name()).unwrap_or_default();
             let mut mods = MOD_NOREPEAT;
             for (m, flag) in [
                 (Modifiers::CONTROL, MOD_CONTROL),
@@ -491,6 +494,15 @@ mod platform {
         Some(state as u16 & 0x8000 != 0)
     }
 
+    /// Why `hotkey` can't be registered here, if it can't be: its key has
+    /// no virtual-key code.
+    pub fn check(hotkey: Hotkey) -> Result<(), String> {
+        match virtual_key(hotkey.key_code.name()) {
+            Some(_) => Ok(()),
+            None => Err(format!("{} can't be used as a hotkey on Windows", hotkey.key_code.name())),
+        }
+    }
+
     /// Windows virtual-key code for a key name such as `KeyS` or `F5`.
     fn virtual_key(name: &str) -> Option<u32> {
         if let Some(c) = name.strip_prefix("Key").filter(|c| c.len() == 1) {
@@ -543,6 +555,28 @@ mod platform {
             "NumpadMultiply" => VK_MULTIPLY,
             "NumpadDivide" => VK_DIVIDE,
             "NumpadDecimal" => VK_DECIMAL,
+            "CapsLock" => VK_CAPITAL,
+            "NumLock" => VK_NUMLOCK,
+            "ContextMenu" => VK_APPS,
+            "IntlBackslash" => VK_OEM_102,
+            "MediaPlayPause" => VK_MEDIA_PLAY_PAUSE,
+            "MediaStop" => VK_MEDIA_STOP,
+            "MediaTrackNext" => VK_MEDIA_NEXT_TRACK,
+            "MediaTrackPrevious" => VK_MEDIA_PREV_TRACK,
+            "MediaSelect" => VK_LAUNCH_MEDIA_SELECT,
+            "AudioVolumeMute" => VK_VOLUME_MUTE,
+            "AudioVolumeDown" => VK_VOLUME_DOWN,
+            "AudioVolumeUp" => VK_VOLUME_UP,
+            "BrowserBack" => VK_BROWSER_BACK,
+            "BrowserForward" => VK_BROWSER_FORWARD,
+            "BrowserRefresh" => VK_BROWSER_REFRESH,
+            "BrowserStop" => VK_BROWSER_STOP,
+            "BrowserSearch" => VK_BROWSER_SEARCH,
+            "BrowserFavorites" => VK_BROWSER_FAVORITES,
+            "BrowserHome" => VK_BROWSER_HOME,
+            "LaunchMail" => VK_LAUNCH_MAIL,
+            "LaunchApp1" => VK_LAUNCH_APP1,
+            "LaunchApp2" => VK_LAUNCH_APP2,
             _ => return None,
         };
         Some(vk as u32)
@@ -558,6 +592,7 @@ mod platform {
             assert_eq!(virtual_key("Digit4"), Some('4' as u32));
             assert_eq!(virtual_key("F12"), Some(VK_F12 as u32));
             assert_eq!(virtual_key("PrintScreen"), Some(VK_SNAPSHOT as u32));
+            assert_eq!(virtual_key("MediaPlayPause"), Some(VK_MEDIA_PLAY_PAUSE as u32));
             assert_eq!(virtual_key("KeyHome"), None);
         }
 
@@ -662,6 +697,17 @@ mod platform {
                 Self::Portal(s) => s.unregister(),
             }
         }
+    }
+
+    /// Why `hotkey` can't be registered here, if it can't be: Hyprland only
+    /// binds keys with an XKB name snapr knows.
+    pub fn check(hotkey: Hotkey) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if wayland() && super::hyprland::running() {
+            return super::portal::check(hotkey);
+        }
+        let _ = hotkey;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

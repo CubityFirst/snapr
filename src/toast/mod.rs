@@ -179,6 +179,8 @@ impl Toast {
         };
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
+        // Not egui's Ctrl +/-/0 zoom: the preview is a set size.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         #[cfg(target_os = "linux")]
         let backend = if x11::wanted(event_loop) {

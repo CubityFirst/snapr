@@ -36,6 +36,7 @@ mod hotkey;
 mod icons;
 #[cfg(windows)]
 mod install;
+mod keys;
 mod locale;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -192,22 +193,27 @@ impl Hotkeys {
         self.0.as_mut().map_err(|e| e.clone())?.set(spec)
     }
 
-    /// Like `set`, but an empty spec removes the hotkey (or, where the
-    /// desktop picks the keys, lets it ask for some).
+    /// Like `set`, but an empty spec removes the hotkey, everywhere: the
+    /// capture and record hotkeys, which can be turned off.
     fn set_optional(&mut self, spec: &str) -> Result<(), String> {
-        if spec.trim().is_empty() && !hotkey::desktop_picks_keys() {
+        if spec.trim().is_empty() {
             self.clear();
             return Ok(());
         }
-        self.set_or_offer(spec)
+        self.set(spec)
     }
 
-    /// Like `set`, but where the desktop picks the keys an empty spec lets
-    /// it ask for some.
+    /// Like `set`, but an empty spec is no hotkey, or where the desktop
+    /// picks the keys lets it ask for some: a tool hotkey, which is turned
+    /// off by removing it.
     fn set_or_offer(&mut self, spec: &str) -> Result<(), String> {
         let h = self.0.as_mut().map_err(|e| e.clone())?;
-        if spec.trim().is_empty() && hotkey::desktop_picks_keys() {
-            return h.offer();
+        if spec.trim().is_empty() {
+            if hotkey::desktop_picks_keys() {
+                return h.offer();
+            }
+            h.clear();
+            return Ok(());
         }
         h.set(spec)
     }
@@ -261,6 +267,9 @@ struct App {
     /// The hotkeys that couldn't be registered, by id (see
     /// `GlobalHotkey::new`), and why: e.g. another app has their keys.
     hotkey_failures: Vec<(String, String)>,
+    /// The global hotkeys are let go of while Settings records a new key
+    /// combination, so it can be one of theirs (see `pause_hotkeys`).
+    hotkeys_paused: bool,
     /// The screen recording in progress.
     recording: Option<ActiveRecording>,
     /// Held while recording (all along with `--record`), so `snapr --record`
@@ -426,7 +435,10 @@ impl App {
         // elsewhere each press is a press.
         let (hold, pressed) = if toggle { (None, by.filter(|h| hotkey::key_down(*h).is_some())) } else { (by, None) };
         match markup::Markup::open(event_loop, gpu, hold, pressed, self.pens) {
-            Ok(m) => self.markup = Some(m),
+            Ok(mut m) => {
+                m.tool_keys = Arc::new(self.settings.keys.tools.clone());
+                self.markup = Some(m);
+            }
             Err(e) => self.report(event_loop, e, true),
         }
     }
@@ -742,6 +754,7 @@ impl App {
                     self.focus_back = in_front;
                 }
                 session.purpose = purpose;
+                session.tool_keys = std::sync::Arc::new(self.settings.keys.tools.clone());
                 if purpose == Purpose::Screenshot && self.settings.annotate {
                     session.redact_image = self.load_redact_image();
                 }
@@ -1072,9 +1085,14 @@ impl App {
     /// `hotkey_failures` (and on the Hotkeys tab), and returns why the first
     /// did; the others are still registered.
     fn register_hotkeys(&mut self, settings: &Settings, tools: bool) -> Option<String> {
+        // Registered from the settings saved by then, once Settings has
+        // recorded the key combination.
+        if self.hotkeys_paused {
+            return None;
+        }
         let mut failures = Vec::new();
         if let Some(hk) = &mut self.hotkeys
-            && let Err(e) = hk.set(&settings.hotkey)
+            && let Err(e) = hk.set_optional(&settings.hotkey)
         {
             failures.push((hotkey::CAPTURE.to_string(), e));
         }
@@ -1692,7 +1710,7 @@ impl App {
     }
 
     fn pin_event(&mut self, index: usize, event: WindowEvent) {
-        match self.pins[index].on_event(&event) {
+        match self.pins[index].on_event(&event, &self.settings.keys.pin) {
             None => {}
             Some(pin::Action::Copy(image)) => {
                 self.chime_on_copy = true;
@@ -1725,6 +1743,36 @@ impl App {
                 }
             }
             other => w.on_event(&other),
+        }
+        self.pause_hotkeys(event_loop);
+    }
+
+    /// Lets go of the global hotkeys while Settings records a key
+    /// combination (or a key for snapr's windows: a global hotkey may be a
+    /// bare key, e.g. Print Screen), and registers them again after.
+    /// Registered, their keys
+    /// would never reach the window: the OS (or the X server, or the
+    /// compositor) takes them for the hotkey, so one couldn't be moved to
+    /// another hotkey. Not where the desktop picks the keys, as nothing is
+    /// recorded there.
+    fn pause_hotkeys(&mut self, event_loop: &ActiveEventLoop) {
+        let recording = !self.once
+            && self.main_window.as_ref().is_some_and(|w| w.form.recording || w.form.recording_window_key())
+            && !hotkey::desktop_picks_keys();
+        if recording == self.hotkeys_paused {
+            return;
+        }
+        self.hotkeys_paused = recording;
+        if recording {
+            for h in self.hotkeys.iter_mut().chain(&mut self.record_hotkeys).chain(&mut self.tool_hotkeys) {
+                h.clear();
+            }
+        } else {
+            let settings = self.settings.clone();
+            // Saving the new keys skipped them (see `register_hotkeys`).
+            if let Some(e) = self.register_hotkeys(&settings, true) {
+                self.report_on(event_loop, e, true, Page::Hotkeys);
+            }
         }
     }
 }
@@ -2276,9 +2324,10 @@ fn tool_hotkey(
 }
 
 /// The capture hotkey for the tray's menu: none where the desktop picks the
-/// keys, as it may have picked others.
+/// keys, as it may have picked others, or if it's turned off.
 fn tray_hotkey(spec: &str) -> Option<&str> {
-    (!hotkey::desktop_picks_keys()).then_some(spec)
+    let spec = spec.trim();
+    (!spec.is_empty() && !hotkey::desktop_picks_keys()).then_some(spec)
 }
 
 /// How many captures can be stacked by pressing the hotkey during a capture.
@@ -2648,7 +2697,7 @@ fn main() {
     let mut hotkey_failures = Vec::new();
     let hotkeys = (!once).then(|| {
         let mut h = Hotkeys::new(proxy.clone(), hotkey::CAPTURE, "Capture region", || UserEvent::Hotkey);
-        if let Err(e) = h.set(&settings.hotkey) {
+        if let Err(e) = h.set_optional(&settings.hotkey) {
             hotkey_failures.push((hotkey::CAPTURE.to_string(), e));
         }
         h
@@ -2718,6 +2767,7 @@ fn main() {
         record_hotkeys,
         tool_hotkeys,
         hotkey_failures,
+        hotkeys_paused: false,
         recording: None,
         recording_lock,
         tray: None,
