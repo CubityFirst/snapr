@@ -66,7 +66,7 @@ impl Tool {
             Tool::Arrow => "Arrow",
             Tool::Text => {
                 "Text: click and type; Enter finishes, Shift+Enter starts a new line. \
-                 Drag text to move it, click it to change it"
+                 Drag text to move it, click in it to edit from there"
             }
             Tool::Step => "Step: click to place numbered markers 1, 2, 3\u{2026}",
             Tool::Rect => "Box",
@@ -584,10 +584,18 @@ impl Annotation {
         ))
     }
 
-    /// While text is being typed: a dashed box around it and the caret at
-    /// its end. Not part of the screenshot.
-    fn draw_typing(&self, pm: &mut Pixmap, origin: (i32, i32)) {
-        let (Shape::Text(at, text, boxed), Some(r)) = (&self.shape, self.text_box()) else {
+    /// Its text laid out, if it's text.
+    fn text_layout(&self) -> Option<(&str, TextLayout)> {
+        let Shape::Text(at, text, boxed) = &self.shape else {
+            return None;
+        };
+        Some((text, layout_text(self.style.text, text, *at, boxed.map(|b| b.0))))
+    }
+
+    /// While text is being typed: a dashed box around it and the caret
+    /// before byte `caret`. Not part of the screenshot.
+    fn draw_typing(&self, pm: &mut Pixmap, origin: (i32, i32), caret: usize) {
+        let (Some((_, layout)), Some(r)) = (self.text_layout(), self.text_box()) else {
             return;
         };
         let local = |p: Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
@@ -598,7 +606,7 @@ impl Annotation {
             local((r.right() as f32 + pad, r.bottom() as f32 + pad)),
         );
         let px = self.style.text.size as f32;
-        let (top, height) = layout_text(self.style.text, text, *at, boxed.map(|b| b.0)).caret;
+        let (top, height) = layout.caret(caret);
         let top = local(top);
         let [r, g, b] = self.style.color;
         let mut paint = Paint::default();
@@ -1376,13 +1384,52 @@ struct TextLayout {
     path: Option<Path>,
     /// Width and height of the lines.
     size: (f32, f32),
-    /// The caret after the last character: its top, and height.
-    caret: (Point, f32),
+    /// Where its top-left is.
+    at: Point,
+    /// The height of a line.
+    line: f32,
+    /// Where the caret can go on each line: before which byte of the text,
+    /// and how far along the line. Where a line wraps, the caret between it
+    /// and the next goes at the start of the next.
+    stops: Vec<Vec<(usize, f32)>>,
+}
+
+impl TextLayout {
+    /// The line the caret before byte `index` is on.
+    fn row_of(&self, index: usize) -> usize {
+        self.stops
+            .iter()
+            .rposition(|row| row.iter().any(|s| s.0 == index))
+            .unwrap_or(self.stops.len().saturating_sub(1))
+    }
+
+    /// The caret before byte `index`: its top, and height.
+    fn caret(&self, index: usize) -> (Point, f32) {
+        let row = self.row_of(index);
+        let x = self.stops.get(row).and_then(|r| r.iter().find(|s| s.0 == index)).map_or(0.0, |s| s.1);
+        ((self.at.0 + x, self.at.1 + row as f32 * self.line), self.line)
+    }
+
+    /// The caret stop on line `row` nearest `x` pixels along it.
+    fn nearest_on(&self, row: usize, x: f32) -> usize {
+        self.stops
+            .get(row)
+            .and_then(|r| r.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())))
+            .map_or(0, |s| s.0)
+    }
+
+    /// Where the caret goes for a click at `p`: the nearest place between
+    /// characters, on the line clicked (or the nearest line).
+    fn index_at(&self, p: Point) -> usize {
+        let last = self.stops.len().saturating_sub(1) as f32;
+        let row = ((p.1 - self.at.1) / self.line).floor().clamp(0.0, last) as usize;
+        self.nearest_on(row, p.0 - self.at.0)
+    }
 }
 
 /// The height of a line of text.
 fn text_line(opts: TextOptions) -> f32 {
-    layout_text(opts, "", (0.0, 0.0), None).caret.1
+    layout_text(opts, "", (0.0, 0.0), None).line
 }
 
 /// Where text clicked at `p` goes: with the click in the middle of its first
@@ -1443,14 +1490,19 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
             Some(width) => text.split('\n').flat_map(|l| wrap_line(l, width, advance)).collect(),
             None => text.split('\n').collect(),
         };
+        // Every line is a slice of `text`: where it starts in it.
+        let offset = |l: &str| l.as_ptr() as usize - text.as_ptr() as usize;
         // Lines share the leading evenly above and below.
         let ascent = face.ascender() as f32 * scale + face.line_gap() as f32 * scale / 2.0;
         let mut pb = PathBuilder::new();
-        let (mut width, mut x) = (0.0f32, 0.0);
-        for (i, text) in lines.iter().enumerate() {
-            x = 0.0;
+        let mut width = 0.0f32;
+        let mut stops = Vec::with_capacity(lines.len());
+        for (i, row) in lines.iter().enumerate() {
+            let start = offset(row);
+            let mut x = 0.0;
+            let mut row_stops = vec![(start, 0.0)];
             let baseline = at.1 + i as f32 * line + ascent;
-            for ch in text.chars() {
+            for (j, ch) in row.char_indices() {
                 let mut out = GlyphPath {
                     pb: &mut pb,
                     scale,
@@ -1458,20 +1510,30 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
                 };
                 face.outline_glyph(glyph(ch), &mut out);
                 x += advance(ch);
+                row_stops.push((start + j + ch.len_utf8(), x));
+            }
+            // Wrapped here: the caret between the lines is at the next one's
+            // start.
+            if lines.get(i + 1).is_some_and(|next| offset(next) == start + row.len()) {
+                row_stops.pop();
             }
             width = width.max(x);
+            stops.push(row_stops);
         }
-        let last_top = at.1 + (lines.len() - 1) as f32 * line;
         TextLayout {
             path: pb.finish(),
             size: (width.ceil(), line * lines.len() as f32),
-            caret: ((at.0 + x, last_top), line),
+            at,
+            line,
+            stops,
         }
     });
     laid_out.unwrap_or(TextLayout {
         path: None,
         size: (0.0, px * 1.2),
-        caret: (at, px * 1.2),
+        at,
+        line: px * 1.2,
+        stops: vec![vec![(0, 0.0)]],
     })
 }
 
@@ -1980,6 +2042,21 @@ pub struct Canvas {
     ring: Mutex<Option<Ring>>,
     /// The active annotation is text being typed.
     typing: bool,
+    /// Where in the text being typed the caret is: before which byte.
+    caret: usize,
+}
+
+/// Ways the caret moves through the text being typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    /// To the start of its line.
+    Home,
+    /// To the end of its line.
+    End,
 }
 
 fn to_pixmap(img: RgbaImage) -> Pixmap {
@@ -2007,6 +2084,7 @@ impl Canvas {
             stale: false,
             ring: Mutex::new(None),
             typing: false,
+            caret: 0,
             active_area: None,
             dirty: Some(Rect {
                 x: 0,
@@ -2058,7 +2136,7 @@ impl Canvas {
         if let Some(a) = &self.active {
             a.draw_active(&mut self.frame, origin);
             if self.typing {
-                a.draw_typing(&mut self.frame, origin);
+                a.draw_typing(&mut self.frame, origin, self.caret);
             }
             self.active_area = self.local(a.bounds());
         }
@@ -2078,7 +2156,7 @@ impl Canvas {
             if let Some(a) = &self.active {
                 a.draw_active(&mut self.frame, (self.rect.x, self.rect.y));
                 if self.typing {
-                    a.draw_typing(&mut self.frame, (self.rect.x, self.rect.y));
+                    a.draw_typing(&mut self.frame, (self.rect.x, self.rect.y), self.caret);
                 }
             }
             self.dirty = Some(union(self.dirty, area));
@@ -2234,27 +2312,107 @@ impl Canvas {
             a.shape = text_in_box(a.style.text, p, q);
         }
         self.typing = matches!(self.active.as_ref().map(|a| &a.shape), Some(Shape::Text(..)));
+        // Typing goes on at the end, until the caret's put somewhere else.
+        self.caret = self.typed().map_or(0, str::len);
         self.stale = true;
         self.typing
     }
 
-    /// Types `s` into the text being typed; `\n` starts a new line.
-    pub fn type_text(&mut self, s: &str) {
-        if let (true, Some(Annotation { shape: Shape::Text(_, text, _), .. })) =
-            (self.typing, &mut self.active)
-        {
-            text.push_str(s);
+    /// The text being typed, if any.
+    fn typed(&self) -> Option<&str> {
+        match (self.typing, &self.active) {
+            (true, Some(Annotation { shape: Shape::Text(_, text, _), .. })) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The text being typed, to change.
+    fn typed_mut(&mut self) -> Option<&mut String> {
+        match (self.typing, &mut self.active) {
+            (true, Some(Annotation { shape: Shape::Text(_, text, _), .. })) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Puts the caret in the text being typed where a click at `p` lands:
+    /// between the characters nearest it.
+    pub fn place_caret(&mut self, p: Point) {
+        if let (true, Some((_, layout))) = (self.typing, self.active.as_ref().and_then(Annotation::text_layout)) {
+            self.caret = layout.index_at(p);
             self.stale = true;
         }
     }
 
-    /// Deletes the last character typed.
-    pub fn backspace(&mut self) {
-        if let (true, Some(Annotation { shape: Shape::Text(_, text, _), .. })) =
-            (self.typing, &mut self.active)
-        {
-            text.pop();
+    /// Whether `p` is on the text being typed (or the box it's typed in).
+    pub fn on_typed_text(&self, p: Point) -> bool {
+        self.typing
+            && self
+                .active
+                .as_ref()
+                .and_then(Annotation::text_box)
+                .is_some_and(|r| r.contains((p.0 as f64, p.1 as f64)))
+    }
+
+    /// Moves the caret through the text being typed.
+    pub fn move_caret(&mut self, to: CaretMove) {
+        let Some((text, layout)) = self.active.as_ref().filter(|_| self.typing).and_then(Annotation::text_layout)
+        else {
+            return;
+        };
+        let caret = self.caret.min(text.len());
+        let row = layout.row_of(caret);
+        let x = layout.caret(caret).0.0 - layout.at.0;
+        let ends = |r: usize| {
+            let stops = &layout.stops[r];
+            (stops[0].0, stops[stops.len() - 1].0)
+        };
+        self.caret = match to {
+            CaretMove::Left => text[..caret].char_indices().next_back().map_or(0, |(i, _)| i),
+            CaretMove::Right => text[caret..].chars().next().map_or(caret, |ch| caret + ch.len_utf8()),
+            CaretMove::Home => ends(row).0,
+            CaretMove::End => ends(row).1,
+            CaretMove::Up if row == 0 => 0,
+            CaretMove::Up => layout.nearest_on(row - 1, x),
+            CaretMove::Down if row + 1 >= layout.stops.len() => text.len(),
+            CaretMove::Down => layout.nearest_on(row + 1, x),
+        };
+        self.stale = true;
+    }
+
+    /// Types `s` into the text being typed, at the caret; `\n` starts a new
+    /// line.
+    pub fn type_text(&mut self, s: &str) {
+        let caret = self.caret;
+        if let Some(text) = self.typed_mut() {
+            let at = caret.min(text.len());
+            text.insert_str(at, s);
+            self.caret = at + s.len();
             self.stale = true;
+        }
+    }
+
+    /// Deletes the character before the caret.
+    pub fn backspace(&mut self) {
+        let caret = self.caret;
+        if let Some(text) = self.typed_mut() {
+            let at = caret.min(text.len());
+            if let Some((i, _)) = text[..at].char_indices().next_back() {
+                text.replace_range(i..at, "");
+                self.caret = i;
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Deletes the character after the caret.
+    pub fn delete(&mut self) {
+        let caret = self.caret;
+        if let Some(text) = self.typed_mut() {
+            let at = caret.min(text.len());
+            if let Some(ch) = text[at..].chars().next() {
+                text.replace_range(at..at + ch.len_utf8(), "");
+                self.stale = true;
+            }
         }
     }
 
@@ -2431,6 +2589,12 @@ impl Canvas {
     }
 
     /// The finished screenshot.
+    /// The text being typed and where the caret is in it.
+    #[cfg(test)]
+    pub fn typed_and_caret(&self) -> Option<(String, usize)> {
+        self.typed().map(|t| (t.to_owned(), self.caret))
+    }
+
     #[cfg(test)]
     pub fn image(&mut self) -> RgbaImage {
         if self.stale {
@@ -2767,6 +2931,79 @@ mod tests {
         });
         d.commit();
         assert_eq!(d.image().as_raw(), typed.as_raw());
+    }
+
+    /// The text being typed.
+    fn typed(c: &Canvas) -> String {
+        c.typed().expect("typing").to_owned()
+    }
+
+    #[test]
+    fn a_click_in_text_puts_the_caret_there() {
+        let mut c = canvas();
+        type_at(&mut c, (1010.0, 520.0), "Hello");
+        assert_eq!(c.caret, 5);
+        // Clicked between "He" and "llo" (a little nearer the "l").
+        let (_, layout) = c.active.as_ref().unwrap().text_layout().unwrap();
+        let ((x, y), h) = layout.caret(2);
+        assert!(c.on_typed_text((x + 1.0, y + h / 2.0)));
+        c.place_caret((x + 1.0, y + h / 2.0));
+        assert_eq!(c.caret, 2);
+        c.type_text("X");
+        assert_eq!(typed(&c), "HeXllo");
+        c.backspace();
+        c.delete();
+        assert_eq!(typed(&c), "Helo");
+        // Past either end goes to that end.
+        c.place_caret((x - 500.0, y));
+        assert_eq!(c.caret, 0);
+        c.place_caret((x + 500.0, y + 500.0));
+        assert_eq!(c.caret, 4);
+        assert!(!c.on_typed_text((x + 500.0, y)));
+        c.backspace();
+        assert_eq!(typed(&c), "Hel");
+    }
+
+    #[test]
+    fn the_caret_moves_with_the_keys() {
+        let mut c = canvas();
+        type_at(&mut c, (1010.0, 505.0), "ab\ncdé");
+        c.move_caret(CaretMove::Left);
+        assert_eq!(c.caret, 5, "back over the whole two-byte é");
+        c.move_caret(CaretMove::Up);
+        assert_eq!(c.caret, 2, "the end of the shorter line above");
+        c.move_caret(CaretMove::Home);
+        assert_eq!(c.caret, 0);
+        c.move_caret(CaretMove::Left);
+        assert_eq!(c.caret, 0);
+        c.move_caret(CaretMove::Right);
+        c.move_caret(CaretMove::Down);
+        assert_eq!(c.caret, 4, "between c and d");
+        c.move_caret(CaretMove::End);
+        assert_eq!(c.caret, "ab\ncdé".len());
+        c.move_caret(CaretMove::Right);
+        assert_eq!(c.caret, "ab\ncdé".len());
+        c.move_caret(CaretMove::Up);
+        c.move_caret(CaretMove::Up);
+        assert_eq!(c.caret, 0, "up from the top line goes to the start");
+        c.type_text("> ");
+        assert_eq!(typed(&c), "> ab\ncdé");
+    }
+
+    #[test]
+    fn wrapped_text_has_one_caret_place_per_gap() {
+        let opts = Style::default().text;
+        let text = "aaa bbb ccc ddd eee";
+        let layout = layout_text(opts, text, (0.0, 0.0), Some(opts.size as f32 * 2.5));
+        assert!(layout.stops.len() > 1, "wrapped");
+        let mut all: Vec<usize> = layout.stops.iter().flatten().map(|s| s.0).collect();
+        all.sort();
+        let gaps: Vec<usize> = (0..=text.len()).collect();
+        assert_eq!(all, gaps);
+        // Each wrap's caret is at the start of the next line.
+        for (row, stops) in layout.stops.iter().enumerate().skip(1) {
+            assert_eq!(layout.caret(stops[0].0).0, (0.0, row as f32 * layout.line));
+        }
     }
 
     #[test]

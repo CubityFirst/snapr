@@ -13,7 +13,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
-use crate::annotate::{Annotation, Canvas, RedactImage, Style, Tool};
+use crate::annotate::{Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
 use crate::capture::{self, Rect};
 use crate::gpu::Gpu;
 use crate::naming::Context;
@@ -87,7 +87,16 @@ enum Grab {
     Draw,
     /// Typing text: keys go to it until Enter, Esc or a click elsewhere.
     Type,
+    /// Pressed on the text being typed, at `at`: let go there, it puts the
+    /// caret there; dragged, it moves the text.
+    Caret {
+        at: (f64, f64),
+    },
 }
+
+/// How far (in pixels) the mouse has to move with the button down before
+/// it's a drag rather than a click.
+const DRAG_THRESHOLD: f64 = 3.0;
 
 /// Pixels across the magnifier at first (odd, so one is in the middle).
 pub const MAGNIFIER_PIXELS: u32 = 15;
@@ -161,6 +170,9 @@ pub struct Session {
     grab: Grab,
     /// Where the left button last went down, to tell clicks from drags.
     pressed_at: Option<(f64, f64)>,
+    /// The mouse has gone further than [`DRAG_THRESHOLD`] from `pressed_at`
+    /// since: a drag, even if it comes back.
+    dragged: bool,
     /// Other apps' windows (ids and frames) when the capture started,
     /// topmost first. Hovering one highlights it, and a click takes it.
     windows: Vec<(u32, Rect)>,
@@ -280,6 +292,7 @@ impl Session {
             cursor: capture::cursor_position(),
             grab: Grab::None,
             pressed_at: None,
+            dragged: false,
             windows,
             canvas: None,
             layer: None,
@@ -366,7 +379,7 @@ impl Session {
         let choosing = match self.grab {
             Grab::None => true,
             Grab::Region { .. } => self.selection().is_none(),
-            Grab::Draw | Grab::Type => false,
+            Grab::Draw | Grab::Type | Grab::Caret { .. } => false,
         };
         if !region_tool || !choosing || self.over_toolbar() || self.purpose == Purpose::PickColor {
             return None;
@@ -424,6 +437,7 @@ impl Session {
         let region_tool = self.tool == Tool::Select || !self.annotate;
         let canvas = self.canvas.as_ref();
         let editing = canvas.is_some_and(Canvas::is_editing);
+        let text_tool = self.tool == Tool::Text && self.annotate;
         let arrow_nodes = match canvas {
             Some(c)
                 if matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Step)
@@ -462,11 +476,13 @@ impl Session {
             style: self.style,
             can_undo: self.canvas.as_ref().is_some_and(|c| c.can_undo()),
             can_redo: self.canvas.as_ref().is_some_and(|c| c.can_redo()),
-            cursor: if editing {
+            // Over text, the text tool shows where a click puts the caret;
+            // the hand is only for once it's dragged.
+            cursor: if editing && self.grab == Grab::Draw && (!text_tool || self.dragged) {
                 CursorIcon::Grabbing
-            } else if over_node || over_movable {
+            } else if over_node || (over_movable && !text_tool) {
                 CursorIcon::Grab
-            } else if self.tool == Tool::Text && self.annotate {
+            } else if text_tool {
                 CursorIcon::Text
             } else {
                 CursorIcon::Crosshair
@@ -481,7 +497,7 @@ impl Session {
                 .purpose
                 .hint(self.crosshair_info.scroll)
                 .or_else(|| {
-                    (self.grab == Grab::Type).then_some(
+                    matches!(self.grab, Grab::Type | Grab::Caret { .. }).then_some(
                         "Type your text \u{2014} Enter to finish, Shift+Enter for a new line",
                     )
                 })
@@ -784,7 +800,7 @@ impl Session {
                     ElementState::Pressed
                         if event.repeat
                             && !*is_synthetic
-                            && (self.grab == Grab::Type
+                            && (matches!(self.grab, Grab::Type | Grab::Caret { .. })
                                 || matches!(&event.logical_key, Key::Named(k) if is_arrow(k)))
                             && self.keys_down.contains(&key) =>
                     {
@@ -1008,7 +1024,30 @@ impl Session {
     fn on_move(&mut self, p: (f64, f64)) {
         let before = self.snap();
         let previous = self.cursor.replace(p);
+        if !self.dragged
+            && let Some(at) = self.pressed_at
+        {
+            self.dragged = (at.0 - p.0).hypot(at.1 - p.1) >= DRAG_THRESHOLD;
+        }
         match self.grab {
+            // Text picked up with the text tool stays put until it's
+            // dragged: a click on it puts the caret there instead.
+            Grab::Draw
+                if !self.dragged
+                    && self.tool == Tool::Text
+                    && self.canvas.as_ref().is_some_and(Canvas::is_editing) => {}
+            // Dragging the text being typed: finish it, and move it.
+            Grab::Caret { at } if self.dragged => {
+                self.finish_typing();
+                // Dragged onto another monitor: grow the canvas to cover it.
+                self.ensure_canvas_at(p);
+                if let Some(c) = &mut self.canvas
+                    && c.begin_move((at.0 as f32, at.1 as f32), Tool::Text)
+                {
+                    c.drag_to((p.0 as f32, p.1 as f32), false);
+                    self.grab = Grab::Draw;
+                }
+            }
             Grab::Draw => {
                 // Dragging (say, a clip) onto another monitor: grow the canvas
                 // to cover it, or the drag disappears off its edge.
@@ -1032,7 +1071,7 @@ impl Session {
                     };
                 }
             }
-            Grab::Region { .. } | Grab::Type | Grab::None => {}
+            Grab::Region { .. } | Grab::Type | Grab::Caret { .. } | Grab::None => {}
         }
         self.invalidate(before, false);
     }
@@ -1040,9 +1079,18 @@ impl Session {
     fn on_press(&mut self) {
         let Some(p) = self.cursor else { return };
         let before = self.snap();
-        // A click anywhere finishes the text being typed first.
-        self.finish_typing();
         self.pressed_at = Some(p);
+        self.dragged = false;
+        // A click on the text being typed moves the caret (or, dragged, the
+        // text) when it's let go; anywhere else it finishes the text first.
+        if self.grab == Grab::Type
+            && self.canvas.as_ref().is_some_and(|c| c.on_typed_text((p.0 as f32, p.1 as f32)))
+        {
+            self.grab = Grab::Caret { at: p };
+            self.invalidate(before, true);
+            return;
+        }
+        self.finish_typing();
         if self.tool == Tool::Select || !self.annotate {
             self.grab = Grab::Region { anchor: p };
         } else if let Some(canvas) = &mut self.canvas
@@ -1101,18 +1149,25 @@ impl Session {
             }
             Grab::Draw => {
                 // New text, and text clicked without dragging it, open for
-                // typing.
-                let clicked = self
-                    .pressed_at
-                    .zip(self.cursor)
-                    .is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 3.0);
+                // typing; clicked, with the caret where it was clicked.
+                let clicked = !self.dragged;
                 if let Some(c) = &mut self.canvas {
-                    if self.tool == Tool::Text && (clicked || !c.is_editing()) && c.begin_typing() {
+                    let picked_up = c.is_editing();
+                    if self.tool == Tool::Text && (clicked || !picked_up) && c.begin_typing() {
+                        if picked_up && let Some(p) = self.pressed_at {
+                            c.place_caret((p.0 as f32, p.1 as f32));
+                        }
                         self.grab = Grab::Type;
                     } else {
                         c.commit();
                     }
                 }
+            }
+            Grab::Caret { at } => {
+                if let Some(c) = &mut self.canvas {
+                    c.place_caret((at.0 as f32, at.1 as f32));
+                }
+                self.grab = Grab::Type;
             }
             // Still typing: the release of the click that placed it.
             Grab::Type => self.grab = Grab::Type,
@@ -1124,7 +1179,7 @@ impl Session {
 
     /// Finishes typing, keeping the text (unless there's none).
     fn finish_typing(&mut self) {
-        if self.grab == Grab::Type {
+        if matches!(self.grab, Grab::Type | Grab::Caret { .. }) {
             self.grab = Grab::None;
             if let Some(c) = &mut self.canvas {
                 c.commit();
@@ -1142,6 +1197,13 @@ impl Session {
             Key::Named(NamedKey::Enter) if self.modifiers.shift_key() => c.type_text("\n"),
             Key::Named(NamedKey::Enter) => self.finish_typing(),
             Key::Named(NamedKey::Backspace) => c.backspace(),
+            Key::Named(NamedKey::Delete) => c.delete(),
+            Key::Named(NamedKey::ArrowLeft) => c.move_caret(CaretMove::Left),
+            Key::Named(NamedKey::ArrowRight) => c.move_caret(CaretMove::Right),
+            Key::Named(NamedKey::ArrowUp) => c.move_caret(CaretMove::Up),
+            Key::Named(NamedKey::ArrowDown) => c.move_caret(CaretMove::Down),
+            Key::Named(NamedKey::Home) => c.move_caret(CaretMove::Home),
+            Key::Named(NamedKey::End) => c.move_caret(CaretMove::End),
             Key::Character(k) if ctrl && k.eq_ignore_ascii_case("v") => {
                 let pasted = arboard::Clipboard::new().and_then(|mut cb| cb.get_text());
                 if let Ok(text) = pasted {
@@ -1193,8 +1255,8 @@ impl Session {
                 true
             }
             Grab::Region { .. } => true,
-            Grab::Type => {
-                self.grab = Grab::Type;
+            grab @ (Grab::Type | Grab::Caret { .. }) => {
+                self.grab = grab;
                 self.finish_typing();
                 true
             }
@@ -1204,7 +1266,7 @@ impl Session {
     fn on_key(&mut self, event: &KeyEvent) -> Outcome {
         let before = self.snap();
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-        if self.grab == Grab::Type && self.type_key(event, ctrl) {
+        if matches!(self.grab, Grab::Type | Grab::Caret { .. }) && self.type_key(event, ctrl) {
             self.invalidate(before, true);
             return Outcome::Continue;
         }
@@ -1302,6 +1364,80 @@ mod tests {
         assert_eq!((r.w, r.h), (80, 30));
     }
 
+    /// A session drawing on `canvas` with `tool`, with no overlays.
+    fn session(canvas: Canvas, tool: Tool) -> Session {
+        Session {
+            overlays: HashMap::new(),
+            context: Context::new(chrono::Local::now()),
+            annotate: true,
+            purpose: Purpose::Screenshot,
+            interval: None,
+            crosshair_info: CrosshairInfo::default(),
+            magnifier: MAGNIFIER_PIXELS,
+            wheel: 0.0,
+            cursor: None,
+            grab: Grab::None,
+            pressed_at: None,
+            dragged: false,
+            windows: Vec::new(),
+            canvas: Some(canvas),
+            layer: None,
+            tool,
+            style: Style::default(),
+            redact_image: None,
+            tool_keys: Arc::default(),
+            modifiers: ModifiersState::empty(),
+            close_on_right_release: false,
+            finger: Finger::default(),
+            keys_down: HashSet::new(),
+            stale_keys: HashSet::new(),
+        }
+    }
+
+    /// Presses the left button at `from`, moves to `to` and lets go.
+    fn click(s: &mut Session, from: (f64, f64), to: (f64, f64)) {
+        s.cursor = Some(from);
+        s.on_press();
+        s.on_move(to);
+        s.on_release();
+    }
+
+    #[test]
+    fn clicking_in_text_puts_the_caret_there_and_dragging_moves_it() {
+        let rect = Rect { x: 0, y: 0, w: 200, h: 100 };
+        let mut canvas = Canvas::new(rect, RgbaImage::from_pixel(200, 100, image::Rgba([200, 200, 200, 255])));
+        canvas.begin(Annotation::new(Tool::Text, Style::default(), (20.0, 50.0)).unwrap());
+        assert!(canvas.begin_typing());
+        canvas.type_text("Hello");
+        let mut s = session(canvas, Tool::Text);
+        s.grab = Grab::Type;
+        let caret = |s: &Session| s.canvas.as_ref().unwrap().typed_and_caret();
+
+        // A click near the start of the text being typed: the caret goes
+        // there, and typing goes on.
+        click(&mut s, (21.0, 50.0), (22.0, 51.0));
+        assert_eq!(s.grab, Grab::Type);
+        assert_eq!(caret(&s), Some(("Hello".into(), 0)));
+        assert!(!s.canvas.as_ref().unwrap().can_undo(), "not finished");
+
+        // Finished, then clicked again with a little wobble: back to typing
+        // at the click, and the text hasn't moved.
+        s.finish_typing();
+        let placed = s.canvas.as_mut().unwrap().image();
+        click(&mut s, (21.0, 50.0), (23.0, 51.0));
+        assert_eq!(s.grab, Grab::Type);
+        assert_eq!(caret(&s), Some(("Hello".into(), 0)));
+        s.finish_typing();
+        assert_eq!(s.canvas.as_mut().unwrap().image().as_raw(), placed.as_raw());
+
+        // Dragged while being typed: finished and moved.
+        click(&mut s, (21.0, 50.0), (22.0, 51.0));
+        click(&mut s, (21.0, 50.0), (41.0, 60.0));
+        assert_eq!(s.grab, Grab::None);
+        assert_eq!(caret(&s), None);
+        assert_ne!(s.canvas.as_mut().unwrap().image().as_raw(), placed.as_raw());
+    }
+
     /// Ctrl+Z mid-drag used to put the moved annotation back at an index
     /// undo had taken away, and panic.
     #[test]
@@ -1314,31 +1450,11 @@ mod tests {
             canvas.commit();
         }
         assert!(canvas.begin_move((20.0, 20.0), Tool::Clip));
-        let mut s = Session {
-            overlays: HashMap::new(),
-            context: Context::new(chrono::Local::now()),
-            annotate: true,
-            purpose: Purpose::Screenshot,
-            interval: None,
-            crosshair_info: CrosshairInfo::default(),
-            magnifier: MAGNIFIER_PIXELS,
-            wheel: 0.0,
-            cursor: Some((20.0, 20.0)),
-            grab: Grab::Draw,
-            pressed_at: Some((20.0, 20.0)),
-            windows: Vec::new(),
-            canvas: Some(canvas),
-            layer: None,
-            tool: Tool::Clip,
-            style: Style::default(),
-            redact_image: None,
-            tool_keys: Arc::default(),
-            modifiers: ModifiersState::CONTROL,
-            close_on_right_release: false,
-            finger: Finger::default(),
-            keys_down: HashSet::new(),
-            stale_keys: HashSet::new(),
-        };
+        let mut s = session(canvas, Tool::Clip);
+        s.cursor = Some((20.0, 20.0));
+        s.pressed_at = s.cursor;
+        s.grab = Grab::Draw;
+        s.modifiers = ModifiersState::CONTROL;
         s.apply(Action::Undo);
         s.apply(Action::Undo);
         s.on_release();
