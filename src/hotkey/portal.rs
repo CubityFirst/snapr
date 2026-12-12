@@ -611,7 +611,8 @@ mod tests {
 
     #[test]
     fn leaves_unknown_keys_to_the_desktop() {
-        assert_eq!(trigger_of("Ctrl + MediaPlayPause"), None);
+        assert_eq!(trigger_of("Ctrl + Help"), None);
+        assert_eq!(trigger_of("Ctrl + MediaPlayPause").as_deref(), Some("CTRL+XF86AudioPlay"));
     }
 
     #[test]

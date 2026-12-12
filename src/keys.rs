@@ -218,10 +218,12 @@ mod tests {
             modifiers: egui::Modifiers::COMMAND,
         };
         let frame = |ctx: &egui::Context, events| {
-            let input = egui::RawInput { events, ..Default::default() };
-            let _ = ctx.run_ui(input, |_| {});
+            // Nothing draws the textures: they're let go of, or a debug
+            // build panics.
+            let run = |input| ctx.run_ui(input, |_| {}).textures_delta.clear();
+            run(egui::RawInput { events, ..Default::default() });
             // A new zoom is applied at the start of the next pass.
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            run(egui::RawInput::default());
             ctx.zoom_factor()
         };
         let ctx = egui::Context::default();
