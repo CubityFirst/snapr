@@ -94,6 +94,12 @@ enum Grab {
     },
 }
 
+thread_local! {
+    /// Where text copied out of text being typed goes; kept, as on Linux the
+    /// copy lasts only as long as it does.
+    static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
+}
+
 /// How far (in pixels) the mouse has to move with the button down before
 /// it's a drag rather than a click.
 const DRAG_THRESHOLD: f64 = 3.0;
@@ -1155,7 +1161,7 @@ impl Session {
                     let picked_up = c.is_editing();
                     if self.tool == Tool::Text && (clicked || !picked_up) && c.begin_typing() {
                         if picked_up && let Some(p) = self.pressed_at {
-                            c.place_caret((p.0 as f32, p.1 as f32));
+                            c.place_caret((p.0 as f32, p.1 as f32), false);
                         }
                         self.grab = Grab::Type;
                     } else {
@@ -1164,8 +1170,9 @@ impl Session {
                 }
             }
             Grab::Caret { at } => {
+                // Shift+click selects from the caret to there.
                 if let Some(c) = &mut self.canvas {
-                    c.place_caret((at.0 as f32, at.1 as f32));
+                    c.place_caret((at.0 as f32, at.1 as f32), self.modifiers.shift_key());
                 }
                 self.grab = Grab::Type;
             }
@@ -1189,21 +1196,56 @@ impl Session {
 
     /// Keys typed into text. Returns whether the key was used.
     fn type_key(&mut self, event: &KeyEvent, ctrl: bool) -> bool {
+        let shift = self.modifiers.shift_key();
         let Some(c) = &mut self.canvas else {
             return false;
         };
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.finish_typing(),
+            // Ctrl, Shift and the like pressed on their own, on the way to
+            // a shortcut: not one yet, so typing goes on.
+            Key::Named(
+                NamedKey::Control
+                | NamedKey::Shift
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::Hyper,
+            ) => {}
             Key::Named(NamedKey::Enter) if self.modifiers.shift_key() => c.type_text("\n"),
             Key::Named(NamedKey::Enter) => self.finish_typing(),
+            // Ctrl moves and deletes a word at a time, or (Home and End)
+            // to either end of the text, and Shift selects what the caret
+            // moves over, as in any text box.
+            Key::Named(NamedKey::Backspace) if ctrl => c.backspace_word(),
             Key::Named(NamedKey::Backspace) => c.backspace(),
+            Key::Named(NamedKey::Delete) if ctrl => c.delete_word(),
             Key::Named(NamedKey::Delete) => c.delete(),
-            Key::Named(NamedKey::ArrowLeft) => c.move_caret(CaretMove::Left),
-            Key::Named(NamedKey::ArrowRight) => c.move_caret(CaretMove::Right),
-            Key::Named(NamedKey::ArrowUp) => c.move_caret(CaretMove::Up),
-            Key::Named(NamedKey::ArrowDown) => c.move_caret(CaretMove::Down),
-            Key::Named(NamedKey::Home) => c.move_caret(CaretMove::Home),
-            Key::Named(NamedKey::End) => c.move_caret(CaretMove::End),
+            Key::Named(NamedKey::ArrowLeft) if ctrl => c.move_caret(CaretMove::WordLeft, shift),
+            Key::Named(NamedKey::ArrowLeft) => c.move_caret(CaretMove::Left, shift),
+            Key::Named(NamedKey::ArrowRight) if ctrl => c.move_caret(CaretMove::WordRight, shift),
+            Key::Named(NamedKey::ArrowRight) => c.move_caret(CaretMove::Right, shift),
+            Key::Named(NamedKey::ArrowUp) => c.move_caret(CaretMove::Up, shift),
+            Key::Named(NamedKey::ArrowDown) => c.move_caret(CaretMove::Down, shift),
+            Key::Named(NamedKey::Home) if ctrl => c.move_caret(CaretMove::TextStart, shift),
+            Key::Named(NamedKey::Home) => c.move_caret(CaretMove::Home, shift),
+            Key::Named(NamedKey::End) if ctrl => c.move_caret(CaretMove::TextEnd, shift),
+            Key::Named(NamedKey::End) => c.move_caret(CaretMove::End, shift),
+            Key::Character(k) if ctrl && k.eq_ignore_ascii_case("a") => c.select_all(),
+            // Copying or cutting selected text; with none selected, Ctrl+C
+            // finishes the text and copies the screenshot, as below.
+            Key::Character(k)
+                if ctrl && (k.eq_ignore_ascii_case("c") || k.eq_ignore_ascii_case("x"))
+                    && let Some(text) = c.selected_text() =>
+            {
+                if let Err(e) = CLIPBOARD.with_borrow_mut(|cb| crate::output::copy_text(cb, &text)) {
+                    eprintln!("{e}");
+                }
+                if k.eq_ignore_ascii_case("x") {
+                    c.delete_selection();
+                }
+            }
             Key::Character(k) if ctrl && k.eq_ignore_ascii_case("v") => {
                 let pasted = arboard::Clipboard::new().and_then(|mut cb| cb.get_text());
                 if let Ok(text) = pasted {

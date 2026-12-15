@@ -685,7 +685,7 @@ fn pooled<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-fn copy_text(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+pub fn copy_text(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
     if clipboard.is_none() {
         *clipboard =
             Some(arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?);

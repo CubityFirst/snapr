@@ -617,6 +617,42 @@ impl Annotation {
         }
     }
 
+    /// While text is being typed: the selected part of it, bytes `sel`,
+    /// shaded (to go behind the text). Not part of the screenshot.
+    fn draw_selection(&self, pm: &mut Pixmap, origin: (i32, i32), sel: std::ops::Range<usize>) {
+        let Some((_, layout)) = self.text_layout() else {
+            return;
+        };
+        let mut paint = Paint::default();
+        let [r, g, b] = SELECTION;
+        paint.set_color_rgba8(r, g, b, 110);
+        // A selected line break shows as a sliver past the end of its line.
+        let newline = self.style.text.size as f32 * 0.3;
+        for (row, (stops, &(end, end_x))) in layout.stops.iter().zip(&layout.ends).enumerate() {
+            let start = stops[0].0;
+            if sel.end <= start || sel.start > end {
+                continue;
+            }
+            let x_of = |i: usize| match i == end {
+                true => end_x,
+                false => stops.iter().find(|s| s.0 == i).map_or(0.0, |s| s.1),
+            };
+            let x0 = x_of(sel.start.max(start));
+            let mut x1 = x_of(sel.end.min(end));
+            let breaks = layout.stops.get(row + 1).is_some_and(|next| next[0].0 > end);
+            if breaks && sel.end > end {
+                x1 += newline;
+            }
+            let x = layout.at.0 + x0 - origin.0 as f32;
+            let y = layout.at.1 + row as f32 * layout.line - origin.1 as f32;
+            if x1 > x0
+                && let Some(rect) = tiny_skia::Rect::from_xywh(x, y, x1 - x0, layout.line)
+            {
+                pm.fill_rect(rect, &paint, Transform::identity(), None);
+            }
+        }
+    }
+
     /// The box around a pen or highlighter stroke's points.
     fn stroke_box(&self) -> Option<Rect> {
         let (Shape::Pen(pts) | Shape::Highlighter(pts)) = &self.shape else {
@@ -1392,6 +1428,9 @@ struct TextLayout {
     /// and how far along the line. Where a line wraps, the caret between it
     /// and the next goes at the start of the next.
     stops: Vec<Vec<(usize, f32)>>,
+    /// Where each line's text ends: after which byte, and how far along the
+    /// line. A wrapped line's end is the next one's start.
+    ends: Vec<(usize, f32)>,
 }
 
 impl TextLayout {
@@ -1497,6 +1536,7 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
         let mut pb = PathBuilder::new();
         let mut width = 0.0f32;
         let mut stops = Vec::with_capacity(lines.len());
+        let mut ends = Vec::with_capacity(lines.len());
         for (i, row) in lines.iter().enumerate() {
             let start = offset(row);
             let mut x = 0.0;
@@ -1519,6 +1559,7 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
             }
             width = width.max(x);
             stops.push(row_stops);
+            ends.push((start + row.len(), x));
         }
         TextLayout {
             path: pb.finish(),
@@ -1526,6 +1567,7 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
             at,
             line,
             stops,
+            ends,
         }
     });
     laid_out.unwrap_or(TextLayout {
@@ -1534,6 +1576,7 @@ fn layout_text(opts: TextOptions, text: &str, at: Point, wrap: Option<f32>) -> T
         at,
         line: px * 1.2,
         stops: vec![vec![(0, 0.0)]],
+        ends: vec![(0, 0.0)],
     })
 }
 
@@ -2044,7 +2087,12 @@ pub struct Canvas {
     typing: bool,
     /// Where in the text being typed the caret is: before which byte.
     caret: usize,
+    /// The other end of the text selected (from the caret), if any.
+    anchor: Option<usize>,
 }
+
+/// The colour selected text is shaded in.
+const SELECTION: [u8; 3] = [0x33, 0x99, 0xff];
 
 /// Ways the caret moves through the text being typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2057,6 +2105,70 @@ pub enum CaretMove {
     Home,
     /// To the end of its line.
     End,
+    /// To the start of the word before it (Ctrl+Left).
+    WordLeft,
+    /// To the start of the next word (Ctrl+Right).
+    WordRight,
+    /// To the start of the text (Ctrl+Home).
+    TextStart,
+    /// To the end of the text (Ctrl+End).
+    TextEnd,
+}
+
+/// What a character counts as when moving or deleting a word at a time.
+#[derive(PartialEq, Eq)]
+enum CharKind {
+    Space,
+    Newline,
+    Word,
+    Punct,
+}
+
+fn char_kind(ch: char) -> CharKind {
+    match ch {
+        '\n' => CharKind::Newline,
+        ch if ch.is_whitespace() => CharKind::Space,
+        ch if ch.is_alphanumeric() || ch == '_' => CharKind::Word,
+        _ => CharKind::Punct,
+    }
+}
+
+/// Where Ctrl+Left goes from `at`: back over spaces, then over the word (or
+/// run of punctuation) before them. A line break is a stop of its own.
+fn word_left(text: &str, at: usize) -> usize {
+    let mut chars = text[..at].char_indices().rev().peekable();
+    while chars.next_if(|&(_, ch)| char_kind(ch) == CharKind::Space).is_some() {}
+    let Some(&(i, ch)) = chars.peek() else {
+        return 0;
+    };
+    let kind = char_kind(ch);
+    if kind == CharKind::Newline {
+        return i;
+    }
+    let mut start = i;
+    while let Some((i, _)) = chars.next_if(|&(_, ch)| char_kind(ch) == kind) {
+        start = i;
+    }
+    start
+}
+
+/// Where Ctrl+Right goes from `at`: over the word (or run of punctuation)
+/// there, then the spaces after it, to the start of the next. A line break
+/// is a stop of its own.
+fn word_right(text: &str, at: usize) -> usize {
+    let mut chars = text[at..].char_indices().map(|(i, ch)| (at + i, ch)).peekable();
+    let Some(&(_, ch)) = chars.peek() else {
+        return text.len();
+    };
+    match char_kind(ch) {
+        CharKind::Newline => {
+            chars.next();
+        }
+        CharKind::Space => {}
+        kind => while chars.next_if(|&(_, ch)| char_kind(ch) == kind).is_some() {},
+    }
+    while chars.next_if(|&(_, ch)| char_kind(ch) == CharKind::Space).is_some() {}
+    chars.peek().map_or(text.len(), |&(i, _)| i)
 }
 
 fn to_pixmap(img: RgbaImage) -> Pixmap {
@@ -2085,6 +2197,7 @@ impl Canvas {
             ring: Mutex::new(None),
             typing: false,
             caret: 0,
+            anchor: None,
             active_area: None,
             dirty: Some(Rect {
                 x: 0,
@@ -2133,7 +2246,11 @@ impl Canvas {
         }
         self.frame = self.committed.clone();
         self.active_area = None;
+        let selection = self.selection();
         if let Some(a) = &self.active {
+            if let Some(sel) = selection {
+                a.draw_selection(&mut self.frame, origin, sel);
+            }
             a.draw_active(&mut self.frame, origin);
             if self.typing {
                 a.draw_typing(&mut self.frame, origin, self.caret);
@@ -2153,7 +2270,11 @@ impl Canvas {
         };
         if let Some(area) = area {
             copy_rect(&self.committed, &mut self.frame, area);
+            let selection = self.selection();
             if let Some(a) = &self.active {
+                if let Some(sel) = selection {
+                    a.draw_selection(&mut self.frame, (self.rect.x, self.rect.y), sel);
+                }
                 a.draw_active(&mut self.frame, (self.rect.x, self.rect.y));
                 if self.typing {
                     a.draw_typing(&mut self.frame, (self.rect.x, self.rect.y), self.caret);
@@ -2314,6 +2435,7 @@ impl Canvas {
         self.typing = matches!(self.active.as_ref().map(|a| &a.shape), Some(Shape::Text(..)));
         // Typing goes on at the end, until the caret's put somewhere else.
         self.caret = self.typed().map_or(0, str::len);
+        self.anchor = None;
         self.stale = true;
         self.typing
     }
@@ -2335,12 +2457,59 @@ impl Canvas {
     }
 
     /// Puts the caret in the text being typed where a click at `p` lands:
-    /// between the characters nearest it.
-    pub fn place_caret(&mut self, p: Point) {
+    /// between the characters nearest it. With `extend` (Shift), what's
+    /// between there and the caret is selected.
+    pub fn place_caret(&mut self, p: Point, extend: bool) {
         if let (true, Some((_, layout))) = (self.typing, self.active.as_ref().and_then(Annotation::text_layout)) {
-            self.caret = layout.index_at(p);
+            let to = layout.index_at(p);
+            self.select_to(to, extend);
+        }
+    }
+
+    /// Moves the caret to byte `to`, selecting from where it was (or where
+    /// the selection started) with `extend`, or selecting nothing without.
+    fn select_to(&mut self, to: usize, extend: bool) {
+        self.anchor = match extend {
+            true => Some(self.anchor.unwrap_or(self.caret)),
+            false => None,
+        };
+        self.caret = to;
+        self.stale = true;
+    }
+
+    /// The bytes of the text being typed that are selected, if any are.
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let len = self.typed()?.len();
+        let (a, b) = (self.anchor?.min(len), self.caret.min(len));
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+
+    /// The selected text, if any is.
+    pub fn selected_text(&self) -> Option<String> {
+        Some(self.typed()?[self.selection()?].to_owned())
+    }
+
+    /// Selects all the text being typed (Ctrl+A).
+    pub fn select_all(&mut self) {
+        if let Some(len) = self.typed().map(str::len) {
+            self.anchor = Some(0);
+            self.caret = len;
             self.stale = true;
         }
+    }
+
+    /// Deletes the selected text. Returns whether any was.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(sel) = self.selection() else {
+            return false;
+        };
+        if let Some(text) = self.typed_mut() {
+            text.replace_range(sel.clone(), "");
+        }
+        self.caret = sel.start;
+        self.anchor = None;
+        self.stale = true;
+        true
     }
 
     /// Whether `p` is on the text being typed (or the box it's typed in).
@@ -2353,8 +2522,9 @@ impl Canvas {
                 .is_some_and(|r| r.contains((p.0 as f64, p.1 as f64)))
     }
 
-    /// Moves the caret through the text being typed.
-    pub fn move_caret(&mut self, to: CaretMove) {
+    /// Moves the caret through the text being typed. With `extend` (Shift),
+    /// what it moves over is selected (or unselected).
+    pub fn move_caret(&mut self, to: CaretMove, extend: bool) {
         let Some((text, layout)) = self.active.as_ref().filter(|_| self.typing).and_then(Annotation::text_layout)
         else {
             return;
@@ -2366,7 +2536,11 @@ impl Canvas {
             let stops = &layout.stops[r];
             (stops[0].0, stops[stops.len() - 1].0)
         };
-        self.caret = match to {
+        let selection = self.selection();
+        let to = match to {
+            // Left or Right with text selected goes to that end of it.
+            CaretMove::Left if !extend && let Some(sel) = &selection => sel.start,
+            CaretMove::Right if !extend && let Some(sel) = &selection => sel.end,
             CaretMove::Left => text[..caret].char_indices().next_back().map_or(0, |(i, _)| i),
             CaretMove::Right => text[caret..].chars().next().map_or(caret, |ch| caret + ch.len_utf8()),
             CaretMove::Home => ends(row).0,
@@ -2375,13 +2549,18 @@ impl Canvas {
             CaretMove::Up => layout.nearest_on(row - 1, x),
             CaretMove::Down if row + 1 >= layout.stops.len() => text.len(),
             CaretMove::Down => layout.nearest_on(row + 1, x),
+            CaretMove::WordLeft => word_left(text, caret),
+            CaretMove::WordRight => word_right(text, caret),
+            CaretMove::TextStart => 0,
+            CaretMove::TextEnd => text.len(),
         };
-        self.stale = true;
+        self.select_to(to, extend);
     }
 
-    /// Types `s` into the text being typed, at the caret; `\n` starts a new
-    /// line.
+    /// Types `s` into the text being typed, at the caret (in place of the
+    /// selected text, if any); `\n` starts a new line.
     pub fn type_text(&mut self, s: &str) {
+        self.delete_selection();
         let caret = self.caret;
         if let Some(text) = self.typed_mut() {
             let at = caret.min(text.len());
@@ -2391,8 +2570,11 @@ impl Canvas {
         }
     }
 
-    /// Deletes the character before the caret.
+    /// Deletes the character before the caret, or the selected text.
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let caret = self.caret;
         if let Some(text) = self.typed_mut() {
             let at = caret.min(text.len());
@@ -2404,13 +2586,51 @@ impl Canvas {
         }
     }
 
-    /// Deletes the character after the caret.
+    /// Deletes the character after the caret, or the selected text.
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let caret = self.caret;
         if let Some(text) = self.typed_mut() {
             let at = caret.min(text.len());
             if let Some(ch) = text[at..].chars().next() {
                 text.replace_range(at..at + ch.len_utf8(), "");
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Deletes the word before the caret (Ctrl+Backspace), or the selected
+    /// text.
+    pub fn backspace_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let caret = self.caret;
+        if let Some(text) = self.typed_mut() {
+            let at = caret.min(text.len());
+            let start = word_left(text, at);
+            if start < at {
+                text.replace_range(start..at, "");
+                self.caret = start;
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Deletes from the caret to the start of the next word (Ctrl+Delete),
+    /// or the selected text.
+    pub fn delete_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let caret = self.caret;
+        if let Some(text) = self.typed_mut() {
+            let at = caret.min(text.len());
+            let end = word_right(text, at);
+            if end > at {
+                text.replace_range(at..end, "");
                 self.stale = true;
             }
         }
@@ -2947,7 +3167,7 @@ mod tests {
         let (_, layout) = c.active.as_ref().unwrap().text_layout().unwrap();
         let ((x, y), h) = layout.caret(2);
         assert!(c.on_typed_text((x + 1.0, y + h / 2.0)));
-        c.place_caret((x + 1.0, y + h / 2.0));
+        c.place_caret((x + 1.0, y + h / 2.0), false);
         assert_eq!(c.caret, 2);
         c.type_text("X");
         assert_eq!(typed(&c), "HeXllo");
@@ -2955,9 +3175,9 @@ mod tests {
         c.delete();
         assert_eq!(typed(&c), "Helo");
         // Past either end goes to that end.
-        c.place_caret((x - 500.0, y));
+        c.place_caret((x - 500.0, y), false);
         assert_eq!(c.caret, 0);
-        c.place_caret((x + 500.0, y + 500.0));
+        c.place_caret((x + 500.0, y + 500.0), false);
         assert_eq!(c.caret, 4);
         assert!(!c.on_typed_text((x + 500.0, y)));
         c.backspace();
@@ -2968,26 +3188,122 @@ mod tests {
     fn the_caret_moves_with_the_keys() {
         let mut c = canvas();
         type_at(&mut c, (1010.0, 505.0), "ab\ncdé");
-        c.move_caret(CaretMove::Left);
+        c.move_caret(CaretMove::Left, false);
         assert_eq!(c.caret, 5, "back over the whole two-byte é");
-        c.move_caret(CaretMove::Up);
+        c.move_caret(CaretMove::Up, false);
         assert_eq!(c.caret, 2, "the end of the shorter line above");
-        c.move_caret(CaretMove::Home);
+        c.move_caret(CaretMove::Home, false);
         assert_eq!(c.caret, 0);
-        c.move_caret(CaretMove::Left);
+        c.move_caret(CaretMove::Left, false);
         assert_eq!(c.caret, 0);
-        c.move_caret(CaretMove::Right);
-        c.move_caret(CaretMove::Down);
+        c.move_caret(CaretMove::Right, false);
+        c.move_caret(CaretMove::Down, false);
         assert_eq!(c.caret, 4, "between c and d");
-        c.move_caret(CaretMove::End);
+        c.move_caret(CaretMove::End, false);
         assert_eq!(c.caret, "ab\ncdé".len());
-        c.move_caret(CaretMove::Right);
+        c.move_caret(CaretMove::Right, false);
         assert_eq!(c.caret, "ab\ncdé".len());
-        c.move_caret(CaretMove::Up);
-        c.move_caret(CaretMove::Up);
+        c.move_caret(CaretMove::Up, false);
+        c.move_caret(CaretMove::Up, false);
         assert_eq!(c.caret, 0, "up from the top line goes to the start");
         c.type_text("> ");
         assert_eq!(typed(&c), "> ab\ncdé");
+    }
+
+    #[test]
+    fn ctrl_moves_and_deletes_a_word_at_a_time() {
+        let text = "héllo, wörld  foo\nbar";
+        // From the end: back to "bar", over the line break, then "foo".
+        let mut at = text.len();
+        let mut stops = vec![];
+        while at > 0 {
+            at = word_left(text, at);
+            stops.push(&text[at..]);
+        }
+        assert_eq!(
+            stops,
+            ["bar", "\nbar", "foo\nbar", "wörld  foo\nbar", ", wörld  foo\nbar", text]
+        );
+        let mut at = 0;
+        let mut stops = vec![];
+        while at < text.len() {
+            at = word_right(text, at);
+            stops.push(&text[at..]);
+        }
+        assert_eq!(stops, [", wörld  foo\nbar", "wörld  foo\nbar", "foo\nbar", "\nbar", "bar", ""]);
+
+        let mut c = canvas();
+        type_at(&mut c, (1010.0, 505.0), "one two three");
+        c.backspace_word();
+        assert_eq!(typed(&c), "one two ");
+        c.move_caret(CaretMove::TextStart, false);
+        c.delete_word();
+        assert_eq!(typed(&c), "two ");
+        assert_eq!(c.caret, 0);
+        c.move_caret(CaretMove::WordRight, false);
+        assert_eq!(c.caret, 4);
+        c.move_caret(CaretMove::WordLeft, false);
+        c.move_caret(CaretMove::TextEnd, false);
+        assert_eq!(c.caret, 4);
+        c.backspace_word();
+        c.backspace_word();
+        assert_eq!(typed(&c), "");
+    }
+
+    #[test]
+    fn shift_selects_and_typing_replaces_the_selection() {
+        let mut c = canvas();
+        type_at(&mut c, (1010.0, 505.0), "one two\nthree");
+        c.move_caret(CaretMove::WordLeft, true);
+        assert_eq!(c.selected_text().as_deref(), Some("three"));
+        c.move_caret(CaretMove::Left, true);
+        assert_eq!(c.selected_text().as_deref(), Some("\nthree"));
+        // Left without Shift goes to the selection's start, unselecting it.
+        c.move_caret(CaretMove::Left, false);
+        assert_eq!((c.caret, c.selected_text()), (7, None));
+        // Back across where the selection started.
+        c.move_caret(CaretMove::Home, true);
+        assert_eq!(c.selected_text().as_deref(), Some("one two"));
+        c.move_caret(CaretMove::Right, true);
+        c.move_caret(CaretMove::Right, true);
+        assert_eq!(c.selected_text().as_deref(), Some("e two"));
+        c.move_caret(CaretMove::End, true);
+        c.move_caret(CaretMove::Right, true);
+        assert_eq!(c.selected_text().as_deref(), Some("\n"));
+        c.type_text("X");
+        assert_eq!((typed(&c), c.caret), ("one twoXthree".to_owned(), 8));
+        // Shift+click selects from the caret to where it's clicked.
+        let (_, layout) = c.active.as_ref().unwrap().text_layout().unwrap();
+        let ((x, y), h) = layout.caret(3);
+        c.place_caret((x, y + h / 2.0), true);
+        assert_eq!(c.selected_text().as_deref(), Some(" twoX"));
+        c.backspace();
+        assert_eq!(typed(&c), "onethree");
+        c.select_all();
+        assert_eq!(c.selected_text().as_deref(), Some("onethree"));
+        c.delete_word();
+        assert_eq!((typed(&c), c.caret, c.selected_text()), (String::new(), 0, None));
+    }
+
+    #[test]
+    fn selected_text_is_shaded_up_to_its_end() {
+        let a = Annotation {
+            shape: Shape::Text((10.0, 10.0), "ab\ncd".into(), None),
+            ..Annotation::new(Tool::Text, Style::default(), (10.0, 10.0)).unwrap()
+        };
+        let (_, layout) = a.text_layout().unwrap();
+        let mut pm = Pixmap::new(400, 200).unwrap();
+        // "b", the line break and "c".
+        a.draw_selection(&mut pm, (0, 0), 1..4);
+        let shaded = |i: usize, dx: f32| {
+            let ((x, y), h) = layout.caret(i);
+            pm.pixel((x + dx) as u32, (y + h / 2.0) as u32).unwrap().alpha() > 0
+        };
+        assert!(!shaded(0, 1.0), "a");
+        assert!(shaded(1, 1.0), "b");
+        assert!(shaded(2, 1.0), "the line break");
+        assert!(shaded(3, 1.0), "c");
+        assert!(!shaded(4, 1.0), "d");
     }
 
     #[test]
