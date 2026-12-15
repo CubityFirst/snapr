@@ -2501,6 +2501,9 @@ impl Canvas {
     /// Deletes the selected text. Returns whether any was.
     pub fn delete_selection(&mut self) -> bool {
         let Some(sel) = self.selection() else {
+            // Nothing's selected, but Shift may have left an anchor where
+            // the caret is, which an edit would leave somewhere else.
+            self.anchor = None;
             return false;
         };
         if let Some(text) = self.typed_mut() {
@@ -2560,6 +2563,10 @@ impl Canvas {
     /// Types `s` into the text being typed, at the caret (in place of the
     /// selected text, if any); `\n` starts a new line.
     pub fn type_text(&mut self, s: &str) {
+        // Nothing to type (say, Tab, which types no text): the selection stays.
+        if s.is_empty() {
+            return;
+        }
         self.delete_selection();
         let caret = self.caret;
         if let Some(text) = self.typed_mut() {
@@ -3283,6 +3290,27 @@ mod tests {
         assert_eq!(c.selected_text().as_deref(), Some("onethree"));
         c.delete_word();
         assert_eq!((typed(&c), c.caret, c.selected_text()), (String::new(), 0, None));
+    }
+
+    #[test]
+    fn a_selection_shifted_back_to_nothing_is_forgotten_by_edits() {
+        let mut c = canvas();
+        type_at(&mut c, (1010.0, 505.0), "aé");
+        c.move_caret(CaretMove::Left, false);
+        c.move_caret(CaretMove::Left, true);
+        c.move_caret(CaretMove::Right, true);
+        assert_eq!(c.selected_text(), None);
+        // Left the anchor at byte 1 of "é" (in the middle of it).
+        c.backspace();
+        assert_eq!(typed(&c), "é");
+        c.move_caret(CaretMove::Right, true);
+        assert_eq!(c.selected_text().as_deref(), Some("é"));
+        c.type_text("x");
+        assert_eq!(typed(&c), "x");
+        // Typing nothing leaves the selection be.
+        c.select_all();
+        c.type_text("");
+        assert_eq!(c.selected_text().as_deref(), Some("x"));
     }
 
     #[test]

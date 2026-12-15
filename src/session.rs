@@ -1239,11 +1239,11 @@ impl Session {
                 if ctrl && (k.eq_ignore_ascii_case("c") || k.eq_ignore_ascii_case("x"))
                     && let Some(text) = c.selected_text() =>
             {
-                if let Err(e) = CLIPBOARD.with_borrow_mut(|cb| crate::output::copy_text(cb, &text)) {
-                    eprintln!("{e}");
-                }
-                if k.eq_ignore_ascii_case("x") {
-                    c.delete_selection();
+                // Cut text goes only once it's safely on the clipboard.
+                match CLIPBOARD.with_borrow_mut(|cb| crate::output::copy_text(cb, &text)) {
+                    Ok(()) if k.eq_ignore_ascii_case("x") => _ = c.delete_selection(),
+                    Ok(()) => {}
+                    Err(e) => eprintln!("{e}"),
                 }
             }
             Key::Character(k) if ctrl && k.eq_ignore_ascii_case("v") => {
@@ -1254,7 +1254,9 @@ impl Session {
                 }
             }
             // Other shortcuts (Ctrl+C, Ctrl+Z, ...) finish the text and go
-            // on to do what they do. AltGr (Ctrl+Alt) types characters.
+            // on to do what they do; held down (say, Ctrl+X after cutting),
+            // they don't. AltGr (Ctrl+Alt) types characters.
+            _ if ctrl && !self.modifiers.alt_key() && event.repeat => {}
             _ if ctrl && !self.modifiers.alt_key() => {
                 self.finish_typing();
                 return false;
