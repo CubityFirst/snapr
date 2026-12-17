@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -181,11 +180,19 @@ impl Output {
                         // Saved and uploaded, not only copied.
                         let capture = how != Save::Copy;
                         let uploading = capture && !config.uploads.is_empty();
+                        // Encoded once, for the file, the clipboard (on
+                        // macOS) and the uploads.
+                        let png = std::cell::OnceCell::new();
+                        let png_bytes = || png.get_or_init(|| encode_png(&img)).as_deref();
                         if capture && config.save_to_folder {
                             if config.naming.uses_counter() {
                                 ctx.counter = next_counter();
                             }
-                            match save(&config.naming.path_for(&ctx), &img) {
+                            // Before picking the name, so it's written as
+                            // soon as it's found free (another snapr, a
+                            // `--once`, may be saving too).
+                            let encoded = png_bytes();
+                            match save(&config.naming.path_for(&ctx), encoded) {
                                 Ok(p) => {
                                     notify(Event::Saved {
                                         path: p.clone(),
@@ -197,18 +204,15 @@ impl Output {
                             }
                         }
                         if (config.copy_image && how == Save::Capture) || how == Save::Copy {
-                            match copy_image(&mut clipboard, &img) {
+                            let encoded = if cfg!(target_os = "macos") { png_bytes() } else { None };
+                            match copy_image(&mut clipboard, &img, encoded) {
                                 Ok(()) if !capture => notify(Event::Copied),
                                 Ok(()) => {}
                                 Err(e) => notify(Event::Failed(e)),
                             }
                         }
                         if uploading {
-                            // Upload the saved file as-is, or encode it now.
-                            let png = path
-                                .as_ref()
-                                .and_then(|p| std::fs::read(p).ok())
-                                .or_else(|| encode_png(&img));
+                            let png = png.into_inner().unwrap_or_else(|| encode_png(&img));
                             let Some(png) = png else {
                                 notify(Event::Failed(
                                     "couldn't encode the screenshot for uploading".into(),
@@ -395,9 +399,11 @@ impl Output {
                         let result = if crate::thumbnail::kind(&path) == crate::thumbnail::Kind::Video {
                             copy_files(&mut clipboard, &path)
                         } else {
+                            // Its pixels only, not its metadata or anything
+                            // else in the file.
                             image::open(&path)
                                 .map_err(|e| format!("couldn't read {}: {e}", path.display()))
-                                .and_then(|img| copy_image(&mut clipboard, &img.to_rgba8()))
+                                .and_then(|img| copy_image(&mut clipboard, &img.to_rgba8(), None))
                         };
                         notify(match result {
                             Ok(()) => Event::Copied,
@@ -405,7 +411,7 @@ impl Output {
                         });
                     }
                     Job::CopyImage(img) => {
-                        notify(match copy_image(&mut clipboard, &img) {
+                        notify(match copy_image(&mut clipboard, &img, None) {
                             Ok(()) => Event::Copied,
                             Err(e) => Event::Failed(e),
                         });
@@ -664,7 +670,19 @@ pub fn content_type(ext: &str) -> &'static str {
 }
 
 fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
-    let mut png = Vec::new();
+    // On macOS, room for the worst case (incompressible pixels: each row
+    // with its filter byte, plus deflate's and the chunks' few bytes), so
+    // the buffer never grows: a large buffer grown by reallocating is kept
+    // whole by the allocator once freed, tens of MB a capture (see
+    // `macos::without_large_cache`). Pages never written aren't touched
+    // there. Elsewhere it would all count against the commit for as long as
+    // an upload holds the PNG, so it grows as needed.
+    let mut png = if cfg!(target_os = "macos") {
+        let raw = img.as_raw().len() + img.height() as usize;
+        Vec::with_capacity(raw + raw / 64 + 4096)
+    } else {
+        Vec::new()
+    };
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .ok()?;
     Some(png)
@@ -713,12 +731,14 @@ fn copy_files(clipboard: &mut Option<arboard::Clipboard>, path: &Path) -> Result
     Ok(())
 }
 
-fn save(path: &Path, img: &RgbaImage) -> Result<PathBuf, String> {
+/// Writes `png` (the screenshot, encoded; `None` if that failed) to `path`.
+fn save(path: &Path, png: Option<&[u8]>) -> Result<PathBuf, String> {
     let fail = |e: &dyn std::fmt::Display| format!("failed to save {}: {e}", path.display());
+    let png = png.ok_or_else(|| fail(&"couldn't encode the screenshot"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| fail(&e))?;
     }
-    img.save(path).map_err(|e| fail(&e))?;
+    std::fs::write(path, png).map_err(|e| fail(&e))?;
     Ok(path.to_owned())
 }
 
@@ -744,7 +764,35 @@ pub fn next_counter() -> u64 {
     n
 }
 
-fn copy_image(clipboard: &mut Option<arboard::Clipboard>, img: &RgbaImage) -> Result<(), String> {
+/// Puts the image on the clipboard, as PNG data: `png` if given (the image,
+/// already encoded), else encoded here. Not through arboard, which hands
+/// AppKit an `NSImage`: AppKit turns that into TIFF in a buffer it grows by
+/// reallocating, to 16 MB for a 4K capture, which the allocator keeps once
+/// freed (see `macos::without_large_cache`).
+#[cfg(target_os = "macos")]
+fn copy_image(
+    _clipboard: &mut Option<arboard::Clipboard>,
+    img: &RgbaImage,
+    png: Option<&[u8]>,
+) -> Result<(), String> {
+    let encoded;
+    let png = match png {
+        Some(png) => png,
+        None => {
+            encoded = encode_png(img).ok_or("couldn't encode the image for the clipboard")?;
+            &encoded
+        }
+    };
+    pooled(|| crate::macos::copy_png(png))
+}
+
+/// Puts the image on the clipboard (`png` is only taken on macOS).
+#[cfg(not(target_os = "macos"))]
+fn copy_image(
+    clipboard: &mut Option<arboard::Clipboard>,
+    img: &RgbaImage,
+    _png: Option<&[u8]>,
+) -> Result<(), String> {
     if clipboard.is_none() {
         *clipboard =
             Some(arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?);
@@ -752,7 +800,7 @@ fn copy_image(clipboard: &mut Option<arboard::Clipboard>, img: &RgbaImage) -> Re
     let data = arboard::ImageData {
         width: img.width() as usize,
         height: img.height() as usize,
-        bytes: Cow::Borrowed(img.as_raw()),
+        bytes: std::borrow::Cow::Borrowed(img.as_raw()),
     };
     let clipboard = clipboard.as_mut().expect("just set");
     pooled(|| clipboard.set_image(data))

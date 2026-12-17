@@ -2462,6 +2462,9 @@ mod show_request {
 }
 
 fn main() {
+    // First, before any other thread: it may start snapr over.
+    #[cfg(target_os = "macos")]
+    macos::without_large_cache();
     // Release builds have no console; reattach to the launching terminal (if
     // any) so --help and errors are still visible there.
     #[cfg(all(windows, not(debug_assertions)))]

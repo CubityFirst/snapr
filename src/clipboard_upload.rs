@@ -27,6 +27,10 @@ pub fn read() -> Result<Contents, String> {
             return Ok(Contents::Files(files));
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(image) = crate::macos::clipboard_image() {
+        return Ok(Contents::Image(image));
+    }
     if let Ok(image) = clipboard.get_image() {
         return RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
             .map(Contents::Image)

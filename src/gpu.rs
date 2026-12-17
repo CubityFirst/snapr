@@ -192,6 +192,11 @@ impl Gpu {
         // included, where drawing only fails quietly. Nothing can draw then
         // anyway, so don't take the tray down with it.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Uploads (`write_texture`) wait for the next submit, keeping
+            // what they wrote until then: a window that closed before it
+            // drew (a capture cancelled at once, or with the screen locked
+            // or asleep) kept its frozen screen, 33 MB at 4K, till then.
+            self.queue.submit([]);
             self.device.poll(wgpu::PollType::Wait {
                 submission_index: None,
                 // Usually the last frame went long ago; at most a new
