@@ -29,6 +29,8 @@ iconutil -c icns "$(dirname "$0")/../assets/snapr.iconset" -o "$app/Contents/Res
 # under (with the signature, below): keep it. LSUIElement keeps snapr out of the Dock from launch (it lives in the
 # menu bar). The usage descriptions are what macOS shows when asking for
 # the microphone and for system audio; without them it refuses outright.
+# LSEnvironment turns malloc's large cache off from launch, so snapr needn't
+# start itself over to (`macos::without_large_cache`).
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,6 +58,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<string>11.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocLargeCache</key>
+		<string>0</string>
+	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>

@@ -1,6 +1,6 @@
 //! macOS specifics: the Screen Recording permission, the capture overlay's
-//! window level and the notch, and a Dock icon while the main window is
-//! open.
+//! window level and the notch, a Dock icon while the main window is open,
+//! the clipboard's images, and the allocator's large-allocation cache.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -11,9 +11,9 @@ use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSApplicationActivationOptions,
     NSApplicationActivationPolicy, NSRunningApplication, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWorkspace,
+    NSPasteboard, NSPasteboardTypePNG, NSWindowCollectionBehavior, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -257,4 +257,66 @@ pub fn show_in_dock(show: bool) {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
     }
+}
+
+/// Puts `png` (an encoded PNG) on the clipboard, replacing what's there.
+/// Any thread; the caller drains the autorelease pool.
+pub fn copy_png(png: &[u8]) -> Result<(), String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: an AppKit constant, always set.
+    let png_type = unsafe { NSPasteboardTypePNG };
+    if pasteboard.setData_forType(Some(&NSData::with_bytes(png)), png_type) {
+        Ok(())
+    } else {
+        Err("failed to copy to clipboard".into())
+    }
+}
+
+/// The image on the clipboard as PNG data, if there is one: what
+/// `copy_png` puts there. arboard only reads TIFF.
+pub fn clipboard_image() -> Option<image::RgbaImage> {
+    let png = objc2::rc::autoreleasepool(|_| {
+        // SAFETY: an AppKit constant, always set.
+        let png_type = unsafe { NSPasteboardTypePNG };
+        NSPasteboard::generalPasteboard().dataForType(png_type).map(|d| d.to_vec())
+    })?;
+    image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .ok()
+        .map(|i| i.to_rgba8())
+}
+
+/// The environment variable that turns libmalloc's cache of freed large
+/// allocations on or off.
+const LARGE_CACHE: &str = "MallocLargeCache";
+
+/// Starts snapr over (the same process, by `exec`) with libmalloc's cache of
+/// freed large allocations off, unless the variable is set already.
+///
+/// With it on, a buffer of several MB grown by reallocating (an encoder's
+/// output, say) is kept, dirty, once freed, and isn't reused: measured on
+/// macOS 27, each full-screen 4K capture added ~43 MB to snapr for good,
+/// over 1 GB after 20, and `malloc_zone_pressure_relief` gave none of it
+/// back. With it off the same 20 captures left snapr where it started. The
+/// variable is read once, as the process starts, hence the restart; this
+/// runs first thing in `main`, before any other thread. snapr.app sets it
+/// in its Info.plist (`LSEnvironment`), so this is only for the bare binary
+/// or a launch that skipped Launch Services. Children (the updater's
+/// relaunch) inherit it.
+pub fn without_large_cache() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(LARGE_CACHE).is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    // Only returns if it failed; snapr carries on with the cache then.
+    let e = command.args(args).env(LARGE_CACHE, "0").exec();
+    eprintln!("couldn't restart with {LARGE_CACHE}=0: {e}");
 }

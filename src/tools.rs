@@ -777,6 +777,10 @@ fn hsl(rgb: [u8; 3]) -> (u32, u32, u32) {
 
 /// The image on the clipboard, if there is one.
 fn clipboard_image() -> Result<RgbaImage, String> {
+    #[cfg(target_os = "macos")]
+    if let Some(image) = crate::macos::clipboard_image() {
+        return Ok(image);
+    }
     let image = arboard::Clipboard::new()
         .and_then(|mut c| c.get_image())
         .map_err(|_| "There's no image on the clipboard.".to_string())?;
