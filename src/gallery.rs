@@ -89,7 +89,8 @@ pub struct Gallery {
     loader: Loader,
     /// "Clear recent" was picked from a context menu this frame.
     clear_requested: bool,
-    /// Result of the last remote delete; `true` = error.
+    /// The page's last message (a remote delete's or a combine's result);
+    /// `true` = error.
     pub notice: Option<(String, bool)>,
     ffmpeg: String,
     /// The video playing in the large preview.
@@ -448,7 +449,7 @@ impl Gallery {
         ui.add_space(8.0);
     }
 
-    /// The result of the last remote delete, if any.
+    /// The page's last message, if any.
     fn notice_label(&self, ui: &mut egui::Ui) {
         if let Some((msg, is_err)) = &self.notice {
             let color = if *is_err {
@@ -546,7 +547,6 @@ impl Gallery {
                 ui.horizontal(|ui| {
                     let font = egui::FontId::proportional(11.5);
                     ui.label(RichText::new(details(self.files.get(selected), full_size)).weak().font(font.clone()));
-                    // Then whether an upload failed.
                     if let Some(e) = self.items.iter().find(|e| e.path == *selected)
                         && let Some(f) = crate::failmark::Failure::new(&e.failed, e.link.is_some())
                     {
@@ -1344,7 +1344,6 @@ fn fit(size: [u32; 2], max: (u32, u32)) -> Vec2 {
     vec2(w * scale, h * scale)
 }
 
-/// "1920 × 1080 · 1.2 MB · 5 min ago"
 /// Play/pause, a seek bar and the time, along the bottom of the preview.
 fn video_controls(
     ui: &mut egui::Ui,
@@ -1448,6 +1447,7 @@ fn copy_links_label(count: usize) -> String {
     }
 }
 
+/// "1920 × 1080 · 1.2 MB · 5 min ago"
 fn details(file: Option<&File>, size: Option<[u32; 2]>) -> String {
     let mut parts = Vec::new();
     if let Some([w, h]) = size {

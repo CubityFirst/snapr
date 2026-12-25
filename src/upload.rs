@@ -1373,8 +1373,9 @@ mod live {
 
     /// Uploads to a real bucket (in one go, then in parts) and deletes the
     /// objects again. Set
-    /// SNAPR_TEST_S3_ENDPOINT, _REGION, _BUCKET, _ACCESS_KEY_ID and
-    /// _SECRET_ACCESS_KEY (and _PATH_STYLE=1 for R2/MinIO, _SIGN_PAYLOAD=1 to hash the body), then run
+    /// SNAPR_TEST_S3_ENDPOINT, _BUCKET, _ACCESS_KEY_ID and
+    /// _SECRET_ACCESS_KEY (and if need be _REGION, `auto` if left out,
+    /// _PATH_STYLE=1 for R2/MinIO and _SIGN_PAYLOAD=1 to hash the body), then run
     /// `cargo test live_bucket -- --ignored`.
     #[test]
     #[ignore]

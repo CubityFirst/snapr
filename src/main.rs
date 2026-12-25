@@ -139,10 +139,8 @@ enum UserEvent {
     ThumbnailReady,
     /// Deleting an uploaded copy finished (destination name, result).
     RemoteDeleted(PathBuf, String, Result<(), String>),
-    /// A saved screenshot's corner preview was decoded.
-    /// `None` for a file without a picture, which gets an icon.
-    /// A corner preview's picture was decoded; with the destinations its
-    /// uploads failed at.
+    /// A corner preview's picture was decoded (`None` for a file without
+    /// one, which gets an icon); with the destinations its uploads failed at.
     ToastReady(PathBuf, Option<egui::ColorImage>, Vec<String>),
     /// Mouse input for the corner preview, when it's an X11 window.
     #[cfg(target_os = "linux")]
@@ -1215,7 +1213,7 @@ impl App {
         });
     }
 
-    /// Copies a picked colour's hex code and shows it on the Tools page.
+    /// Copies a picked colour, and shows it on the Tools page if that's on.
     fn color_picked(&mut self, event_loop: &ActiveEventLoop, rgb: [u8; 3]) {
         self.count(|s| s.colors_picked += 1);
         self.chime_on_copy = true;
@@ -2320,7 +2318,7 @@ fn output_config(settings: &Settings) -> Result<output::Config, String> {
 }
 
 /// Registers a hotkey for each tool hotkey setting. Returns those that
-/// worked, and the first error.
+/// worked, and the id and error of each that didn't.
 fn tool_hotkeys(
     proxy: &EventLoopProxy<UserEvent>,
     list: &[ToolHotkey],

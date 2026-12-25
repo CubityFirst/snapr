@@ -30,7 +30,7 @@ use crate::settings::{ToolAction, TrayClick, TrayIconStyle};
 
 const CLASS_NAME: &str = "snapr.tray";
 const WM_TRAY: u32 = WM_APP + 1;
-/// Sent by a second instance to ask this one to show its settings.
+/// Sent by a second instance to ask this one to show its window.
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 /// Sent by `snapr --uninstall` to ask this one to quit.
 const WM_QUIT_SNAPR: u32 = WM_APP + 3;
@@ -289,7 +289,7 @@ fn running_instance() -> Option<HWND> {
     }
 }
 
-/// If snapr is already running, asks it to show its settings and returns true.
+/// If snapr is already running, asks it to show its window and returns true.
 pub fn signal_running_instance() -> bool {
     // SAFETY: PostMessageW to a window handle, which it checks.
     running_instance().is_some_and(|hwnd| unsafe { PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0) } != 0)
