@@ -472,3 +472,61 @@ fn compact_heap() {
     // serialized.
     unsafe { HeapCompact(GetProcessHeap(), 0) };
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A device that's still being opened until the sender is used, then
+    /// can't be.
+    fn opening() -> (Held, mpsc::Sender<()>) {
+        let (finish, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Err("no usable graphics adapter".into())
+        });
+        (Held::Opening(thread), finish)
+    }
+
+    #[test]
+    fn a_failure_in_the_background_is_reported() {
+        let (mut held, finish) = opening();
+        assert_eq!(held.error(), None);
+        finish.send(()).unwrap();
+        assert_eq!(held.opened(), Some("no usable graphics adapter"));
+        // A capture straight after says the same, without trying again.
+        assert_eq!(held.error(), Some("no usable graphics adapter"));
+        assert!(held.open().is_err_and(|e| e == "no usable graphics adapter"));
+    }
+
+    /// Two captures in quick succession, or one as snapr starts.
+    #[test]
+    fn a_device_being_opened_isnt_opened_twice() {
+        let (mut held, finish) = opening();
+        let Held::Opening(thread) = &held else { unreachable!() };
+        let id = thread.thread().id();
+        held.open_soon();
+        assert!(matches!(&held, Held::Opening(t) if t.thread().id() == id));
+        finish.send(()).unwrap();
+        assert!(held.open().is_err());
+    }
+
+    #[test]
+    fn letting_go_doesnt_wait_for_a_device_being_opened() {
+        let (mut held, finish) = opening();
+        held.release();
+        assert!(held.has_device());
+        finish.send(()).unwrap();
+        assert!(held.opened().is_some());
+        assert!(!held.has_device());
+    }
+
+    /// `--monitor` never opens one.
+    #[test]
+    fn nothing_to_take_up_is_no_failure() {
+        let mut held = Held::unopened();
+        assert_eq!(held.opened(), None);
+        assert!(!held.has_device());
+    }
+}
