@@ -59,6 +59,15 @@ debug = "line-tables-only"
 lto = "thin"
 strip = true
 
+# For running snapr while working on it: `cargo run --profile local`. As
+# optimised as a release, but without the link-time optimisation that redoes
+# every crate's code on each build, and with only what changed rebuilt.
+[profile.local]
+inherits = "release"
+lto = false
+incremental = true
+codegen-units = 256
+
 # The .deb the release workflow builds with cargo-deb: snapr in /usr/bin,
 # in the app menu, and the libraries it links to as dependencies.
 [package.metadata.deb]
