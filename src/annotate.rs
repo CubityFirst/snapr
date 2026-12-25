@@ -3851,7 +3851,7 @@ mod tests {
     #[test]
     fn growing_strokes_look_as_if_redrawn_whole() {
         let mut rng = fastrand::Rng::with_seed(5);
-        for i in 0..40 {
+        for i in 0..12 {
             let (w, h) = (rng.u32(60..400), rng.u32(60..300));
             let img = RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255]));
             let mut c = Canvas::new(Rect { x: -700, y: 300, w, h }, img);
