@@ -328,7 +328,12 @@ impl Encoder for Ffmpeg {
         if let Err(e) = muxed {
             warning = Some(format!("saved without sound: {e}"));
             let _ = std::fs::remove_file(&self.out);
-            move_file(&self.video, &self.out)?;
+            if let Err(moved) = move_file(&self.video, &self.out) {
+                // It's all there is of the recording: don't let `drop`
+                // remove it.
+                let kept = std::mem::replace(&mut self.video, self.out.clone());
+                return Err(format!("{moved}. The video, without its sound, is in {}", kept.display()));
+            }
         }
         Ok(warning)
     }
@@ -723,6 +728,44 @@ mod tests {
         drop(enc);
         assert!(!temp.iter().any(|f| f.exists()), "left {temp:?}");
         assert!(!out.exists());
+    }
+
+    /// When the sound can't be added and the video can't go to the save
+    /// folder either (its drive was unplugged, say), it's all there is of the
+    /// recording: it stays in the temporary folder, and the error says where.
+    /// Doesn't need FFmpeg.
+    #[test]
+    fn keeps_a_video_that_cant_be_saved() {
+        let audio = AudioFormat { sample_rate: 48_000, channels: 2 };
+        let video = temp_base().with_extension("mp4");
+        std::fs::write(&video, "a video").unwrap();
+        let sound = TempFile(temp_base().with_extension("f32"));
+        let sound_path = sound.0.clone();
+        let raw = BufWriter::new(File::create(&sound.0).unwrap());
+        // Stands in for an FFmpeg that has written the video.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let enc = Box::new(Ffmpeg {
+            program: "snapr-test-no-such-ffmpeg".into(),
+            webm: false,
+            child,
+            stdin: None,
+            out: temp_base().join("gone").join("recording.mp4"),
+            video: video.clone(),
+            sound: Some(Sound { to: SoundTo::Raw(raw, audio), file: sound }),
+            width: 2,
+            height: 2,
+            nv12: vec![0; 6],
+        });
+        let e = enc.finish().unwrap_err();
+        assert_eq!(std::fs::read_to_string(&video).ok().as_deref(), Some("a video"), "{e}");
+        assert!(e.contains(&video.display().to_string()), "{e}");
+        assert!(!sound_path.exists());
+        let _ = std::fs::remove_file(&video);
     }
 
     /// How long a recording with sound takes to finish, by its length:
