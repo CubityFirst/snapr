@@ -8,6 +8,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Keeps main's caches, which every pull request starts from, ready: GitHub
+  # drops them after 7 days unused, and a new Rust (out on Thursdays) needs
+  # new ones.
+  schedule:
+    - cron: "23 5 * * 1,5"
   workflow_call:
 
 jobs:
@@ -26,7 +31,11 @@ jobs:
         with:
           components: clippy
 
+      # Only main's caches can be read by other branches. A pull request's own
+      # (about 2 GB) would push those out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
