@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,6 +20,8 @@ use crate::decode::{self, Info};
 const MAX_SIZE: (u32, u32) = (1600, 1000);
 /// Decoded frames waiting to be shown.
 const FRAME_QUEUE: usize = 4;
+/// Seconds the picture can be behind before frames are left out to catch up.
+const LATE: f64 = 0.1;
 /// How much sound is decoded ahead.
 const AUDIO_AHEAD: Duration = Duration::from_millis(500);
 /// How long to wait for the sound before starting without it.
@@ -45,6 +47,9 @@ struct Streams {
     /// playback starts or while paused.
     started: Option<Instant>,
     spawned: Instant,
+    /// Where the clock is, in seconds, for the decoder to leave out pictures
+    /// that are over (the bits of an `f64`).
+    clock: Arc<AtomicU64>,
 }
 
 pub struct Player {
@@ -244,6 +249,7 @@ impl Player {
                 }
             }
             if s.started.is_some() {
+                s.clock.store(now.to_bits(), Ordering::Relaxed);
                 self.position = self.position.max(now);
                 if let Some(d) = self.info.and_then(|i| i.duration) {
                     self.position = self.position.min(d);
@@ -285,11 +291,16 @@ fn secs(s: f64) -> Duration {
 fn start(path: &Path, ffmpeg: &str, info: Info, from: f64) -> Result<Streams, String> {
     let (tx, frames) = mpsc::sync_channel(FRAME_QUEUE);
     let (p, f) = (path.to_owned(), ffmpeg.to_owned());
+    let clock = Arc::new(AtomicU64::new(from.to_bits()));
+    let now = clock.clone();
     thread::Builder::new()
         .name("video-frames".into())
         .spawn(move || {
+            // The video's last pictures are never late: one of them stays.
+            let end = info.duration.unwrap_or(f64::INFINITY) - LATE;
+            let late = |t: f64| t < (f64::from_bits(now.load(Ordering::Relaxed)) - LATE).min(end);
             // Stops once the frames aren't wanted any more.
-            let decoded = decode::pictures(&p, &f, info, from, MAX_SIZE, &mut |picture| {
+            let decoded = decode::play(&p, &f, info, from, MAX_SIZE, &late, &mut |picture| {
                 let size = [picture.image.width() as usize, picture.image.height() as usize];
                 let image = egui::ColorImage::from_rgba_unmultiplied(size, picture.image.as_raw());
                 tx.send(Frame::Picture(picture.time, image)).is_ok()
@@ -313,6 +324,7 @@ fn start(path: &Path, ffmpeg: &str, info: Info, from: f64) -> Result<Streams, St
         audio,
         started: None,
         spawned: Instant::now(),
+        clock,
     })
 }
 

@@ -56,6 +56,29 @@ pub fn pictures(
     platform::pictures(path, &program(ffmpeg), info, from, max, each)
 }
 
+/// `pictures`, to play along with a clock: `late` says whether it's past a
+/// time already. If decoding can't keep up, pictures that are over by then
+/// are left out where that helps (Windows), though never for long.
+pub fn play(
+    path: &Path,
+    ffmpeg: &str,
+    info: Info,
+    from: f64,
+    max: (u32, u32),
+    late: &dyn Fn(f64) -> bool,
+    each: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        mf::play(path, &program(ffmpeg), info, from, max, late, each)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = late;
+        pictures(path, ffmpeg, info, from, max, each)
+    }
+}
+
 /// Decodes the sound from `from` seconds on as interleaved f32 samples at
 /// `rate` and `channels`, handing each chunk to `each` until it returns
 /// `false` or the sound ends. `Ok(false)` if the video has no sound.
@@ -242,13 +265,9 @@ struct PqTables {
     linear: Box<[[f32; 2]; PQ_STEPS + 1]>,
     /// The sRGB code at each of `SRGB_STEPS` steps, and past the end.
     codes: Box<[u8; SRGB_STEPS + 2]>,
-    /// The least linear light with each sRGB code.
-    starts: [f32; 257],
 }
 
 const PQ_STEPS: usize = 1 << 13;
-/// Enough that no two codes start within the same step: they're closest
-/// together near black, 1 / (12.92 * 255) apart.
 const SRGB_STEPS: usize = 1 << 15;
 /// How far linear light from the tables can be from `pq_to_nits`'s once it's
 /// BT.709, as a part of the brightest channel: up to SDR white, and beyond.
@@ -265,20 +284,9 @@ impl PqTables {
                 let y = (p - PQ_C1 as f64).max(0.0) / (PQ_C2 as f64 - PQ_C3 as f64 * p);
                 10_000.0 * y.powf((1.0 / PQ_M1) as f64) / HDR_REFERENCE_WHITE_NITS as f64
             };
-            let mut starts = [f32::INFINITY; 257];
-            for (code, start) in starts[..256].iter_mut().enumerate() {
-                // Floats from 0 up are in the order of their bits.
-                let (mut low, mut high) = (0, 1f32.to_bits());
-                while low < high {
-                    let mid = (low + high) / 2;
-                    if srgb_code(f32::from_bits(mid)) as usize >= code { high = mid } else { low = mid + 1 }
-                }
-                *start = f32::from_bits(low);
-            }
             Self {
                 linear: Box::new(std::array::from_fn(|i| [linear(i) as f32, (linear(i + 1) - linear(i)) as f32])),
                 codes: Box::new(std::array::from_fn(|i| srgb_code(i as f32 / SRGB_STEPS as f32))),
-                starts,
             }
         })
     }
@@ -299,7 +307,8 @@ impl PqTables {
                 }
             }
             for c in rgb.as_flattened_mut() {
-                // SAFETY: 0 to `PQ_STEPS`, from above.
+                // SAFETY: 0 to `PQ_STEPS`, from above, and less for what a
+                // block before left in a short one.
                 let step = unsafe { c.to_int_unchecked::<i32>() };
                 let [start, more] = self.linear[(step as usize).min(PQ_STEPS)];
                 *c = start + more * (*c - step as f32);
@@ -325,22 +334,11 @@ impl PqTables {
                 };
                 *out = codes(&low);
                 if *out != codes(&high) {
-                    *out = self.exact(to_rgb(*s));
+                    let [r, g, b] = pq_to_srgb(to_rgb(*s).map(|c| c / 255.0));
+                    *out = [r, g, b, 255];
                 }
             }
         }
-    }
-
-    /// `pq_to_srgb`, from 0..255.
-    #[cold]
-    fn exact(&self, rgb: [f32; 3]) -> [u8; 4] {
-        let (rgb, scale) = to_bt709(rgb.map(|c| pq_to_nits(c / 255.0) / HDR_REFERENCE_WHITE_NITS));
-        let [r, g, b] = rgb.map(|c| {
-            let c = (c * scale).min(1.0);
-            let code = self.codes[(c * SRGB_STEPS as f32) as usize];
-            code + (c >= self.starts[code as usize + 1]) as u8
-        });
-        [r, g, b, 255]
     }
 }
 
@@ -784,6 +782,16 @@ mod tests {
             .unwrap();
             println!("  seek to 0.5 starts at {seeked:?}");
             assert!((seeked.unwrap() - 0.5).abs() < 0.04);
+
+            // Behind by half a second: only what's over by then is left out.
+            let mut times = Vec::new();
+            play(&path, "", info, 0.0, (1600, 1000), &|t| t < 0.51, &mut |p| {
+                times.push(p.time);
+                true
+            })
+            .unwrap();
+            println!("  behind: {} pictures", times.len());
+            assert_eq!(times.iter().filter(|t| **t > 0.49).count(), 15);
 
             for (rate, channels, from) in [(48_000, 2, 0.0), (44_100, 1, 0.0), (48_000, 2, 0.5)] {
                 let mut samples = 0;
