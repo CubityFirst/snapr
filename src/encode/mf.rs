@@ -341,6 +341,39 @@ unsafe fn audio_type(a: AudioFormat, subtype: &GUID) -> windows::core::Result<IM
 mod tests {
     use super::*;
 
+    /// A repeated frame comes out as if it had been sent again in full:
+    /// `cargo test repeats_match -- --ignored`.
+    #[test]
+    #[ignore]
+    fn repeats_match_frames_sent_in_full() {
+        let video = VideoFormat { width: 640, height: 360, fps: 30 };
+        let mut rng = fastrand::Rng::with_seed(1);
+        let frames: Vec<Vec<u8>> = (0..3).map(|_| (0..640 * 360 * 4).map(|i| if i / 9000 % 2 == 0 { rng.u8(..) } else { 200 }).collect()).collect();
+        let pictures = |repeat: bool| {
+            let out = std::env::temp_dir().join(format!("snapr-repeat-test-{}-{repeat}.mp4", std::process::id()));
+            let mut enc = MediaFoundation::open(&out, video, None).unwrap();
+            for frame in &frames {
+                enc.video(frame).unwrap();
+                for _ in 0..9 {
+                    if repeat { enc.repeat(frame) } else { enc.video(frame) }.unwrap();
+                }
+            }
+            Box::new(enc).finish().unwrap();
+            let info = crate::decode::probe(&out, "").unwrap();
+            let mut pictures = Vec::new();
+            crate::decode::pictures(&out, "", info, 0.0, (640, 360), &mut |p| {
+                pictures.push(p.image.clone());
+                true
+            })
+            .unwrap();
+            std::fs::remove_file(&out).unwrap();
+            pictures
+        };
+        let (full, repeated) = (pictures(false), pictures(true));
+        assert_eq!(full.len(), 30);
+        assert!(full == repeated);
+    }
+
     /// Records three seconds of moving frames in AV1 to
     /// `%TEMP%/snapr-av1-test.mp4`: `cargo test av1_round_trip -- --ignored --nocapture`.
     #[test]
