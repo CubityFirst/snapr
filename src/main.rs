@@ -1794,7 +1794,9 @@ impl App {
             let settings = self.settings.clone();
             // Saving the new keys skipped them (see `register_hotkeys`).
             if let Some(e) = self.register_hotkeys(&settings, true) {
-                self.report_on(event_loop, e, true, Page::Hotkeys);
+                // Not back to Hotkeys, if leaving it is what ended this.
+                let page = self.main_window.as_ref().map_or(Page::Hotkeys, |w| w.page);
+                self.report_on(event_loop, e, true, page);
             }
         }
     }

@@ -642,6 +642,7 @@ impl MainWindow {
                     }
                 }
             });
+        page_shown(&self.page, &mut self.form);
         let mut form_actions = Vec::new();
         self.form.autosave(ui.ctx(), &mut form_actions);
         actions.extend(form_actions.into_iter().map(Action::from));
@@ -905,6 +906,15 @@ impl MainWindow {
     }
 }
 
+/// Stops recording a key once any page but Hotkeys shows, where nothing says
+/// it's going on: every hotkey is off meanwhile, and the next key pressed
+/// would be taken for the new one.
+fn page_shown(page: &Page, form: &mut Form) {
+    if *page != Page::Hotkeys {
+        form.stop_recording_keys();
+    }
+}
+
 /// The Settings page: the sidebar of sections and search, and the section
 /// that's showing beside it.
 fn settings_page(
@@ -921,9 +931,6 @@ fn settings_page(
         .resizable(false)
         .frame(egui::Frame::new().inner_margin(egui::Margin { right: 16, ..Default::default() }))
         .show(ui, |ui| search.sidebar(ui, page, &form.draft));
-    if *page != Page::Hotkeys {
-        form.recording = false;
-    }
     if *page != Page::Destinations {
         form.picker = None;
     }
@@ -1117,6 +1124,23 @@ fn ellipsize(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn leaving_the_hotkeys_page_stops_recording_a_key() {
+        let mut form = Form::new(&Settings::default());
+        for page in [Page::Recent, Page::Tools, Page::Stats, Page::Settings, Page::Recording] {
+            for window_key in [false, true] {
+                form.recording = !window_key;
+                if window_key {
+                    form.start_recording_window_key();
+                }
+                page_shown(&Page::Hotkeys, &mut form);
+                assert!(form.recording || form.recording_window_key());
+                page_shown(&page, &mut form);
+                assert!(!form.recording && !form.recording_window_key(), "{page:?}, window key: {window_key}");
+            }
+        }
+    }
 
     #[test]
     fn opening_size_fits_the_screen() {
