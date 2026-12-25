@@ -208,6 +208,9 @@ fn part_size(len: u64) -> u64 {
 fn agent(connections: usize, longest: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        // Following one would send the next request as a GET, whose answer
+        // (a sign-in page, say) looks like the file was taken.
+        .max_redirects(0)
         // Only the waits are limited, not the whole request: a big part
         // on a slow connection can take many minutes to send.
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -1024,6 +1027,7 @@ fn read_response(
     let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
     let etag = header("etag").map(str::to_string);
     let length = header("content-length").and_then(|v| v.parse().ok());
+    let location = header("location").map(str::to_string);
     let text = match response.body_mut().read_to_string() {
         Ok(t) => t,
         // What a POST came to is in its answer.
@@ -1045,7 +1049,14 @@ fn read_response(
     if code == 412 {
         return Err(Failure::new(PRECONDITION_FAILED.into(), Some(code), false));
     }
-    let why = s3_error(&text);
+    let why = match location {
+        Some(to) if status.is_redirection() => {
+            // What follows can be long, and hold a token.
+            let to: String = to.split(['?', '#']).next().unwrap_or_default().chars().take(200).collect();
+            format!("{host} sent the upload on to {to}. Check the destination's endpoint, bucket and region")
+        }
+        _ => s3_error(&text),
+    };
     // Busy or broken for now, and 417 is a host that can't be asked first.
     let again = matches!(code, 408 | 417 | 429 | 500 | 502..=504 | 520..=599)
         || why.starts_with("RequestTimeout:");
@@ -1447,6 +1458,8 @@ mod fake {
         Refuse,
         /// The same without reading the body, which can lose the answer.
         RefuseEarly,
+        /// 302 to a page that's there, as a sign-in proxy does.
+        Redirect,
         /// Whatever it stores gets there this much later (in ms), and it's
         /// answered this much after that.
         Slow(u64, u64),
@@ -1572,6 +1585,14 @@ mod fake {
                         requests.lock().unwrap().push((method.clone(), query.clone(), len));
                         if fault == Fault::Refuse {
                             let _ = out.write_all(refusal.as_bytes());
+                            continue;
+                        }
+                        if path == "/sign-in" {
+                            let _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nSign in");
+                            continue;
+                        }
+                        if fault == Fault::Redirect {
+                            let _ = out.write_all(b"HTTP/1.1 302 Found\r\nLocation: /sign-in\r\nContent-Length: 0\r\n\r\n");
                             continue;
                         }
                         let writes = method == "PUT" && query.is_empty()
@@ -1777,6 +1798,24 @@ mod fake {
         let body = Body::Bytes(Arc::new(vec![1; 300_000]));
         target.put_object("small.png", &body, "image/png", true, &progress).unwrap();
         assert_eq!(progress.sent.load(Ordering::Relaxed), 300_000);
+    }
+
+    /// Following a redirect turns a PUT into a GET of another page, whose
+    /// 200 isn't about the upload.
+    #[test]
+    fn a_redirected_upload_isnt_taken_for_done() {
+        for (body, what) in [(Body::Bytes(Arc::new(vec![1; 3000])), "small"), (in_parts(), "in parts")] {
+            // HEAD is redirected too, or only what would store something.
+            for head_too in [true, false] {
+                let (target, log) = fake_s3_with(true, move |method, _, _| match method {
+                    "HEAD" if !head_too => Fault::No,
+                    _ => Fault::Redirect,
+                });
+                let e = target.put_object("a.bin", &body, "x/y", false, &Progress::default()).unwrap_err();
+                assert!(e.contains("302") && e.contains("/sign-in"), "{what}: {e}");
+                assert!(!log.lock().unwrap().iter().any(|(method, ..)| method == "GET"), "{what}");
+            }
+        }
     }
 
     #[test]
