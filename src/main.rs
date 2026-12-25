@@ -170,6 +170,9 @@ enum UserEvent {
     /// Files to upload from File Explorer's "Upload with Snapr".
     #[cfg(windows)]
     UploadFiles(Vec<PathBuf>),
+    /// The graphics device snapr started opening is open, or couldn't be.
+    #[cfg(windows)]
+    GpuOpened,
     /// The desktop couldn't bind the hotkeys (Wayland binds them later).
     HotkeyProblem(String),
     /// The keys the desktop has bound to the hotkeys changed.
@@ -729,9 +732,6 @@ impl App {
             let held = held;
             held.open()
         };
-        if let Some(family) = self.font_pending.take() {
-            self.style.text.font = fonts::find(&family);
-        }
         let s = &self.settings;
         // Every capture starts by selecting a region; a nested capture keeps
         // the colour and size of the one below.
@@ -761,6 +761,14 @@ impl App {
             s.screenshot_cursor && purpose == Purpose::Screenshot,
         ) {
             Ok(mut session) => {
+                // Only now, as the screen would be grabbed late if the fonts
+                // are still being found (snapr just started).
+                if let Some(family) = self.font_pending.take() {
+                    self.style.text.font = fonts::find(&family);
+                    if self.sessions.is_empty() {
+                        session.style.text.font = self.style.text.font;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if self.sessions.is_empty() {
                     self.focus_back = in_front;
@@ -2062,6 +2070,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.update = status;
             }
+            #[cfg(windows)]
+            UserEvent::GpuOpened => {
+                // Unless a capture that needed it has already said so.
+                if let Some(e) = self.gpu.opened()
+                    && !matches!(&self.status, Some((msg, true)) if msg == e)
+                {
+                    eprintln!("{e}");
+                    self.status = Some((e.to_string(), true));
+                }
+            }
             UserEvent::HotkeyProblem(e) => self.report_on(event_loop, e, true, Page::Hotkeys),
             UserEvent::HotkeyKeysChanged => {
                 if let Some(w) = &self.main_window {
@@ -2758,7 +2776,23 @@ fn main() {
         }),
     );
 
+    // Finding the graphics card takes most of a second on some PCs, which
+    // the tray, the hotkeys and the first capture's grab needn't wait for.
+    #[cfg(windows)]
+    let gpu = {
+        let mut gpu = gpu::Held::unopened();
+        // `--monitor` never draws anything.
+        if once_grab.is_none() {
+            let proxy = Mutex::new(proxy.clone());
+            gpu.open_soon_then(move || {
+                let _ = proxy.lock().unwrap().send_event(UserEvent::GpuOpened);
+            });
+        }
+        gpu
+    };
+    #[cfg(not(windows))]
     let gpu = gpu::Held::new();
+    #[cfg(not(windows))]
     if let Some(e) = gpu.error() {
         status = Some((e.to_string(), true));
     }
