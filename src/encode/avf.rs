@@ -48,6 +48,8 @@ pub struct AssetWriter {
     audio: Option<Audio>,
     video: VideoFormat,
     frames: i64,
+    /// Whether frames were left out.
+    gaps: bool,
     finished: bool,
 }
 
@@ -137,6 +139,7 @@ impl AssetWriter {
                 audio,
                 video,
                 frames: 0,
+                gaps: false,
                 finished: false,
             })
         }
@@ -247,6 +250,7 @@ impl Encoder for AssetWriter {
     fn skip(&mut self, frames: u64) -> bool {
         // The asset writer has each frame last until the next one's time.
         self.frames += frames as i64;
+        self.gaps |= frames > 0;
         true
     }
 
@@ -316,6 +320,15 @@ impl Encoder for AssetWriter {
             self.video_input.markAsFinished();
             if let Some(audio) = &self.audio {
                 audio.input.markAsFinished();
+            }
+            // Otherwise the last frame lasts as long as the one before it,
+            // which may have been a gap. The sound isn't cut short.
+            if self.gaps && self.writer.status() == AVAssetWriterStatus::Writing {
+                let video = CMTime::new(self.frames, self.video.fps.max(1) as i32);
+                let sound = self.audio.as_ref().map(|a| CMTime::new(a.samples, a.format.sample_rate as i32));
+                let seconds = |t: &CMTime| t.value as f64 / t.timescale as f64;
+                let end = sound.filter(|s| seconds(s) > seconds(&video)).unwrap_or(video);
+                self.writer.endSessionAtSourceTime(end);
             }
             let done = RcBlock::new(move || {
                 let _ = tx.send(());
