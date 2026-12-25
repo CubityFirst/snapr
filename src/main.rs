@@ -287,6 +287,8 @@ struct App {
     /// Stopped recordings, by id, whose files aren't done yet. Quitting drops
     /// them, which waits for that.
     finishing: Vec<(u64, record::Recording)>,
+    /// Saved ones `recording_done` hasn't seen, to add to Recent on quitting.
+    untold: record::Untold,
     /// Held while recording (all along with `--record`), so `snapr --record`
     /// can stop it (see `recording_lock`).
     recording_lock: Option<std::fs::File>,
@@ -564,7 +566,7 @@ impl App {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let proxy = Mutex::new(self.proxy.clone());
         let done_ctx = ctx.clone();
-        let done: record::Done = Box::new(move |result| {
+        let done = self.untold.noting(id, move |result| {
             let _ = proxy
                 .lock()
                 .unwrap()
@@ -660,6 +662,7 @@ impl App {
         ctx: naming::Context,
     ) {
         self.finishing.retain(|(finishing, _)| *finishing != id);
+        self.untold.told(id);
         // Still showing: it couldn't start, or failed partway.
         if self.recording.as_ref().is_some_and(|r| r.id == id) {
             self.recording = None;
@@ -2128,6 +2131,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.recording = None;
         self.finishing.clear();
+        for path in self.untold.take() {
+            history::add(&path);
+            self.count(|s| s.count(stats::Kind::Recording, chrono::Local::now()));
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -2837,6 +2844,7 @@ fn main() {
         hotkeys_paused: false,
         recording: None,
         finishing: Vec::new(),
+        untold: Default::default(),
         recording_lock,
         tray: None,
         tray_progress: None,
