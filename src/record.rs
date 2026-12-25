@@ -420,10 +420,11 @@ impl Recording {
         self.flags.live.load(Ordering::Relaxed)
     }
 
-    /// Stops recording; the file is finished in the background.
+    /// Stops recording; the file is finished in the background. Keep this
+    /// until it's done: dropping it waits for the file, so that quitting
+    /// meanwhile doesn't cut it off.
     pub fn stop(&mut self) {
         self.flags.stop.store(true, Ordering::Relaxed);
-        self.thread.take();
     }
 
     /// Stops recording and deletes what was recorded.
@@ -441,7 +442,8 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         self.flags.stop.store(true, Ordering::Relaxed);
-        // Let the encoder finish the file when snapr quits mid-recording.
+        // Let the encoder finish the file when snapr quits mid-recording, or
+        // before a stopped one is done.
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1177,6 +1179,52 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(name);
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Quitting drops what's left of a recording: one that's been stopped
+    /// but is still being finished isn't cut short, and one that was thrown
+    /// away gets to delete its file.
+    #[test]
+    fn a_stopped_recording_is_finished_before_its_let_go_of() {
+        let dir = folder("test-stop-then-quit");
+        std::fs::create_dir_all(&dir).unwrap();
+        for abort in [false, true] {
+            let file = dir.join(format!("{abort}.mp4"));
+            let flags = Arc::new(Flags::default());
+            let (out, on) = (file.clone(), flags.clone());
+            let (stopped, wait) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                std::fs::write(&out, "half").unwrap();
+                while !on.stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // What the encoder has left to do, which stopping doesn't
+                // wait for.
+                wait.recv().unwrap();
+                thread::sleep(Duration::from_millis(200));
+                if on.abort.load(Ordering::Relaxed) {
+                    std::fs::remove_file(&out).unwrap();
+                } else {
+                    std::fs::write(&out, "all of it").unwrap();
+                }
+            });
+            let mut recording = Recording {
+                rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+                flags,
+                clock: Default::default(),
+                thread: Some(thread),
+            };
+            if abort {
+                recording.abort();
+            } else {
+                recording.stop();
+            }
+            stopped.send(()).unwrap();
+            drop(recording);
+            let left = std::fs::read_to_string(&file).ok();
+            assert_eq!(left.as_deref(), (!abort).then_some("all of it"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// However many are started at once, and whether or not their files are

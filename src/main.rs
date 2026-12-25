@@ -284,6 +284,9 @@ struct App {
     hotkeys_paused: bool,
     /// The screen recording in progress.
     recording: Option<ActiveRecording>,
+    /// Stopped recordings, by id, whose files aren't done yet. Quitting drops
+    /// them, which waits for that.
+    finishing: Vec<(u64, record::Recording)>,
     /// Held while recording (all along with `--record`), so `snapr --record`
     /// can stop it (see `recording_lock`).
     recording_lock: Option<std::fs::File>,
@@ -500,19 +503,19 @@ impl App {
             Action::Stop => {
                 let mut active = self.recording.take().expect("checked above");
                 active.recording.stop();
+                self.finishing.push((active.id, active.recording));
                 self.set_status("Finishing the recording\u{2026}".into());
             }
             Action::Abort => {
-                self.recording
-                    .take()
-                    .expect("checked above")
-                    .recording
-                    .abort();
+                let mut active = self.recording.take().expect("checked above");
+                active.recording.abort();
+                self.finishing.push((active.id, active.recording));
             }
             Action::Restart => {
                 let mut old = self.recording.take().expect("checked above");
                 old.recording.abort();
                 drop(old.ui.take());
+                self.finishing.push((old.id, old.recording));
                 let context = naming::Context {
                     time: chrono::Local::now(),
                     ..old.context
@@ -656,6 +659,7 @@ impl App {
         result: Result<Option<record::Recorded>, String>,
         ctx: naming::Context,
     ) {
+        self.finishing.retain(|(finishing, _)| *finishing != id);
         // Still showing: it couldn't start, or failed partway.
         if self.recording.as_ref().is_some_and(|r| r.id == id) {
             self.recording = None;
@@ -902,7 +906,10 @@ impl App {
     /// With `--once` or `--record`, quits once there's nothing left to do:
     /// no capture open, and no recording to start or finish.
     fn quit_if_once_done(&mut self, event_loop: &ActiveEventLoop) {
-        if self.once && self.sessions.is_empty() && self.record_at.is_none() && self.recording.is_none() {
+        if self.once && self.sessions.is_empty() && self.record_at.is_none()
+            && self.recording.is_none()
+            && self.finishing.is_empty()
+        {
             // Give the output thread a chance to finish before quitting.
             self.output.flush();
             event_loop.exit();
@@ -2115,6 +2122,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// Waits for recordings to be finished here rather than when the app is
+    /// dropped, as it never is with macOS's own Quit (its menu, Cmd+Q, the
+    /// Dock): that ends the process straight after this.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.recording = None;
+        self.finishing.clear();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if let Some((at, start)) = self.capture_at
@@ -2821,6 +2836,7 @@ fn main() {
         hotkey_failures,
         hotkeys_paused: false,
         recording: None,
+        finishing: Vec::new(),
         recording_lock,
         tray: None,
         tray_progress: None,
