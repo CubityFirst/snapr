@@ -381,6 +381,7 @@ impl MainWindow {
         if self.page != Page::Setup {
             self.page = page;
         }
+        self.gallery.refresh();
         self.window.set_visible(true);
         self.window.set_minimized(false);
         crate::focus::focus(&self.window);
@@ -414,6 +415,8 @@ impl MainWindow {
                     self.painter.on_window_resized(egui::ViewportId::ROOT, w, h);
                 }
             }
+            // Files may have been changed or deleted in another app.
+            WindowEvent::Focused(true) => self.gallery.refresh(),
             // Windows puts the title bar back in the system's theme when
             // that changes, even with another one picked.
             WindowEvent::ThemeChanged(_) => self.title_bar = None,

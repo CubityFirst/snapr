@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::file_check::File;
 use crate::settings::Settings;
 
 /// How many entries the history file keeps.
@@ -112,13 +113,15 @@ pub fn is_new() -> bool {
     file().is_none_or(|f| !f.exists())
 }
 
-/// Screenshots that still exist, newest first.
+/// Every screenshot, newest first, including any deleted since: looking for
+/// the files can take long, so that's done in the background (see
+/// `file_check`).
 pub fn load() -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
     read()
         .into_iter()
         .rev()
-        .filter(|e| seen.insert(e.path.clone()) && e.path.is_file())
+        .filter(|e| seen.insert(e.path.clone()))
         .collect()
 }
 
@@ -177,31 +180,37 @@ pub fn clear() {
 }
 
 /// Screenshots and recordings in the save folder (and up to three levels of sub-folders), newest
-/// first, for when there's no history file yet.
-pub fn scan(folder: &Path, limit: usize) -> Vec<PathBuf> {
-    fn walk(dir: &Path, depth: u32, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+/// first, for when there's no history file yet. Gives up once `wanted` says
+/// no.
+pub fn scan(folder: &Path, limit: usize, wanted: &dyn Fn() -> bool) -> Vec<(PathBuf, File)> {
+    type Found = (std::time::SystemTime, PathBuf, File);
+    fn walk(dir: &Path, depth: u32, wanted: &dyn Fn() -> bool, out: &mut Vec<Found>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            if !wanted() {
+                return;
+            }
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() && depth < 3 {
-                walk(&path, depth + 1, out);
+                walk(&path, depth + 1, wanted, out);
             } else if meta.is_file()
                 && matches!(
                     crate::thumbnail::kind(&path),
                     crate::thumbnail::Kind::Image | crate::thumbnail::Kind::Video
                 )
             {
-                out.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), path));
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                out.push((modified, path, File::found(&meta)));
             }
         }
     }
     let mut found = Vec::new();
-    walk(folder, 0, &mut found);
-    found.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-    found.into_iter().take(limit).map(|(_, p)| p).collect()
+    walk(folder, 0, wanted, &mut found);
+    found.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
+    found.into_iter().take(limit).map(|(_, p, f)| (p, f)).collect()
 }
 
 #[cfg(test)]
