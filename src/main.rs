@@ -36,6 +36,7 @@ mod hotkey;
 mod icons;
 #[cfg(windows)]
 mod install;
+mod interrupt;
 mod keys;
 mod locale;
 #[cfg(target_os = "macos")]
@@ -70,6 +71,7 @@ mod settings_ui;
 mod setup;
 #[cfg(windows)]
 mod shortcut;
+mod side_by_side;
 mod sound;
 mod stats;
 mod stats_ui;

@@ -127,6 +127,9 @@ const STALL: Duration = Duration::from_secs(120);
 /// sent: most come within this, and then it's simply uploaded, link and all,
 /// rather than cancelled but in the bucket.
 const LAST_ANSWER: Duration = Duration::from_millis(500);
+/// A connection that was already closed fails within this; one to a host that
+/// isn't answering takes longer.
+const LOST_AT_ONCE: Duration = Duration::from_secs(5);
 /// How often a request that's under way looks for a cancel.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// Parts uploaded at the same time, unless set otherwise.
@@ -161,6 +164,55 @@ pub struct S3Target {
     /// How long to keep trying when the connection drops or the service is
     /// busy; zero to try once.
     pub patience: Duration,
+    /// What sends its uploads' requests if they share connections (see
+    /// [`Target::share_connections`]).
+    pub shared: Option<ureq::Agent>,
+}
+
+impl Target {
+    /// Keeps connections open between uploads, for several files sent one
+    /// after another or up to `at_once` side by side, instead of making new
+    /// ones for each. (Pomf uploads are one request each and still do.)
+    pub fn share_connections(&mut self, at_once: usize) {
+        if let Target::S3(t) = self {
+            // For parts of the biggest object any service takes (50 TB).
+            t.shared = Some(agent(at_once + t.parts_at_once(), part_size(50 << 40)));
+        }
+    }
+
+    /// How much of a file of `len` bytes is in memory while it's sent.
+    pub fn held(&self, len: u64) -> u64 {
+        match self {
+            Target::S3(t) if len > MULTIPART_THRESHOLD => {
+                len.min(part_size(len).saturating_mul(t.parts_at_once() as u64))
+            }
+            _ => len,
+        }
+    }
+}
+
+/// The size of the parts a file of `len` bytes is sent in.
+fn part_size(len: u64) -> u64 {
+    PART_SIZE.max(len.div_ceil(MAX_PARTS).next_multiple_of(1024 * 1024))
+}
+
+/// Sends requests, keeping up to `connections` open between them. `longest`
+/// is the size of the biggest.
+fn agent(connections: usize, longest: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        // Only the waits are limited, not the whole request: a big part
+        // on a slow connection can take many minutes to send.
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(120)))
+        .timeout_recv_body(Some(Duration::from_secs(120)))
+        // Slower than any connection worth waiting for (1 KB/s): this is
+        // for a request already given up on, so its thread ends.
+        .timeout_send_body(Some(Duration::from_secs(600 + longest / 1024)))
+        .max_idle_connections(connections)
+        .max_idle_connections_per_host(connections)
+        .build()
+        .into()
 }
 
 /// The parts of a URL the signer needs.
@@ -210,26 +262,18 @@ impl S3Target {
         Ok(format!("{}://{}{}", url.scheme, url.host, url.path))
     }
 
+    fn parts_at_once(&self) -> usize {
+        self.concurrency.clamp(1, MAX_CONCURRENCY) as usize
+    }
+
     /// What sends an upload's requests: made for each upload, so its parts
-    /// share connections and none are kept once it's over. `longest` is the
-    /// size of its biggest request.
+    /// share connections and none are kept once it's over, unless uploads
+    /// share them too. `longest` is the size of its biggest request.
     fn client(&self, longest: u64) -> Arc<Client> {
-        let connections = self.concurrency.clamp(1, MAX_CONCURRENCY) as usize;
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // Only the waits are limited, not the whole request: a big part
-            // on a slow connection can take many minutes to send.
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            .timeout_recv_body(Some(Duration::from_secs(120)))
-            // Slower than any connection worth waiting for (1 KB/s): this is
-            // for a request already given up on, so its thread ends.
-            .timeout_send_body(Some(Duration::from_secs(600 + longest / 1024)))
-            .max_idle_connections(connections)
-            .max_idle_connections_per_host(connections);
+        let shared = self.shared.clone();
         Arc::new(Client {
             target: self.clone(),
-            agent: config.build().into(),
+            agent: shared.unwrap_or_else(|| agent(self.parts_at_once(), longest)),
             abandoned: Mutex::default(),
         })
     }
@@ -253,7 +297,7 @@ impl S3Target {
         // This one's wanted, whatever became of one that's cancelled.
         let wanted = || UNWANTED.lock().unwrap().retain(|u| *u != url);
         wanted();
-        let part_size = PART_SIZE.max(len.div_ceil(MAX_PARTS).next_multiple_of(1024 * 1024));
+        let part_size = part_size(len);
         let client = self.client(part_size.max(MULTIPART_THRESHOLD));
         let cancelled = || progress.cancelled();
         let result = (|| {
@@ -538,9 +582,14 @@ impl Client {
     /// say (e.g. to a key that may only write).
     fn exists(&self, key: &str, stop: &dyn Fn() -> bool) -> Result<Option<bool>, String> {
         let mut watch = Watch::new(Duration::ZERO, stop, None);
-        let r = self
-            .send(&Ask::new("HEAD", key), &Arc::default(), &mut watch)
-            .map_err(|e| e.error)?;
+        let mut ask = || self.send(&Ask::new("HEAD", key), &Arc::default(), &mut watch);
+        let r = match ask() {
+            // The host may close a connection kept from an earlier file just
+            // as it's used again. That's not this file's failure.
+            Err(e) if self.target.shared.is_some() && e.again && e.idle < LOST_AT_ONCE => ask(),
+            r => r,
+        };
+        let r = r.map_err(|e| e.error)?;
         Ok(match r.status {
             200..=299 => Some(true),
             404 => Some(false),
@@ -668,8 +717,7 @@ impl Client {
         let etags: Vec<Mutex<Option<String>>> = parts.iter().map(|_| Mutex::new(None)).collect();
         let error = Mutex::new(None);
         thread::scope(|scope| {
-            let workers = self.target.concurrency.clamp(1, MAX_CONCURRENCY) as usize;
-            for _ in 0..workers.min(parts.len()) {
+            for _ in 0..self.target.parts_at_once().min(parts.len()) {
                 scope.spawn(|| {
                     while !stop() {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1273,6 +1321,7 @@ mod tests {
             sign_payload: true,
             concurrency: DEFAULT_CONCURRENCY,
             patience: PATIENCE,
+            shared: None,
         };
         assert_eq!(
             t.object_url("2026-10/a b.png").unwrap(),
@@ -1326,6 +1375,7 @@ mod live {
             sign_payload: std::env::var("SNAPR_TEST_S3_SIGN_PAYLOAD").is_ok_and(|v| v == "1"),
             concurrency: DEFAULT_CONCURRENCY,
             patience: PATIENCE,
+            shared: None,
         };
         let key = format!("snapr-live-test/{} file.txt", fastrand::u32(..));
         let body = Body::Bytes(Arc::new(b"hello from snapr".to_vec()));
@@ -1618,6 +1668,7 @@ mod fake {
             sign_payload: false,
             concurrency: DEFAULT_CONCURRENCY,
             patience: PATIENCE,
+            shared: None,
         };
         (target, log)
     }
