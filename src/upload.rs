@@ -78,15 +78,15 @@ impl Progress {
 }
 
 /// Hands a request body to ureq, counting it into `progress` as it goes.
-pub(crate) struct Counting<'a> {
-    data: &'a [u8],
+pub(crate) struct Counting<'a, R> {
+    data: R,
     /// Bytes handed over so far.
     pub(crate) sent: usize,
     progress: &'a Progress,
 }
 
-impl<'a> Counting<'a> {
-    pub(crate) fn new(data: &'a [u8], progress: &'a Progress) -> Self {
+impl<'a, R: Read> Counting<'a, R> {
+    pub(crate) fn new(data: R, progress: &'a Progress) -> Self {
         Self {
             data,
             sent: 0,
@@ -95,15 +95,22 @@ impl<'a> Counting<'a> {
     }
 }
 
-impl Read for Counting<'_> {
+impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.progress.cancelled() {
             return Err(std::io::Error::other(CANCELLED));
         }
         // Small steps, so the count follows the network rather than
         // jumping by whole buffers.
-        let n = buf.len().min(64 * 1024).min(self.data.len() - self.sent);
-        buf[..n].copy_from_slice(&self.data[self.sent..self.sent + n]);
+        let most = buf.len().min(64 * 1024);
+        let mut n = 0;
+        // Filled up, so a body in several pieces doesn't go out as small packets.
+        while n < most {
+            match self.data.read(&mut buf[n..most])? {
+                0 => break,
+                read => n += read,
+            }
+        }
         self.sent += n;
         self.progress.sent.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
