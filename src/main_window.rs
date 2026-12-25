@@ -16,6 +16,7 @@ use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{Icon, Window};
 
 use crate::capture::{self, DisplayInfo, WindowInfo};
+use crate::egui_window;
 use crate::gallery::{self, Gallery};
 use crate::gpu::Gpu;
 use crate::icons;
@@ -363,22 +364,8 @@ impl MainWindow {
 
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let config = egui_wgpu::WgpuConfiguration {
-            wgpu_setup: gpu.egui_setup(),
-            ..Default::default()
-        };
-        let mut painter =
-            pollster::block_on(Painter::new(ctx.clone(), config, false, Default::default()));
-        pollster::block_on(painter.set_window(egui::ViewportId::ROOT, Some(window.clone())))
+        let (painter, state) = egui_window::set_up(&window, ctx, gpu)
             .map_err(|e| format!("couldn't set up the window: {e}"))?;
-        let state = egui_winit::State::new(
-            ctx,
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            painter.max_texture_side(),
-        );
         crate::focus::focus(&window);
         Ok(Self {
             window,
@@ -433,12 +420,7 @@ impl MainWindow {
                 return; // keep the keys away from egui while recording
             }
             WindowEvent::Resized(size) => {
-                if let (Some(w), Some(h)) = (
-                    std::num::NonZeroU32::new(size.width),
-                    std::num::NonZeroU32::new(size.height),
-                ) {
-                    self.painter.on_window_resized(egui::ViewportId::ROOT, w, h);
-                }
+                egui_window::resize(&mut self.painter, *size);
             }
             // Files may have been changed or deleted in another app.
             WindowEvent::Focused(true) => {
@@ -824,23 +806,8 @@ impl MainWindow {
             ctx.set_zoom_factor(1.0);
         }
         let mut output = ctx.run_ui(input, |ui| self.ui(ui, &mut actions));
-        self.state
-            .handle_platform_output(&self.window, std::mem::take(&mut output.platform_output));
-
-        let primitives =
-            ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
         let clear = egui::Rgba::from(ctx.global_style().visuals.panel_fill).to_array();
-        self.painter.paint_and_update_textures(
-            egui::ViewportId::ROOT,
-            output.pixels_per_point,
-            clear,
-            &primitives,
-            &mut output.textures_delta,
-            Vec::new(),
-            &self.window,
-        );
-        // Anything the painter couldn't apply (e.g. the window was minimized).
-        output.textures_delta.clear();
+        egui_window::paint(&self.window, &mut self.painter, &mut self.state, clear, &mut output);
 
         if let Some(paths) = self.gallery.drag_out.take() {
             crate::output::drag_out(&self.window, &paths);
