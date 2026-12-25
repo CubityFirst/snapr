@@ -849,7 +849,7 @@ mod close_timing {
                 false,
                 false,
                 false,
-                self.out.clone(),
+                crate::record::save_as(&self.out),
                 done,
             )
             .unwrap();

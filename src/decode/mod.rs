@@ -56,6 +56,29 @@ pub fn pictures(
     platform::pictures(path, &program(ffmpeg), info, from, max, each)
 }
 
+/// `pictures`, to play along with a clock: `late` says whether it's past a
+/// time already. If decoding can't keep up, pictures that are over by then
+/// are left out where that helps (Windows), though never for long.
+pub fn play(
+    path: &Path,
+    ffmpeg: &str,
+    info: Info,
+    from: f64,
+    max: (u32, u32),
+    late: &dyn Fn(f64) -> bool,
+    each: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        mf::play(path, &program(ffmpeg), info, from, max, late, each)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = late;
+        pictures(path, ffmpeg, info, from, max, each)
+    }
+}
+
 /// Decodes the sound from `from` seconds on as interleaved f32 samples at
 /// `rate` and `channels`, handing each chunk to `each` until it returns
 /// `false` or the sound ends. `Ok(false)` if the video has no sound.
@@ -197,15 +220,16 @@ const TO_BT709: [[f32; 3]; 3] = [
     [-0.018_151, -0.100_579, 1.118_730],
 ];
 
+const PQ_M1: f32 = 0.159_301_76;
+const PQ_M2: f32 = 78.843_75;
+const PQ_C1: f32 = 0.835_937_5;
+const PQ_C2: f32 = 18.851_563;
+const PQ_C3: f32 = 18.6875;
+
 /// SMPTE ST 2084 (PQ) code (0..1) to nits.
 fn pq_to_nits(e: f32) -> f32 {
-    const M1: f32 = 0.159_301_76;
-    const M2: f32 = 78.843_75;
-    const C1: f32 = 0.835_937_5;
-    const C2: f32 = 18.851_563;
-    const C3: f32 = 18.6875;
-    let p = e.clamp(0.0, 1.0).powf(1.0 / M2);
-    10_000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+    let p = e.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
+    10_000.0 * ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1)
 }
 
 /// Linear light (1.0 = SDR white) to an sRGB code.
@@ -219,17 +243,112 @@ fn srgb_code(linear: f32) -> u8 {
 /// brighter colours are scaled down by their brightest channel, keeping
 /// their hue.
 fn pq_to_srgb(rgb: [f32; 3]) -> [u8; 3] {
-    let lin = rgb.map(|c| pq_to_nits(c) / HDR_REFERENCE_WHITE_NITS);
+    let (rgb, scale) = to_bt709(rgb.map(|c| pq_to_nits(c) / HDR_REFERENCE_WHITE_NITS));
+    rgb.map(|c| srgb_code(c * scale))
+}
+
+/// Linear BT.2020 to BT.709, and what to scale it by to fit SDR.
+#[inline(always)]
+fn to_bt709(lin: [f32; 3]) -> ([f32; 3], f32) {
     let m = &TO_BT709;
     let rgb: [f32; 3] = std::array::from_fn(|r| (m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]).max(0.0));
     let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-    let scale = if peak > 1.0 { 1.0 / peak } else { 1.0 };
-    rgb.map(|c| srgb_code(c * scale))
+    (rgb, if peak > 1.0 { 1.0 / peak } else { 1.0 })
+}
+
+/// `pq_to_srgb` from tables: its nine `powf`s for every pixel are too slow
+/// to play a video with. Gives the same codes: colours too close to where
+/// one code becomes the next for the tables to tell are worked out.
+struct PqTables {
+    /// Linear light (1.0 = SDR white) at each of `PQ_STEPS` steps, and how
+    /// much more it is at the next.
+    linear: Box<[[f32; 2]; PQ_STEPS + 1]>,
+    /// The sRGB code at each of `SRGB_STEPS` steps, and past the end.
+    codes: Box<[u8; SRGB_STEPS + 2]>,
+}
+
+const PQ_STEPS: usize = 1 << 13;
+const SRGB_STEPS: usize = 1 << 15;
+/// How far linear light from the tables can be from `pq_to_nits`'s once it's
+/// BT.709, as a part of the brightest channel: up to SDR white, and beyond.
+/// It's `pq_to_nits` rounding, not the tables.
+const PQ_ERROR: [f32; 2] = [7e-5, 1.2e-4];
+
+impl PqTables {
+    fn get() -> &'static Self {
+        static TABLES: std::sync::OnceLock<PqTables> = std::sync::OnceLock::new();
+        TABLES.get_or_init(|| {
+            // `pq_to_nits`, but smooth.
+            let linear = |i: usize| -> f64 {
+                let p = (i as f64 / PQ_STEPS as f64).min(1.0).powf((1.0 / PQ_M2) as f64);
+                let y = (p - PQ_C1 as f64).max(0.0) / (PQ_C2 as f64 - PQ_C3 as f64 * p);
+                10_000.0 * y.powf((1.0 / PQ_M1) as f64) / HDR_REFERENCE_WHITE_NITS as f64
+            };
+            Self {
+                linear: Box::new(std::array::from_fn(|i| [linear(i) as f32, (linear(i + 1) - linear(i)) as f32])),
+                codes: Box::new(std::array::from_fn(|i| srgb_code(i as f32 / SRGB_STEPS as f32))),
+            }
+        })
+    }
+
+    /// Turns samples into opaque pixels, `BLOCK` at a time (or fewer at the
+    /// end), each step for all of them: the compiler can then use vector
+    /// instructions for everything but the lookups.
+    #[inline(always)]
+    fn pixels(&self, samples: &[Sample], to_rgb: impl Fn(Sample) -> [f32; 3], out: &mut [[u8; 4]]) {
+        const BLOCK: usize = 64;
+        let mut rgb = [[0f32; BLOCK]; 3];
+        let (mut low, mut high) = ([[0u32; BLOCK]; 3], [[0u32; BLOCK]; 3]);
+        for (samples, out) in samples.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+            for (i, s) in samples.iter().enumerate() {
+                let c = to_rgb(*s);
+                for (row, c) in rgb.iter_mut().zip(c) {
+                    row[i] = (c / 255.0).clamp(0.0, 1.0) * PQ_STEPS as f32;
+                }
+            }
+            for c in rgb.as_flattened_mut() {
+                // SAFETY: 0 to `PQ_STEPS`, from above, and less for what a
+                // block before left in a short one.
+                let step = unsafe { c.to_int_unchecked::<i32>() };
+                let [start, more] = self.linear[(step as usize).min(PQ_STEPS)];
+                *c = start + more * (*c - step as f32);
+            }
+            for i in 0..BLOCK {
+                let (c, scale) = to_bt709([rgb[0][i], rgb[1][i], rgb[2][i]]);
+                let c = c.map(|c| (c * scale).min(1.0));
+                let peak = c[0].max(c[1]).max(c[2]);
+                let part = if scale < 1.0 { PQ_ERROR[1] } else { PQ_ERROR[0] };
+                for (n, c) in c.into_iter().enumerate() {
+                    // The scale is as far out as the brightest channel.
+                    let error = (peak + c) * part + 1e-7;
+                    // SAFETY: 0 to `SRGB_STEPS`.
+                    let step = |c: f32| unsafe { (c.clamp(0.0, 1.0) * SRGB_STEPS as f32).to_int_unchecked::<i32>() };
+                    low[n][i] = step(c - error) as u32;
+                    high[n][i] = step(c + error) as u32 + 1;
+                }
+            }
+            for (i, (s, out)) in samples.iter().zip(out).enumerate() {
+                let codes = |steps: &[[u32; BLOCK]; 3]| {
+                    let [r, g, b] = std::array::from_fn(|n| self.codes[(steps[n][i] as usize).min(SRGB_STEPS + 1)]);
+                    [r, g, b, 255]
+                };
+                *out = codes(&low);
+                if *out != codes(&high) {
+                    let [r, g, b] = pq_to_srgb(to_rgb(*s).map(|c| c / 255.0));
+                    *out = [r, g, b, 255];
+                }
+            }
+        }
+    }
 }
 
 /// Builds an RGBA picture of at most `max` from an NV12 frame: the Y plane
 /// as `layout` (one byte per pixel; `stride` positive), then interleaved
 /// U/V at half resolution starting at byte `uv_top`, with the same stride.
+/// The work is shared by `threads` threads.
+///
+/// Every frame of a playing video goes through this, so it works a row at a
+/// time in simple loops, which the compiler turns into vector instructions.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn picture_from_nv12(
     data: &[u8],
@@ -237,59 +356,328 @@ pub(crate) fn picture_from_nv12(
     uv_top: usize,
     yuv: Yuv,
     max: (u32, u32),
+    threads: usize,
 ) -> Option<RgbaImage> {
     let Layout { w, h, top, stride } = layout;
     let stride = usize::try_from(stride).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
     let (ow, oh) = fit(w, h, max);
-    let (kr, kb) = match yuv.matrix {
-        Matrix::Bt601 => (0.299, 0.114),
-        Matrix::Bt709 => (0.2126, 0.0722),
-        Matrix::Bt2020 => (0.2627, 0.0593),
-    };
-    let kg = 1.0 - kr - kb;
-    let (y_scale, y_offset, c_scale) = if yuv.full_range {
-        (1.0, 0.0, 1.0)
-    } else {
-        (255.0 / 219.0, 16.0, 255.0 / 224.0)
-    };
-    let luma = |x: u32, y: u32| -> Option<f32> { data.get(top + y as usize * stride + x as usize).map(|&v| v as f32) };
-    let chroma = |x: u32, y: u32| -> Option<(f32, f32)> {
-        let at = uv_top + (y / 2) as usize * stride + (x / 2 * 2) as usize;
-        Some((*data.get(at)? as f32 - 128.0, *data.get(at + 1)? as f32 - 128.0))
-    };
     // Two luma samples per axis, at a quarter and three quarters across
     // each output pixel (one sample each when not shrinking); chroma from
     // the middle.
-    let points = |i: u32, n: u32, size: u32| -> [u32; 3] {
+    let points = |i: u32, n: u32, size: u32| -> [usize; 3] {
         let at = |f: f64| (((i as f64 + f) * size as f64 / n as f64) as u32).min(size - 1);
-        if n == size { [i, i, i] } else { [at(0.25), at(0.75), at(0.5)] }
+        if n == size { [i, i, i] } else { [at(0.25), at(0.75), at(0.5)] }.map(|p| p as usize)
     };
+    let columns: Vec<[usize; 3]> = (0..ow).map(|x| points(x, ow, w)).collect();
+    // How much of each row is used, up to the last column.
+    let [_, last, last_chroma] = points(ow - 1, ow, w);
+    let (luma_len, chroma_len) = (last + 1, (last_chroma | 1) + 1);
+    let to_rgb = yuv.to_rgb();
+    let tables = yuv.pq.then(PqTables::get);
+
+    // Fills in the rows from `first` on.
+    let rows = |first: usize, out: &mut [u8]| -> Option<()> {
+        let mut luma = vec![0u16; luma_len];
+        let mut samples = vec![Sample::default(); columns.len()];
+        let mut seen = tables.map(|t| (t, Seen::new()));
+        for (y, dst) in (first as u32..).zip(out.chunks_exact_mut(columns.len() * 4)) {
+            let [y0, y1, yc] = points(y, oh, h);
+            let a = data.get(top + y0 * stride..)?.get(..luma_len)?;
+            let b = data.get(top + y1 * stride..)?.get(..luma_len)?;
+            let chroma = data.get(uv_top + yc / 2 * stride..)?.get(..chroma_len)?.as_chunks::<2>().0;
+            for (l, (a, b)) in luma.iter_mut().zip(a.iter().zip(b)) {
+                *l = *a as u16 + *b as u16;
+            }
+            for (s, &[x0, x1, xc]) in samples.iter_mut().zip(&columns) {
+                *s = Sample::new(luma[x0] + luma[x1], chroma[xc / 2]);
+            }
+            let dst = dst.as_chunks_mut::<4>().0;
+            match &mut seen {
+                None => {
+                    for (d, s) in dst.iter_mut().zip(&samples) {
+                        // Rounded to the nearest. `round` is slow, and so is
+                        // `as` checking what fits.
+                        // SAFETY: 0.5 to 255.5 (the samples make no NaNs).
+                        let [r, g, b] =
+                            to_rgb(*s).map(|c| unsafe { (c.clamp(0.0, 255.0) + 0.5).to_int_unchecked::<i32>() });
+                        *d = (r | g << 8 | b << 16 | 255 << 24).to_le_bytes();
+                    }
+                }
+                Some((tables, seen)) => seen.pixels(&samples, dst, |new, out| tables.pixels(new, &to_rgb, out)),
+            }
+        }
+        Some(())
+    };
+
     let mut out = RgbaImage::new(ow, oh);
-    for oy in 0..oh {
-        let [y0, y1, yc] = points(oy, oh, h);
-        for ox in 0..ow {
-            let [x0, x1, xc] = points(ox, ow, w);
-            let l = (luma(x0, y0)? + luma(x1, y0)? + luma(x0, y1)? + luma(x1, y1)?) / 4.0;
-            let (u, v) = chroma(xc, yc)?;
-            let l = (l - y_offset) * y_scale;
-            let (u, v) = (u * c_scale, v * c_scale);
+    let part = (oh as usize).div_ceil(threads.max(1));
+    std::thread::scope(|scope| {
+        let mut parts = out.chunks_mut(part * ow as usize * 4).enumerate();
+        // This thread does the first.
+        let mine = parts.next();
+        let rows = &rows;
+        let others: Vec<_> = parts.map(|(n, out)| scope.spawn(move || rows(n * part, out))).collect();
+        let mine = mine.and_then(|(_, out)| rows(0, out));
+        others.into_iter().fold(mine, |all, part| all.and(part.join().ok()?))
+    })?;
+    Some(out)
+}
+
+/// What an output pixel is made from: the sum of four luma samples (the low
+/// half), then U and V.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Sample(u32);
+
+impl Sample {
+    #[inline(always)]
+    fn new(luma: u16, uv: [u8; 2]) -> Self {
+        Self(luma as u32 | (u16::from_le_bytes(uv) as u32) << 16)
+    }
+}
+
+/// The pixels lately made from HDR samples. Even with `PqTables`, working
+/// one out takes longer than finding it here, and pictures repeat colours.
+struct Seen {
+    /// By a hash of the sample, of 16 bits.
+    pixels: Vec<(Sample, [u8; 4])>,
+    /// The samples of a row that weren't here, and where they were in it.
+    new: Vec<Sample>,
+    places: Vec<u32>,
+    made: Vec<[u8; 4]>,
+}
+
+impl Seen {
+    fn new() -> Self {
+        Self {
+            // No sample is all ones: the brightness goes up to 1020.
+            pixels: vec![(Sample(u32::MAX), [0; 4]); 1 << 16],
+            new: Vec::new(),
+            places: Vec::new(),
+            made: Vec::new(),
+        }
+    }
+
+    /// Fills in a row, with `make` for the samples that are new.
+    fn pixels(&mut self, samples: &[Sample], out: &mut [[u8; 4]], make: impl FnOnce(&[Sample], &mut [[u8; 4]])) {
+        let place = |s: Sample| (s.0.wrapping_mul(0x9E37_79B1) >> 16) as usize;
+        self.new.clear();
+        self.places.clear();
+        for (i, (s, out)) in samples.iter().zip(&mut *out).enumerate() {
+            let (sample, pixel) = self.pixels[place(*s)];
+            *out = pixel;
+            if sample != *s {
+                self.new.push(*s);
+                self.places.push(i as u32);
+            }
+        }
+        self.made.resize(self.new.len(), [0; 4]);
+        make(&self.new, &mut self.made);
+        for ((s, pixel), i) in self.new.iter().zip(&self.made).zip(&self.places) {
+            self.pixels[place(*s)] = (*s, *pixel);
+            out[*i as usize] = *pixel;
+        }
+    }
+}
+
+impl Yuv {
+    /// Turns a sample into R'G'B' (0..255, or beyond).
+    #[inline(always)]
+    fn to_rgb(self) -> impl Fn(Sample) -> [f32; 3] {
+        let (kr, kb) = match self.matrix {
+            Matrix::Bt601 => (0.299, 0.114),
+            Matrix::Bt709 => (0.2126, 0.0722),
+            Matrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let (y_scale, y_offset, c_scale) = if self.full_range {
+            (1.0, 0.0, 1.0)
+        } else {
+            (255.0 / 219.0, 16.0, 255.0 / 224.0)
+        };
+        move |Sample(p)| {
+            // Signed, which vector instructions can make floats of.
+            let [l, u, v] = [p & 0xffff, p >> 16 & 0xff, p >> 24].map(|c| c as i32 as f32);
+            let l = (l / 4.0 - y_offset) * y_scale;
+            let (u, v) = ((u - 128.0) * c_scale, (v - 128.0) * c_scale);
             let r = l + 2.0 * (1.0 - kr) * v;
             let b = l + 2.0 * (1.0 - kb) * u;
             let g = l - (2.0 * kb * (1.0 - kb) * u + 2.0 * kr * (1.0 - kr) * v) / kg;
-            let [r, g, b] = if yuv.pq {
-                pq_to_srgb([r, g, b].map(|c| c / 255.0))
-            } else {
-                [r, g, b].map(|c| c.round().clamp(0.0, 255.0) as u8)
-            };
-            out.put_pixel(ox, oy, image::Rgba([r, g, b, 255]));
+            [r, g, b]
         }
     }
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `picture_from_nv12` as it was first written, a pixel at a time, to
+    /// compare with.
+    fn by_pixel(
+        data: &[u8],
+        layout: Layout,
+        uv_top: usize,
+        yuv: Yuv,
+        max: (u32, u32),
+    ) -> Option<RgbaImage> {
+        let Layout { w, h, top, stride } = layout;
+        let stride = usize::try_from(stride).ok()?;
+        let (ow, oh) = fit(w, h, max);
+        let (kr, kb) = match yuv.matrix {
+            Matrix::Bt601 => (0.299, 0.114),
+            Matrix::Bt709 => (0.2126, 0.0722),
+            Matrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let (y_scale, y_offset, c_scale) = if yuv.full_range {
+            (1.0, 0.0, 1.0)
+        } else {
+            (255.0 / 219.0, 16.0, 255.0 / 224.0)
+        };
+        let luma = |x: u32, y: u32| -> Option<f32> { data.get(top + y as usize * stride + x as usize).map(|&v| v as f32) };
+        let chroma = |x: u32, y: u32| -> Option<(f32, f32)> {
+            let at = uv_top + (y / 2) as usize * stride + (x / 2 * 2) as usize;
+            Some((*data.get(at)? as f32 - 128.0, *data.get(at + 1)? as f32 - 128.0))
+        };
+        // Two luma samples per axis, at a quarter and three quarters across
+        // each output pixel (one sample each when not shrinking); chroma from
+        // the middle.
+        let points = |i: u32, n: u32, size: u32| -> [u32; 3] {
+            let at = |f: f64| (((i as f64 + f) * size as f64 / n as f64) as u32).min(size - 1);
+            if n == size { [i, i, i] } else { [at(0.25), at(0.75), at(0.5)] }
+        };
+        let mut out = RgbaImage::new(ow, oh);
+        for oy in 0..oh {
+            let [y0, y1, yc] = points(oy, oh, h);
+            for ox in 0..ow {
+                let [x0, x1, xc] = points(ox, ow, w);
+                let l = (luma(x0, y0)? + luma(x1, y0)? + luma(x0, y1)? + luma(x1, y1)?) / 4.0;
+                let (u, v) = chroma(xc, yc)?;
+                let l = (l - y_offset) * y_scale;
+                let (u, v) = (u * c_scale, v * c_scale);
+                let r = l + 2.0 * (1.0 - kr) * v;
+                let b = l + 2.0 * (1.0 - kb) * u;
+                let g = l - (2.0 * kb * (1.0 - kb) * u + 2.0 * kr * (1.0 - kr) * v) / kg;
+                let [r, g, b] = if yuv.pq {
+                    pq_to_srgb([r, g, b].map(|c| c / 255.0))
+                } else {
+                    [r, g, b].map(|c| c.round().clamp(0.0, 255.0) as u8)
+                };
+                out.put_pixel(ox, oy, image::Rgba([r, g, b, 255]));
+            }
+        }
+        Some(out)
+    }
+
+    const FORMATS: [Yuv; 12] = {
+        let mut all = [Yuv { matrix: Matrix::Bt601, full_range: false, pq: false }; 12];
+        let mut i = 0;
+        while i < 12 {
+            all[i].matrix = [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020][i / 4];
+            all[i].full_range = i % 2 == 1;
+            all[i].pq = i % 4 >= 2;
+            i += 1;
+        }
+        all
+    };
+
+    /// Compares pictures with every brightness (in quarters), every V and
+    /// one U each: halved, so each pixel is made from its own four samples.
+    fn compare_colours(yuv: Yuv, u: u8) {
+        const LUMAS: usize = 4 * 255 + 1;
+        let (w, h) = (LUMAS * 2, 512);
+        let mut data = vec![0; w * h * 3 / 2];
+        let (luma, chroma) = data.split_at_mut(w * h);
+        for (y, row) in luma.chunks_exact_mut(w).enumerate() {
+            for (x, l) in row.iter_mut().enumerate() {
+                // The four samples add up to `x / 2`.
+                *l = ((x / 2 + x % 2 + y % 2 * 2) / 4) as u8;
+            }
+        }
+        for (y, row) in chroma.chunks_exact_mut(w).enumerate() {
+            row.as_chunks_mut::<2>().0.fill([u, y as u8]);
+        }
+        let layout = Layout {
+            w: w as u32,
+            h: h as u32,
+            top: 0,
+            stride: w as isize,
+        };
+        let max = (LUMAS as u32, 256);
+        let old = by_pixel(&data, layout, w * h, yuv, max).unwrap();
+        assert_eq!(old.dimensions(), max);
+        assert!(picture_from_nv12(&data, layout, w * h, yuv, max, 1).unwrap() == old, "{yuv:?}, U {u}");
+    }
+
+    #[test]
+    fn nv12_colours_match_the_arithmetic() {
+        for (yuv, u) in FORMATS.into_iter().zip([0, 77, 128, 255].into_iter().cycle()) {
+            compare_colours(yuv, u);
+        }
+    }
+
+    /// The same for every U (800 million colours; 10 s of every core):
+    /// `cargo test --release every_nv12_colour -- --ignored`.
+    #[test]
+    #[ignore]
+    fn every_nv12_colour_matches_the_arithmetic() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                scope.spawn(|| {
+                    loop {
+                        let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(yuv) = FORMATS.get(n / 256) else {
+                            break;
+                        };
+                        compare_colours(*yuv, n as u8);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Every shape of frame, whole or cut short, and any number of threads.
+    #[test]
+    fn nv12_layouts_match_the_arithmetic() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let (mut whole, mut cut) = (0, 0);
+        for n in 0..3000 {
+            let (w, h) = (rng.u32(1..80), rng.u32(1..50));
+            let stride = rng.usize((w as usize).saturating_sub(2)..w as usize + 20);
+            let (top, gap) = (rng.usize(..30), rng.usize(..30));
+            let uv_top = top + h as usize * stride + gap;
+            let len = uv_top + h.div_ceil(2) as usize * stride + 2;
+            // Few enough colours to repeat, in some.
+            let shades = rng.u8(1..);
+            let mut data: Vec<u8> = (0..len).map(|_| rng.u8(..=shades)).collect();
+            if rng.bool() {
+                data.truncate(rng.usize(..=len));
+            }
+            let layout = Layout {
+                w,
+                h,
+                top,
+                stride: stride as isize,
+            };
+            let max = if rng.bool() { (w, h) } else { (rng.u32(1..90), rng.u32(1..60)) };
+            let yuv = FORMATS[n % FORMATS.len()];
+            let threads = rng.usize(0..6);
+            let old = by_pixel(&data, layout, uv_top, yuv, max);
+            let new = picture_from_nv12(&data, layout, uv_top, yuv, max, threads);
+            assert!(new == old, "{layout:?} {uv_top} {yuv:?} {max:?} {threads}, {} of {len} bytes", data.len());
+            *if old.is_some() { &mut whole } else { &mut cut } += 1;
+        }
+        assert!(whole > 1000 && cut > 1000, "{whole} whole, {cut} cut short");
+        // No picture, and rows that go backwards.
+        for (w, h, stride) in [(0, 4, 4), (4, 0, 4), (4, 4, -4)] {
+            let layout = Layout { w, h, top: 0, stride };
+            assert!(picture_from_nv12(&[0; 64], layout, 16, FORMATS[0], (9, 9), 2).is_none());
+        }
+    }
 
     #[test]
     fn maps_hdr10_to_sdr() {
@@ -319,7 +707,7 @@ mod tests {
                 top: 0,
                 stride: 2,
             };
-            let img = picture_from_nv12(&data, layout, 4, yuv, (10, 10)).unwrap();
+            let img = picture_from_nv12(&data, layout, 4, yuv, (10, 10), 1).unwrap();
             for px in img.pixels() {
                 for c in 0..3 {
                     assert!((px[c] as i32 - rgb[c]).abs() <= 2, "{:?} vs {rgb:?}", px.0);
@@ -394,6 +782,17 @@ mod tests {
             .unwrap();
             println!("  seek to 0.5 starts at {seeked:?}");
             assert!((seeked.unwrap() - 0.5).abs() < 0.04);
+
+            // Behind by half a second: only what's over by then is left out.
+            let mut caught_up = Vec::new();
+            play(&path, "", info, 0.0, (1600, 1000), &|t| t < 0.51, &mut |p| {
+                caught_up.push(p.time);
+                true
+            })
+            .unwrap();
+            println!("  behind: {} pictures", caught_up.len());
+            times.retain(|t| *t > 0.49);
+            assert!(caught_up.ends_with(&times), "{caught_up:?}");
 
             for (rate, channels, from) in [(48_000, 2, 0.0), (44_100, 1, 0.0), (48_000, 2, 0.5)] {
                 let mut samples = 0;

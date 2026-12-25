@@ -1091,6 +1091,8 @@ impl Upload {
             path_style: self.path_style,
             sign_payload: self.signed_payload,
             concurrency: self.parallel_parts,
+            patience: crate::upload::PATIENCE,
+            shared: None,
         }
     }
 

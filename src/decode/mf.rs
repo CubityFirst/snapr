@@ -4,6 +4,7 @@
 //! here; RGB32 through Media Foundation's converter is the fallback.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToUInt64};
@@ -17,6 +18,12 @@ use crate::mf::{Session, attributes};
 const TICKS: f64 = 10_000_000.0;
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+
+/// Pictures of fewer pixels than this aren't worth starting threads for.
+const SMALL: u32 = 640 * 480;
+
+/// How long to leave out late pictures for, before making one anyway.
+const MOST_LEFT_OUT: Duration = Duration::from_millis(100);
 
 type MfResult<T> = windows::core::Result<T>;
 
@@ -47,15 +54,27 @@ pub fn probe(path: &Path, _ffmpeg: &str) -> Option<Info> {
 
 pub fn pictures(
     path: &Path,
-    _ffmpeg: &str,
+    ffmpeg: &str,
     info: Info,
     from: f64,
     max: (u32, u32),
     each: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), String> {
+    play(path, ffmpeg, info, from, max, &|_| false, each)
+}
+
+pub fn play(
+    path: &Path,
+    _ffmpeg: &str,
+    info: Info,
+    from: f64,
+    max: (u32, u32),
+    late: &dyn Fn(f64) -> bool,
+    each: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), String> {
     let _session = Session::start()?;
     // SAFETY: as in `probe`.
-    unsafe { decode_pictures(path, info, from, max, each) }.map_err(|e| {
+    unsafe { decode_pictures(path, info, from, max, late, each) }.map_err(|e| {
         // The codec is known but not this variant of it, e.g. 4:4:4 VP9.
         if e.code() == MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_OUTPUT_MEDIATYPE {
             "Windows can't decode this kind of video".to_string()
@@ -79,6 +98,7 @@ unsafe fn decode_pictures(
     info: Info,
     from: f64,
     max: (u32, u32),
+    late: &dyn Fn(f64) -> bool,
     each: &mut dyn FnMut(Picture) -> bool,
 ) -> MfResult<()> {
     unsafe {
@@ -94,6 +114,12 @@ unsafe fn decode_pictures(
         // The seek lands on the key frame before `from`; the frames from
         // there are decoded but not shown.
         let first = from - 0.5 / info.fps;
+        // The first picture may be all that's wanted (a poster, or a seek
+        // while paused), and there's no hurry for it. The rest have to keep
+        // up with the clock.
+        let mut threads = 1;
+        let most = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let mut made = Instant::now();
         while let Some((time, sample, _)) = read(&reader, VIDEO)? {
             let Some(sample) = sample else {
                 continue;
@@ -101,6 +127,11 @@ unsafe fn decode_pictures(
             if time < first {
                 continue;
             }
+            let shown_for = sample.GetSampleDuration().unwrap_or(0) as f64 / TICKS;
+            if shown_for > 0.0 && made.elapsed() < MOST_LEFT_OUT && late(time + shown_for) {
+                continue;
+            }
+            made = Instant::now();
             let buffer = sample.ConvertToContiguousBuffer()?;
             let mut data = std::ptr::null_mut();
             let mut len = 0;
@@ -109,14 +140,16 @@ unsafe fn decode_pictures(
             // Read the layout per frame: it can change mid-stream, and the
             // padding depends on the buffer.
             let image = frames(&reader, data.len()).ok().and_then(|f| match f {
-                Frames::Nv12 { y, uv_top, yuv } => picture_from_nv12(data, y, uv_top, yuv, max),
+                Frames::Nv12 { y, uv_top, yuv } => picture_from_nv12(data, y, uv_top, yuv, max, threads),
                 Frames::Rgb32(layout) => picture_from(data, layout, [2, 1, 0], max),
             });
             buffer.Unlock()?;
             let image = image.ok_or_else(|| windows::core::Error::from(MF_E_INVALID_FORMAT))?;
+            let pixels = image.width() * image.height();
             if !each(Picture { time, image }) {
                 break;
             }
+            threads = if pixels < SMALL { 1 } else { most };
         }
         Ok(())
     }

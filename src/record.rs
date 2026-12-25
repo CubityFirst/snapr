@@ -5,9 +5,9 @@
 //! (see `audio`), mixed as it arrives.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ use crate::audio::{Capture, Chunk, Clock, Source};
 use crate::capture::Rect;
 use crate::cursor;
 use crate::encode::{self, Encoder, VideoFormat, mix::Mixer};
+use crate::file_check::{drive, in_turn};
+use crate::naming::{self, Naming};
 
 /// xcap's recorder threads never exit (stopping only pauses them), so each
 /// monitor's recorder is kept and reused rather than started again.
@@ -85,11 +87,100 @@ pub struct Recorded {
     pub warning: Option<String>,
 }
 
+/// Where to save a recording. The file's name is only picked once it starts,
+/// as that needs the folder, and a network drive that's gone takes 20
+/// seconds to say so.
+pub struct SaveAs {
+    pub naming: Naming,
+    pub context: naming::Context,
+    pub extension: &'static str,
+}
+
+/// The files of recordings being made, which may not be there yet.
+static TAKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A recording's file, which no other recording is given until this goes.
+struct Taken(PathBuf);
+
+impl Taken {
+    /// Picks the file and makes its folder.
+    fn pick(to: &SaveAs) -> Result<Self, String> {
+        let out = to.naming.path_where(&to.context, to.extension, |p| {
+            // Taken before looking for it: another recording may be about to
+            // make it, or have made it and let go of the name since.
+            let mut taken = TAKEN.lock().unwrap();
+            if taken.iter().any(|t| t == p) {
+                return None;
+            }
+            taken.push(p.to_owned());
+            // Not held while a slow drive answers.
+            drop(taken);
+            // Let go of if it's there, or if another name is picked.
+            let file = Self(p.to_owned());
+            (!file.exists()).then_some(file)
+        });
+        if let Some(dir) = out.parent() {
+            // Looked at too, as making a share that's gone "works" (there's
+            // no folder above it to make it in).
+            std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::metadata(dir))
+                .map_err(|e| format!("can't get to the save folder, {}: {e}", dir.display()))?;
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        TAKEN.lock().unwrap().retain(|t| *t != self.0);
+    }
+}
+
+impl std::ops::Deref for Taken {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Picks the recording's file on a thread, unless `recording` has been
+/// dropped by the time the drive has got to it.
+fn pick_file(to: SaveAs, recording: &Arc<AtomicU64>) -> Receiver<Result<Taken, String>> {
+    let (tx, picked) = mpsc::channel();
+    in_turn("recording folder", drive(&to.naming.dir), recording, move || {
+        let _ = tx.send(Taken::pick(&to));
+    });
+    picked
+}
+
+/// Waits for the recording's file to be picked, doing `meanwhile` now and
+/// then if that takes long. Stopped first, there's nothing recorded to save,
+/// and the drive may not answer for a while yet: an error, or `None` if it
+/// was to be thrown away regardless.
+fn wait_for_file(
+    picked: &Receiver<Result<Taken, String>>,
+    flags: &Flags,
+    mut meanwhile: impl FnMut(),
+) -> Result<Option<Taken>, String> {
+    loop {
+        match picked.recv_timeout(Duration::from_millis(30)) {
+            Ok(file) => return file.map(Some),
+            Err(RecvTimeoutError::Disconnected) => return Err("couldn't look at the save folder".into()),
+            Err(RecvTimeoutError::Timeout) if flags.abort.load(Ordering::Relaxed) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) if flags.stop.load(Ordering::Relaxed) => {
+                return Err("nothing was recorded, as the save folder hadn't answered when it was stopped".into());
+            }
+            Err(RecvTimeoutError::Timeout) => meanwhile(),
+        }
+    }
+}
+
 /// Called with the saved recording, `None` if it was aborted.
 pub type Done = Box<dyn FnOnce(Result<Option<Recorded>, String>) + Send>;
 
 impl Recording {
-    /// Starts recording `rect` (global physical pixels) to `out` at `fps`.
+    /// Starts recording `rect` (global physical pixels) at `fps`, saved as
+    /// `out` says.
     /// With `hdr`, a display in HDR mode is recorded in HDR10 (Windows, MP4,
     /// with a GPU encoder; otherwise in SDR). With `av1`, an MP4 is AV1
     /// rather than H.264 (Windows, with a GPU encoder; otherwise H.264).
@@ -109,18 +200,19 @@ impl Recording {
         show_cursor: bool,
         #[allow(unused_variables)] hdr: bool,
         #[allow(unused_variables)] av1: bool,
-        out: PathBuf,
+        out: SaveAs,
         done: Done,
     ) -> Result<Self, String> {
         let mut area = area_for(rect)?;
-        if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
-        }
+        // Until the file is picked only its kind is known.
+        let kind = PathBuf::from("recording").with_extension(out.extension);
+        // Dropped with the recording thread.
+        let recording = Arc::default();
+        let picked = pick_file(out, &recording);
         // HDR capture is of one display.
         #[cfg(windows)]
         let hdr_display = match area.pieces.as_slice() {
-            [piece] if hdr && !encode::is_webm(&out) => crate::hdr::displays()
+            [piece] if hdr && !encode::is_webm(&kind) => crate::hdr::displays()
                 .iter()
                 .any(|d| (d.rect.x, d.rect.y) == piece.origin)
                 .then_some((piece.origin, piece.region)),
@@ -169,7 +261,7 @@ impl Recording {
                 .collect();
             Sound {
                 chunks,
-                mixer: Mixer::new(&formats, encode::required_sample_rate(&out)),
+                mixer: Mixer::new(&formats, encode::required_sample_rate(&kind)),
             }
         });
         let format = VideoFormat {
@@ -185,6 +277,25 @@ impl Recording {
         let thread = thread::Builder::new()
             .name("record".into())
             .spawn(move || {
+                let _recording = recording;
+                let mut screen = screen;
+                let file = wait_for_file(&picked, &thread_flags, || {
+                    // The screen as it is once it starts, and no pile of
+                    // frames until then.
+                    if let Some(s) = &mut screen {
+                        let _ = s.update();
+                    }
+                });
+                let out = match file {
+                    Ok(Some(out)) => out,
+                    none => {
+                        if let Some(s) = screen {
+                            s.release();
+                        }
+                        drop(captures);
+                        return done(none.map(|_| None));
+                    }
+                };
                 // The encoder stays on this thread (Media Foundation is set
                 // up per thread).
                 let audio_format = sound.as_ref().map(|s| s.mixer.format());
@@ -278,7 +389,7 @@ impl Recording {
                 });
                 if thread_flags.abort.load(Ordering::Relaxed) {
                     drop(encoder);
-                    let _ = std::fs::remove_file(&out);
+                    let _ = std::fs::remove_file(&*out);
                     return done(Ok(None));
                 }
                 // The first frame went in once it's live.
@@ -289,7 +400,7 @@ impl Recording {
                 }
                 crate::thumbnail::save_poster(&out, &first_frame);
                 done(Ok(Some(Recorded {
-                    path: out,
+                    path: out.0.clone(),
                     first_frame,
                     warning,
                 })));
@@ -540,13 +651,17 @@ fn put_recorder(id: u32, recorder: Recorder, frames: Receiver<Frame>) {
 
 /// Where a recording's pictures come from.
 trait Frames {
-    /// Takes in the newest picture of the screen, if it changed.
-    fn update(&mut self) -> Result<(), String>;
+    /// The frames' width and height.
+    fn size(&self) -> (u32, u32);
+    /// Takes in the newest picture of the screen; `true` if it changed.
+    fn update(&mut self) -> Result<bool, String>;
     /// Lets go of what came in while paused.
     fn skip(&mut self);
     /// The frame to encode now, in the encoder's format, with the pointer
     /// drawn in at `cursor` (its top-left, relative to the region).
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8];
+    /// What `frame` last gave.
+    fn last(&self) -> &[u8];
     /// Stops capturing.
     fn release(self: Box<Self>) {}
 }
@@ -559,6 +674,8 @@ struct ScreenFrames {
     /// The screen as last captured, and what's sent: that plus the pointer.
     latest: Vec<u8>,
     out: Vec<u8>,
+    /// Whether the last frame sent was `out`, with the pointer drawn in.
+    pointer_in: bool,
 }
 
 /// One monitor's share of the picture.
@@ -673,6 +790,7 @@ impl ScreenFrames {
             size,
             out: first.clone(),
             latest: first,
+            pointer_in: false,
         }
     }
 
@@ -701,13 +819,19 @@ impl ScreenFrames {
 }
 
 impl Frames for ScreenFrames {
-    fn update(&mut self) -> Result<(), String> {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn update(&mut self) -> Result<bool, String> {
+        let mut changed = false;
         for part in &mut self.parts {
             match &mut part.feed {
                 Feed::Frames(_, frames) => {
                     if let Some(frame) = frames.try_iter().last() {
                         let frame_size = (frame.width, frame.height);
                         crop_into(&frame.raw, frame_size, part.region, &mut self.latest, self.size.0, part.at);
+                        changed = true;
                     }
                 }
                 #[cfg(windows)]
@@ -716,11 +840,12 @@ impl Frames for ScreenFrames {
                         let (w, h) = (part.region.w, part.region.h);
                         let whole = Rect { x: 0, y: 0, ..part.region };
                         crop_into(duplicator.picture(), (w, h), whole, &mut self.latest, self.size.0, part.at);
+                        changed = true;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn skip(&mut self) {
@@ -737,14 +862,16 @@ impl Frames for ScreenFrames {
     }
 
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8] {
-        match cursor {
-            Some((at, image)) => {
-                self.out.copy_from_slice(&self.latest);
-                cursor::blend(&mut self.out, self.size.0, self.size.1, image, at);
-                &self.out
-            }
-            None => &self.latest,
+        self.pointer_in = cursor.is_some();
+        if let Some((at, image)) = cursor {
+            self.out.copy_from_slice(&self.latest);
+            cursor::blend(&mut self.out, self.size.0, self.size.1, image, at);
         }
+        self.last()
+    }
+
+    fn last(&self) -> &[u8] {
+        if self.pointer_in { &self.out } else { &self.latest }
     }
 
     fn release(self: Box<Self>) {
@@ -756,13 +883,18 @@ impl Frames for ScreenFrames {
 #[cfg(windows)]
 struct HdrFrames {
     duplicator: crate::hdr::Duplicator,
+    size: (u32, u32),
     out: Vec<u8>,
 }
 
 #[cfg(windows)]
 impl Frames for HdrFrames {
-    fn update(&mut self) -> Result<(), String> {
-        self.duplicator.poll(0).map(drop)
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn update(&mut self) -> Result<bool, String> {
+        self.duplicator.poll(0)
     }
 
     fn skip(&mut self) {
@@ -771,6 +903,10 @@ impl Frames for HdrFrames {
 
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8] {
         self.duplicator.p010(cursor, &mut self.out);
+        &self.out
+    }
+
+    fn last(&self) -> &[u8] {
         &self.out
     }
 }
@@ -798,16 +934,67 @@ fn open_hdr(
     let encoder = encode::open_hdr(out, format, audio, info)?;
     let frames = HdrFrames {
         duplicator,
+        size: (region.w, region.h),
         out: Vec::new(),
     };
     Ok((Box::new(frames), encoder, first))
 }
 
+/// Whether frames the encoder was too slow for are still sent, late, or left
+/// out. Sending them keeps the frame rate constant, and is right after a slow
+/// moment or while repeating a frame is quick. But where it takes as long as a
+/// new one, it only puts the encoder further behind, so at most a tenth of the
+/// time goes on it. (FFmpeg gets them all regardless: it takes frames at a
+/// fixed rate.)
+struct CatchUp {
+    /// Seconds that may go on it now; below zero when it took longer.
+    spare: f64,
+    /// The least time sending a repeat, and a new picture, has taken.
+    quickest: [f64; 2],
+    /// How much longer than that it takes on average lately. Encoders queue
+    /// frames, so it's not the frame that filled the queue that waits.
+    wait: f64,
+}
+
+impl CatchUp {
+    /// The picture stands still for about this long at most.
+    const MOST: f64 = 0.1;
+
+    fn new() -> Self {
+        Self { spare: Self::MOST, quickest: [f64::MAX; 2], wait: 0.0 }
+    }
+
+    fn passed(&mut self, time: Duration) {
+        self.spare = (self.spare + time.as_secs_f64() / 10.0).min(Self::MOST);
+    }
+
+    /// A frame has been sent, a `new` picture or not, and a `late` one or the
+    /// first in a while.
+    fn sent(&mut self, new: bool, late: bool, took: Duration) {
+        let took = took.as_secs_f64();
+        let quickest = self.quickest[new as usize].min(took);
+        self.quickest[new as usize] = quickest;
+        self.wait += ((took - quickest).min(Self::MOST) - self.wait) / 16.0;
+        if late {
+            self.spare = (self.spare - quickest - self.wait).max(-Self::MOST);
+        }
+    }
+
+    /// Whether missed frames are left out, `spent` into sending them.
+    fn leaves_out(&self, spent: Duration) -> bool {
+        self.spare <= 0.0 || spent.as_secs_f64() > Self::MOST
+    }
+}
+
 /// Feeds the encoder one frame per tick until stopped, repeating the latest
 /// frame when the screen hasn't changed (DXGI only reports changes), and
-/// with it the sound that has arrived. Time spent paused is left out of the
+/// with it the sound that has arrived. A frame that's the same as the one
+/// before is only sent again, not drawn and converted again, so recording a
+/// still screen takes little work. Time spent paused is left out of the
 /// video. With `cursor_origin` (the region's global top-left corner), the
-/// mouse pointer is drawn in. Starts `clock` along with the video.
+/// mouse pointer is drawn in. Starts `clock` along with the video. Frames
+/// an encoder is too slow for are left out if it can do without (see
+/// `CatchUp`).
 fn pump(
     frames: &mut dyn Frames,
     fps: u32,
@@ -819,42 +1006,97 @@ fn pump(
 ) -> Result<(), String> {
     let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
     let mut cursors = cursor::Cursors::new();
-    // The pointer's image and where it goes, relative to the region.
+    let (width, height) = frames.size();
+    // The pointer's image and where it goes, relative to the region, while
+    // any of it is in there.
     let pointer = |cursors: &mut cursor::Cursors| -> Option<((i32, i32), cursor::Image)> {
         let origin = cursor_origin?;
         let (at, image) = cursors.current()?;
-        Some(((at.0 - origin.0, at.1 - origin.1), image.clone()))
+        let (x, y) = (at.0 - origin.0, at.1 - origin.1);
+        let inside = x < width as i32 && y < height as i32 && x + image.width as i32 > 0 && y + image.height as i32 > 0;
+        inside.then(|| ((x, y), image.clone()))
     };
     // Encoders take a moment to start, mostly on their first frame. Time
     // (the sound's too) starts once that's done, or the wait would be made
     // up for by repeating that frame: a freeze.
-    let p = pointer(&mut cursors);
-    encoder.video(frames.frame(p.as_ref().map(|(at, i)| (*at, i))))?;
+    // The pointer in the last frame sent.
+    let mut drawn = pointer(&mut cursors);
+    encoder.video(frames.frame(drawn.as_ref().map(|(at, i)| (*at, i))))?;
     let mut start = Instant::now();
     clock.lock().unwrap().start();
     flags.live.store(true, Ordering::Relaxed);
     let mut written: u64 = 1;
-    while !flags.stop.load(Ordering::Relaxed) {
-        if flags.pause.load(Ordering::Relaxed) {
+    // Whether the screen has changed since the last frame sent.
+    let mut changed = false;
+    let mut catch_up = CatchUp::new();
+    let mut round = Instant::now();
+    let due_by = |start: Instant| (start.elapsed().as_secs_f64() / interval.as_secs_f64()) as u64 + 1;
+    loop {
+        let stopping = flags.stop.load(Ordering::Relaxed);
+        let paused = flags.pause.load(Ordering::Relaxed);
+        if stopping {
+            // Stopped while behind, one more round takes the video to the
+            // end, with the screen as it was then. Not for an encoder that
+            // needs every frame: that could take as long again.
+            let behind = due_by(start) > written + 1;
+            if !behind || flags.abort.load(Ordering::Relaxed) || !encoder.skip(0) {
+                break;
+            }
+            // The sound ends here too, not once that's encoded.
+            clock.lock().unwrap().set_paused(true);
+        } else if paused {
             let paused_at = Instant::now();
             while flags.pause.load(Ordering::Relaxed) && !flags.stop.load(Ordering::Relaxed) {
                 frames.skip();
                 thread::sleep(Duration::from_millis(30));
             }
             start += paused_at.elapsed();
+            // `skip` may have taken in changes.
+            changed = true;
             continue;
         }
-        frames.update()?;
-        let p = pointer(&mut cursors);
-        let frame = frames.frame(p.as_ref().map(|(at, i)| (*at, i)));
+        // What's on the screen while paused stays out of the video.
+        let hold = stopping && paused;
+        if !hold {
+            changed |= frames.update()?;
+        }
         // Catch up if encoding fell behind, so the video keeps real time.
-        let due = (start.elapsed().as_secs_f64() / interval.as_secs_f64()) as u64 + 1;
+        let due = due_by(start);
+        catch_up.passed(round.elapsed());
+        round = Instant::now();
+        // Since the first frame, which would have been sent anyway.
+        let mut late: Option<Instant> = None;
         while written < due {
-            encoder.video(frame)?;
+            let missed = due - written - 1;
+            let spent = late.map_or(Duration::ZERO, |since| since.elapsed());
+            if missed > 0 && catch_up.leaves_out(spent) && encoder.skip(missed) {
+                // This one is the latest again.
+                if late.is_some() && !hold {
+                    changed |= frames.update()?;
+                }
+                written += missed;
+            }
+            let p = pointer(&mut cursors);
+            let new = !hold && (changed || p != drawn);
+            let began;
+            if new {
+                let frame = frames.frame(p.as_ref().map(|(at, i)| (*at, i)));
+                began = Instant::now();
+                encoder.video(frame)?;
+                (drawn, changed) = (p, false);
+            } else {
+                began = Instant::now();
+                encoder.repeat(frames.last())?;
+            }
+            catch_up.sent(new, late.is_some(), began.elapsed());
+            late.get_or_insert_with(Instant::now);
             written += 1;
         }
         if let Some(sound) = &mut sound {
             encoder.audio(&sound.mixed())?;
+        }
+        if stopping {
+            break;
         }
         let next = start + interval * written as u32;
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -913,9 +1155,171 @@ fn crop_into(src: &[u8], src_size: (u32, u32), region: Rect, out: &mut [u8], wid
     }
 }
 
+/// Saves a test's recording as `file`.
+#[cfg(test)]
+pub fn save_as(file: &Path) -> SaveAs {
+    SaveAs {
+        naming: Naming {
+            dir: file.parent().unwrap().into(),
+            subdir: "".parse().unwrap(),
+            name: file.file_stem().unwrap().to_str().unwrap().parse().unwrap(),
+        },
+        context: naming::Context::new(chrono::Local::now()),
+        extension: if encode::is_webm(file) { "webm" } else { "mp4" },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// However many are started at once, and whether or not their files are
+    /// there yet.
+    #[test]
+    fn recordings_never_share_a_file() {
+        let dir = folder("record-names");
+        let file = dir.join("same.mp4");
+        let picks: Vec<_> = (0..8)
+            .map(|_| {
+                let to = save_as(&file);
+                thread::spawn(move || Taken::pick(&to).unwrap())
+            })
+            .collect();
+        let taken: Vec<Taken> = picks.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(dir.is_dir());
+        let mut names: Vec<_> = taken.iter().map(|t| t.to_path_buf()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        // Once they're over, a name is only taken if its file is there.
+        std::fs::write(&file, "").unwrap();
+        drop(taken);
+        assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *dir.join("same-2.mp4"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *file);
+    }
+
+    /// Looking for a name asks about free ones it doesn't pick.
+    #[test]
+    fn only_the_picked_name_stays_taken() {
+        let dir = folder("record-many-names");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("same.mp4");
+        std::fs::write(&file, "").unwrap();
+        for n in 2..=100 {
+            std::fs::write(dir.join(format!("same-{n}.mp4")), "").unwrap();
+        }
+        let held = || {
+            let taken = TAKEN.lock().unwrap();
+            taken.iter().filter(|t| t.starts_with(&dir)).cloned().collect::<Vec<_>>()
+        };
+        let first = Taken::pick(&save_as(&file)).unwrap();
+        assert_eq!(*first, *dir.join("same-101.mp4"));
+        assert_eq!(held(), [first.to_path_buf()]);
+        let second = Taken::pick(&save_as(&file)).unwrap();
+        assert_eq!(*second, *dir.join("same-102.mp4"));
+        drop((first, second));
+        assert!(held().is_empty());
+    }
+
+    #[test]
+    fn says_so_when_the_save_folder_cant_be_reached() {
+        let dir = folder("record-no-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let recording = Arc::default();
+        let picked = pick_file(save_as(&dir.join("file/a.mp4")), &recording);
+        let e = wait_for_file(&picked, &Flags::default(), || {}).err().unwrap();
+        assert!(e.starts_with("can't get to the save folder, "), "{e}");
+    }
+
+    /// Stopping, or quitting, while a drive doesn't answer doesn't wait for
+    /// it, and what it says in the end is dropped, name and all.
+    #[test]
+    fn stops_while_the_folder_is_looked_for() {
+        let file_path = folder("record-stopped").join("stopped.mp4");
+        for abort in [false, true] {
+            let (answer, picked) = mpsc::channel();
+            let flags = Arc::new(Flags::default());
+            let (thread_flags, (tx, done)) = (flags.clone(), mpsc::channel());
+            let looks = Arc::new(AtomicU64::new(0));
+            let thread_looks = looks.clone();
+            let mut recording = Recording {
+                rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+                flags,
+                clock: Arc::default(),
+                thread: Some(thread::spawn(move || {
+                    let file = wait_for_file(&picked, &thread_flags, || {
+                        thread_looks.fetch_add(1, Ordering::Relaxed);
+                    });
+                    drop(picked); // before it says it's done
+                    tx.send(file.map(|f| f.is_some())).unwrap();
+                })),
+            };
+            // It's waiting, however long a busy computer took to start it.
+            let started = Instant::now();
+            while looks.load(Ordering::Relaxed) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(1));
+            }
+            let quit = Instant::now();
+            if abort {
+                recording.abort();
+            }
+            drop(recording); // waits for its thread, unless aborted
+            let file = done.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(quit.elapsed() < Duration::from_secs(5), "{:?}", quit.elapsed());
+            match file {
+                Err(e) => assert!(!abort && e.starts_with("nothing was recorded"), "{e}"),
+                Ok(picked) => assert!(abort && !picked),
+            }
+            assert!(answer.send(Taken::pick(&save_as(&file_path))).is_err());
+            assert!(!TAKEN.lock().unwrap().contains(&file_path));
+        }
+    }
+
+    /// How long starting a recording in `BENCH_FOLDER` holds up the window
+    /// for the file's name, and how long until it's known. `BENCH_HOLD=1`
+    /// picks it there and then, as snapr used to:
+    /// `cargo test recording_file_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn recording_file_timing() {
+        let dir = PathBuf::from(std::env::var("BENCH_FOLDER").expect("set BENCH_FOLDER"));
+        let start = Instant::now();
+        if std::env::var_os("BENCH_HOLD").is_some() {
+            let out = save_as(&dir.join("timing.mp4"));
+            let file = out.naming.path_with_extension(&out.context, out.extension);
+            let made = std::fs::create_dir_all(file.parent().unwrap());
+            return println!("record, held: {:.3?} ({made:?})", start.elapsed());
+        }
+        let recording = Arc::default();
+        let picked = pick_file(save_as(&dir.join("timing.mp4")), &recording);
+        let held = start.elapsed();
+        let file = wait_for_file(&picked, &Flags::default(), || {});
+        println!("record: held {held:.3?}, known after {:.3?} ({:?})", start.elapsed(), file.map(|f| f.is_some()));
+    }
+
+    /// A slow drive that does answer.
+    #[test]
+    fn waits_for_a_slow_folder() {
+        let file = folder("record-slow").join("slow.mp4");
+        let (answer, picked) = mpsc::channel();
+        let slow = file.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            answer.send(Taken::pick(&save_as(&slow))).unwrap();
+        });
+        let mut looks = 0;
+        let taken = wait_for_file(&picked, &Flags::default(), || looks += 1).unwrap().unwrap();
+        assert_eq!((&*taken, looks > 0), (&*file, true));
+    }
 
     /// Records 1.5 s of frames that change every 1/60 s through the
     /// platform's encoder, and checks the video doesn't start with repeats of
@@ -1013,6 +1417,245 @@ mod tests {
             shades.len() as f64 / fps as f64
         );
         assert!(repeats_at_start == 0, "the video starts frozen");
+    }
+
+    /// What reached a `Counting` encoder: each new frame's first byte, or
+    /// `None` for a repeat of the one before.
+    type Sent = Arc<Mutex<Vec<Option<u8>>>>;
+
+    struct Counting(Sent);
+
+    impl Encoder for Counting {
+        fn video(&mut self, frame: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(Some(frame[0]));
+            Ok(())
+        }
+        fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+            let mut sent = self.0.lock().unwrap();
+            let last = sent.iter().rev().find_map(|s| *s);
+            assert_eq!(last, Some(frame[0]), "a repeat is of the last frame sent");
+            sent.push(None);
+            Ok(())
+        }
+        fn audio(&mut self, _: &[f32]) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Only frames where the screen changed are converted; the rest repeat
+    /// the last one, and no change is missed, however it falls between
+    /// frames.
+    #[test]
+    fn still_frames_are_repeated() {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = std::sync::mpsc::channel();
+        let flags = Arc::new(Flags::default());
+        let sent = Sent::default();
+        let (pump_flags, pump_sent) = (flags.clone(), sent.clone());
+        let pumping = thread::spawn(move || {
+            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+            let clock = Mutex::new(Clock::default());
+            pump(&mut source, 200, None, &mut Counting(pump_sent), None, &pump_flags, &clock).unwrap();
+        });
+        // Waits for the frame sent to be `shade`, then for a repeat of it.
+        let settles_on = |shade: u8| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let seen = sent.lock().unwrap().clone();
+                if seen.iter().rev().find_map(|s| *s) == Some(shade) && seen.last() == Some(&None) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{shade} never came: {seen:?}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        settles_on(0);
+        for shade in 1..=5 {
+            tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap();
+            settles_on(shade);
+        }
+        flags.stop.store(true, Ordering::Relaxed);
+        pumping.join().unwrap();
+        let new: Vec<u8> = sent.lock().unwrap().iter().flatten().copied().collect();
+        assert_eq!(new, [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// How many frames are left out of ten seconds at 60 fps by an encoder
+    /// that takes `encode` ms for a frame, on top of `convert` ms for a new
+    /// picture, takes on up to `queue` frames ahead, and is held up for
+    /// `stall` ms once: `pump`'s loop with time made up.
+    fn left_out(convert: f64, encode: f64, queue: u32, stall: f64) -> u64 {
+        let ms = |t: f64| Duration::from_secs_f64(t / 1000.0);
+        let mut c = CatchUp::new();
+        let (mut now, mut round, mut written, mut out) = (0.0, 0.0, 1, 0);
+        // When the encoder is done with what it has.
+        let mut done = 0.0f64;
+        let mut stall = Some(stall);
+        while now < 10_000.0 {
+            let due = (now * 60.0 / 1000.0) as u64 + 1;
+            c.passed(ms(now - round));
+            round = now;
+            let mut late = None;
+            while written < due {
+                let missed = due - written - 1;
+                if missed > 0 && c.leaves_out(ms(late.map_or(0.0, |since| now - since))) {
+                    written += missed;
+                    out += missed;
+                }
+                let new = late.is_none();
+                let handed_over = now + if new { convert } else { 0.0 };
+                done = done.max(handed_over) + encode;
+                let after = handed_over.max(done - queue as f64 * encode);
+                c.sent(new, !new, ms(after - now));
+                now = after;
+                late.get_or_insert(now);
+                written += 1;
+            }
+            if now > 1_000.0 {
+                now += stall.take().unwrap_or(0.0);
+            }
+            now = now.max(written as f64 * 1000.0 / 60.0 + 0.01);
+        }
+        out
+    }
+
+    /// The frame rate is only given up when sending every frame is what puts
+    /// the encoder behind.
+    #[test]
+    fn leaves_frames_out_only_when_behind() {
+        for queue in [0, 8] {
+            // On time, and after a slow moment.
+            assert_eq!(left_out(2.0, 6.0, queue, 0.0), 0);
+            assert_eq!(left_out(2.0, 13.0, queue, 0.0), 0);
+            assert_eq!(left_out(2.0, 6.0, queue, 100.0), 0);
+            // New pictures are slow, but repeating them is quick.
+            assert_eq!(left_out(25.0, 2.0, queue, 0.0), 0);
+            // Held up for two seconds: not all of it is made up for, but it's
+            // back to every frame after that, slow pictures or not.
+            for (convert, encode) in [(2.0, 6.0), (25.0, 2.0)] {
+                let out = left_out(convert, encode, queue, 2000.0);
+                assert!((60..120).contains(&out), "{out}");
+            }
+            // Twice as slow as it should be: nearly every other frame.
+            let out = left_out(2.0, 33.0, queue, 0.0);
+            assert!((240..320).contains(&out), "{out}");
+        }
+    }
+
+    /// Takes `each` for a frame, new or repeated. Notes the time each new
+    /// picture is shown at, and counts the frames sent and left out.
+    struct Slow {
+        each: Duration,
+        skips: bool,
+        sent: Arc<Mutex<SlowSent>>,
+    }
+
+    #[derive(Default)]
+    struct SlowSent {
+        new: Vec<(u64, u8)>,
+        frames: u64,
+        left_out: u64,
+    }
+
+    impl Encoder for Slow {
+        fn video(&mut self, frame: &[u8]) -> Result<(), String> {
+            let mut sent = self.sent.lock().unwrap();
+            let at = sent.frames;
+            sent.new.push((at, frame[0]));
+            drop(sent);
+            self.repeat(frame)
+        }
+        fn repeat(&mut self, _: &[u8]) -> Result<(), String> {
+            thread::sleep(self.each);
+            self.sent.lock().unwrap().frames += 1;
+            Ok(())
+        }
+        fn skip(&mut self, frames: u64) -> bool {
+            if self.skips {
+                let mut sent = self.sent.lock().unwrap();
+                sent.frames += frames;
+                sent.left_out += frames;
+            }
+            self.skips
+        }
+        fn audio(&mut self, _: &[f32]) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Records at 50 fps with an encoder that takes two frames' time for
+    /// each, until `until` is done with it, which is given a way to change the
+    /// screen. Gives what was sent and how many seconds the sound's clock had
+    /// run.
+    fn record_slowly(skips: bool, until: impl FnOnce(&Flags, &Mutex<Clock>, &dyn Fn(u8))) -> (SlowSent, f64) {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = std::sync::mpsc::channel();
+        let (flags, clock) = (Arc::new(Flags::default()), Arc::new(Mutex::new(Clock::default())));
+        let sent = Arc::<Mutex<SlowSent>>::default();
+        let mut encoder = Slow { each: Duration::from_millis(40), skips, sent: sent.clone() };
+        let (pump_flags, pump_clock) = (flags.clone(), clock.clone());
+        let pumping = thread::spawn(move || {
+            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+            pump(&mut source, 50, None, &mut encoder, None, &pump_flags, &pump_clock).unwrap();
+        });
+        while !flags.live.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        until(&flags, &clock, &|shade| tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap());
+        flags.stop.store(true, Ordering::Relaxed);
+        pumping.join().unwrap();
+        let ran = clock.lock().unwrap().elapsed().as_secs_f64();
+        (std::mem::take(&mut *sent.lock().unwrap()), ran)
+    }
+
+    /// Shows shades 1 to 40, 15 ms apart.
+    fn keep_changing(show: &dyn Fn(u8)) {
+        for shade in 1..=40 {
+            show(shade);
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// With an encoder that can't keep up, the video is still as long as the
+    /// sound, keeps moving, and ends with the screen as it was at the end.
+    #[test]
+    fn a_slow_encoder_keeps_real_time() {
+        let (sent, ran) = record_slowly(true, |_, _, show| keep_changing(show));
+        assert!(sent.new.is_sorted_by(|a, b| a.0 < b.0 && a.1 < b.1), "{:?}", sent.new);
+        assert_eq!(sent.new.last().unwrap().1, 40);
+        assert!(sent.new.len() >= 5 && sent.left_out > 0, "{:?}", sent.new);
+        let length = sent.frames as f64 / 50.0;
+        assert!((length - ran).abs() < 0.1, "{length} s of video, {ran} s of sound");
+        // One that needs every frame gets them, late.
+        let (sent, _) = record_slowly(false, |_, _, _| thread::sleep(Duration::from_millis(300)));
+        assert!(sent.left_out == 0 && sent.frames >= 5, "{} frames", sent.frames);
+    }
+
+    /// Stopped while paused, when behind: the video reaches the pause, but
+    /// doesn't show what was on the screen during it.
+    #[test]
+    fn a_pause_stays_out_of_a_slow_recording() {
+        let (sent, ran) = record_slowly(true, |flags, clock, show| {
+            keep_changing(show);
+            flags.pause.store(true, Ordering::Relaxed);
+            clock.lock().unwrap().set_paused(true);
+            // Longer than the frame it's on takes.
+            thread::sleep(Duration::from_millis(300));
+            show(99);
+            thread::sleep(Duration::from_millis(100));
+        });
+        assert!(sent.new.iter().all(|&(_, shade)| shade <= 40), "{:?}", sent.new);
+        let length = sent.frames as f64 / 50.0;
+        // It notices the pause once it's done with a frame.
+        assert!(length > ran - 0.05 && length < ran + 0.3, "{length} s of video, {ran} s of sound");
     }
 
     /// An encoder whose `finish` succeeds or fails as told.
@@ -1139,7 +1782,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1198,7 +1841,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1252,7 +1895,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1302,7 +1945,7 @@ mod webm_live {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1364,7 +2007,7 @@ mod hdr_live {
             true,
             true,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1412,7 +2055,7 @@ mod cursor_live {
             true,
             false,
             false,
-            out,
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),

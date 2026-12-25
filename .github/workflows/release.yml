@@ -28,14 +28,13 @@ permissions:
   contents: write
 
 jobs:
-  # The tests and clippy on every platform. Nothing is built or published
-  # until they pass.
+  # The tests and clippy on every platform. The builds run alongside them, but
+  # nothing is published until these pass too.
   ci:
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.asset }}
-    needs: ci
     strategy:
       fail-fast: false
       matrix:
@@ -77,9 +76,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Dependencies compiled on main by release-cache.yml. A tag can read
+      # main's caches but not another tag's, so it saves none of its own.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -161,7 +163,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [ci, build]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:

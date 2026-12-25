@@ -2,7 +2,7 @@
 //! the form state they share with the Destinations tab.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use egui::{Color32, RichText, TextEdit};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
+use crate::file_check::{Checker, File};
 use crate::naming::{CATEGORIES, Context};
 use crate::output;
 use crate::secrets;
@@ -68,6 +69,14 @@ enum WindowKey {
 /// doesn't save (and re-register hotkeys) on every keystroke.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
 
+/// How long a new redaction image isn't looked for, so typing its path
+/// doesn't ask the network for every drive it could be the start of.
+const TYPING_DELAY: Duration = Duration::from_millis(250);
+
+/// How long saving a new redaction image waits to hear whether it's there.
+/// A drive that takes longer may never say, so it's saved regardless.
+const IMAGE_WAIT: Duration = Duration::from_secs(3);
+
 pub const ERROR: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x34, 0xc7, 0x59);
 
@@ -118,6 +127,7 @@ pub struct Form {
     /// The last FFmpeg check: the path and format checked, and the outcome
     /// once it's in.
     ffmpeg_check: Option<FfmpegCheck>,
+    redact_check: ImageCheck,
     /// Put the upload secret keys in exported settings.
     export_secrets: bool,
     /// How the last export or import went. `true` = error.
@@ -131,6 +141,74 @@ struct FfmpegCheck {
     program: String,
     webm: bool,
     result: Arc<Mutex<Option<Result<String, String>>>>,
+}
+
+/// Whether the redaction image is there, asked in the background: its drive
+/// may take 20 seconds to answer.
+struct ImageCheck {
+    checker: Checker,
+    /// The path as last seen in the form, and when it was changed there.
+    path: String,
+    changed: Option<Instant>,
+    /// It may have changed: look for it (again).
+    stale: bool,
+    /// Being looked for.
+    looking: bool,
+    /// What was last found there.
+    found: Option<File>,
+}
+
+impl ImageCheck {
+    fn new(path: &str) -> Self {
+        Self {
+            // The form asks for repaints itself while it waits.
+            checker: Checker::new(Arc::new(|| {})),
+            path: path.trim().into(),
+            changed: None,
+            stale: true,
+            looking: false,
+            found: None,
+        }
+    }
+
+    /// What was last found at `path`, if it's known yet.
+    fn of(&self, path: &str) -> Option<File> {
+        self.found.filter(|_| self.path == path.trim())
+    }
+
+    /// Looks for `path` if it's new or may have changed, and takes in what
+    /// was found. Call every frame.
+    fn update(&mut self, path: &str, ctx: &egui::Context) {
+        let path = path.trim();
+        for (p, file) in self.checker.results() {
+            if p == Path::new(&self.path) {
+                self.found = Some(file);
+                self.looking = false;
+            }
+        }
+        if self.path != path {
+            (self.path, self.changed) = (path.into(), Some(Instant::now()));
+            (self.stale, self.looking, self.found) = (true, false, None);
+            if !path.is_empty() {
+                ctx.request_repaint_after(TYPING_DELAY);
+            }
+            return;
+        }
+        if path.is_empty() {
+            return;
+        }
+        if self.stale && !self.looking {
+            let wait = self.changed.map_or(Duration::ZERO, |t| TYPING_DELAY.saturating_sub(t.elapsed()));
+            if !wait.is_zero() {
+                return ctx.request_repaint_after(wait);
+            }
+            self.checker.check(std::iter::once(PathBuf::from(path)));
+            (self.stale, self.looking) = (false, true);
+        }
+        if self.looking {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Form {
@@ -159,11 +237,17 @@ impl Form {
             seen: (settings.clone(), HashMap::new(), Instant::now()),
             submitted: None,
             ffmpeg_check: None,
+            redact_check: ImageCheck::new(&settings.redact_image),
             export_secrets: false,
             transfer_note: None,
             run_setup: false,
             about: Default::default(),
         }
+    }
+
+    /// The window's being used again: files may have changed meanwhile.
+    pub fn refresh(&mut self) {
+        self.redact_check.stale = true;
     }
 
     /// Called after the app applied a save.
@@ -199,8 +283,8 @@ impl Form {
         if let Err(e) = self.draft.ffmpeg.extra_args() {
             return Some(format!("FFmpeg arguments: {e}"));
         }
-        let redact = self.draft.redact_image.trim();
-        if !redact.is_empty() && !std::path::Path::new(redact).is_file() {
+        // Not while there's no telling, as its drive may never answer.
+        if self.redact_check.of(&self.draft.redact_image) == Some(File::Gone) {
             return Some("Redaction image: no such file".into());
         }
         for u in self.draft.uploads.iter().filter(|u| u.enabled) {
@@ -243,6 +327,7 @@ impl Form {
     /// Saves the form once it's valid and hasn't changed for a moment. Call
     /// every frame, whichever page is showing.
     pub fn autosave(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        self.redact_check.update(&self.draft.redact_image, ctx);
         let now = Instant::now();
         if self.seen.0 != self.draft || self.seen.1 != self.secrets {
             self.seen = (self.draft.clone(), self.secrets.clone(), now);
@@ -250,7 +335,15 @@ impl Form {
         let Some(save) = self.unsaved() else {
             return;
         };
-        let wait = AUTOSAVE_DELAY.saturating_sub(now - self.seen.2);
+        let mut wait = AUTOSAVE_DELAY.saturating_sub(now - self.seen.2);
+        let image = &self.draft.redact_image;
+        if *image != self.saved.redact_image
+            && !image.trim().is_empty()
+            && self.redact_check.of(image).is_none()
+            && let Some(changed) = self.redact_check.changed
+        {
+            wait = wait.max(IMAGE_WAIT.saturating_sub(changed.elapsed()));
+        }
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
@@ -531,7 +624,12 @@ impl Form {
             });
 
             group(ui, "Redaction", |ui| {
-                row(ui, "redact-image", "Image", Some("The image redaction tool (I) covers areas with this picture"), false, |ui| {
+                let note = match self.redact_check.of(&self.draft.redact_image) {
+                    Some(File::Gone) => "There's no such file, so the image redaction tool (I) covers areas with black boxes",
+                    Some(File::Unreachable) => "It can't be reached: is its drive connected? The image redaction tool (I) may cover areas with black boxes",
+                    _ => "The image redaction tool (I) covers areas with this picture",
+                };
+                row(ui, "redact-image", "Image", Some(note), false, |ui| {
                     ui.add(
                         TextEdit::singleline(&mut self.draft.redact_image).margin(theme::FIELD_MARGIN)
                             .hint_text("None (black boxes)")
@@ -1827,6 +1925,7 @@ fn tray_icon_choice(ui: &mut egui::Ui, picked: &mut TrayIconStyle, style: TrayIc
 mod tests {
     use super::Form;
     use crate::settings::{Settings, ToolAction, ToolHotkey};
+    use std::time::{Duration, Instant};
     use winit::event::ElementState;
     use winit::keyboard::{KeyCode, ModifiersState};
 
@@ -1876,6 +1975,120 @@ mod tests {
         form.draft.record_hotkey = "Alt + Shift + KeyV".into();
         form.draft.tool_hotkeys[0].hotkey = "Ctrl + KeyQ".into();
         assert_eq!(form.problem(), None);
+    }
+
+    /// Runs the form's frames until `done`.
+    fn frames_until(form: &mut Form, actions: &mut Vec<super::Action>, done: impl Fn(&Form, &[super::Action]) -> bool) {
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        while !done(form, actions) {
+            assert!(start.elapsed().as_secs() < 20, "still not done");
+            form.autosave(&ctx, actions);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_missing_redaction_image_isnt_saved_and_one_that_may_be_there_is() {
+        const MISSING: Option<&str> = Some("Redaction image: no such file");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/redact-setting");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (there, missing) = (dir.join("there.png"), dir.join("missing.png"));
+        std::fs::write(&there, "").unwrap();
+        let _ = std::fs::remove_file(&missing);
+        let mut form = Form::new(&Settings::default());
+        let mut actions = Vec::new();
+
+        form.draft.redact_image = missing.display().to_string();
+        assert_eq!(form.problem(), None, "not known yet");
+        frames_until(&mut form, &mut actions, |f, _| f.problem().is_some());
+        assert_eq!(form.not_saved().as_deref(), MISSING);
+        assert!(form.flush().is_none() && actions.is_empty());
+        // It turns up, and the window's used again.
+        std::fs::write(&missing, "").unwrap();
+        form.refresh();
+        frames_until(&mut form, &mut actions, |_, a| !a.is_empty());
+        std::fs::remove_file(&missing).unwrap();
+        form.saved(&form.draft.clone());
+
+        // Changed while that's looked for again: what's found of the old one
+        // says nothing about the new one.
+        form.refresh();
+        form.autosave(&egui::Context::default(), &mut Vec::new());
+        form.draft.redact_image = format!(" {} ", there.display());
+        actions.clear();
+        frames_until(&mut form, &mut actions, |f, a| {
+            assert_eq!(f.problem(), None);
+            !a.is_empty()
+        });
+    }
+
+    /// With its drive not answering, or saying it can't be reached, the
+    /// settings are still saved, and nobody's told there's no such file.
+    #[test]
+    fn a_dead_drive_doesnt_stop_settings_being_saved() {
+        let ctx = egui::Context::default();
+        let mut form = Form::new(&Settings::default());
+        let mut actions = Vec::new();
+        form.draft.redact_image = "dead/cover.png".into();
+        form.autosave(&ctx, &mut actions);
+        // As if it had been asked for a while.
+        (form.redact_check.stale, form.redact_check.looking) = (false, true);
+        form.redact_check.changed = Some(Instant::now() - Duration::from_secs(1));
+        form.seen.2 = Instant::now() - Duration::from_secs(1);
+        form.autosave(&ctx, &mut actions);
+        assert!(actions.is_empty(), "waits a little to hear");
+        form.redact_check.changed = Some(Instant::now() - super::IMAGE_WAIT);
+        form.autosave(&ctx, &mut actions);
+        assert!(matches!(&actions[..], [super::Action::Save(s, _)] if s.redact_image == "dead/cover.png"));
+        form.saved(&form.draft.clone());
+
+        // Closing the window doesn't wait at all, for this or another edit.
+        form.draft.redact_image = "dead/other.png".into();
+        assert!(form.flush().is_some());
+        form.saved(&form.draft.clone());
+        form.autosave(&ctx, &mut Vec::new());
+        form.redact_check.found = Some(super::File::Unreachable);
+        form.draft.play_sounds ^= true;
+        assert_eq!(form.problem(), None);
+        assert!(form.flush().is_some());
+    }
+
+    /// How long the window is held up by each of `BENCH_SECS` seconds of
+    /// the Capture tab's frames, with `BENCH_IMAGE` as the redaction image:
+    /// `cargo test redact_setting_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn redact_setting_timing() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let secs = Duration::from_secs_f32(var("BENCH_SECS").parse().unwrap());
+        let mut form = Form::new(&Settings { redact_image: var("BENCH_IMAGE"), ..Settings::default() });
+        form.draft.play_sounds ^= true; // something to save
+        let ctx = egui::Context::default();
+        let (start, mut frames, mut actions) = (Instant::now(), Vec::new(), Vec::new());
+        let mut saved = None;
+        while start.elapsed() < secs {
+            let t = Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, 660.0))),
+                ..Default::default()
+            };
+            let show = |ui: &mut egui::Ui| {
+                egui::CentralPanel::default().show(ui, |ui| form.capture_ui(ui, &mut actions));
+                form.autosave(ui.ctx(), &mut actions);
+            };
+            ctx.run_ui(input, show).textures_delta.clear();
+            frames.push(t.elapsed());
+            if saved.is_none() && !actions.is_empty() {
+                saved = Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(t.elapsed()));
+        }
+        frames.sort();
+        println!(
+            "settings: {} frames, median {:.3?}, slowest {:.3?}; saved after {saved:.2?}",
+            frames.len(), frames[frames.len() / 2], frames[frames.len() - 1],
+        );
     }
 
     #[test]

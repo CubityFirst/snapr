@@ -273,6 +273,9 @@ pub fn uninstall() -> i32 {
         }
     }
     unregister();
+    // Copies of screenshots, so they go even if the settings stay; snapr
+    // makes them again.
+    crate::thumbnail_cache::forget_all();
     if wipe {
         delete_settings();
         // Only with the settings: they remember it's been added, so snapr

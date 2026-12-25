@@ -2,6 +2,10 @@
 //! FFmpeg's `-movflags +faststart`, so playback can start before the whole
 //! file has downloaded. The index's chunk offsets (`stco`/`co64`) are moved
 //! along with the data they point at.
+//!
+//! That copies the whole file, which takes seconds for a long recording, so
+//! recordings leave room at the start for the index (`start`), and big ones
+//! get it copied in there. Small ones are still copied, without the room.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -16,11 +20,94 @@ struct Mp4Box {
     len: u64,
 }
 
-/// Rewrites `path` with the index first. Files that already have it first
-/// (or have no media data) are left as they are.
+/// Where the rest of a recording begins after `start`. The index takes about
+/// 630 bytes a second (30 fps with sound), so this lasts for 1.8 hours.
+pub const ROOM: u64 = 4 << 20;
+
+/// From this size on, `ROOM` is worth wasting (at most 1/16 of the file).
+const FILL_FROM: u64 = 16 * ROOM;
+
+const FTYP: [u8; 24] = *b"\0\0\0\x18ftypmp42\0\0\0\0mp41isom";
+
+/// What a recording starts with: a file type (what Media Foundation writes)
+/// and the header of a `free` box, which players skip, up to `ROOM`.
+pub fn start() -> Vec<u8> {
+    [&FTYP[..], &free_header(ROOM - FTYP.len() as u64)].concat()
+}
+
+fn free_header(len: u64) -> [u8; 8] {
+    let mut header = *b"\0\0\0\0free";
+    header[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    header
+}
+
+/// How many of `boxes` are only there to leave room (see `start`).
+fn room_boxes(boxes: &[Mp4Box]) -> usize {
+    match boxes {
+        [ftyp, free, ..] if &ftyp.kind == b"ftyp" && &free.kind == b"free" && free.start + free.len == ROOM => 2,
+        _ => 0,
+    }
+}
+
+/// Puts the index of `path` first. Files that already have it first (or
+/// have no media data) are left as they are, and those it fails on still
+/// play.
 pub fn apply(path: &Path) -> io::Result<()> {
-    let mut file = File::open(path)?;
+    if std::fs::metadata(path)?.len() >= FILL_FROM {
+        // Fails if the index is too big for the room.
+        fill(path).or_else(|_| rewrite(path))
+    } else {
+        // Without the disk space for another copy, better a bigger file.
+        rewrite(path).or_else(|e| fill(path).map_err(|_| e))
+    }
+}
+
+/// Copies the index into the room at the start of `path`. The media data
+/// stays where it is, so its offsets do too.
+fn fill(path: &Path) -> io::Result<()> {
+    let mut file = File::options().read(true).write(true).open(path)?;
     let boxes = top_level(&mut file)?;
+    let (ftyp, moov) = match &boxes[room_boxes(&boxes)..] {
+        [ftyp, .., mdat, moov]
+            if ftyp.start == ROOM && &ftyp.kind == b"ftyp" && &mdat.kind == b"mdat" && &moov.kind == b"moov" =>
+        {
+            (ftyp, moov)
+        }
+        _ => return Err(invalid("no room for the index")),
+    };
+    let mut first = Vec::new();
+    for b in [ftyp, moov] {
+        file.seek(SeekFrom::Start(b.start))?;
+        if (&mut file).take(b.len).read_to_end(&mut first)? as u64 != b.len {
+            return Err(invalid("the file ended early"));
+        }
+    }
+    // A new `free` box takes the rest, with the file type that's now first.
+    let end = ftyp.start + ftyp.len;
+    if first.len() as u64 + 8 > ROOM {
+        return Err(invalid("the index is too big for the room"));
+    }
+    first.extend(free_header(end - first.len() as u64));
+
+    // The file plays at every step, should snapr or the PC stop halfway:
+    // all but the first sector goes into the old `free` box, unseen, then
+    // the first sector (which a disk writes whole) makes it the index, and
+    // only then does the index at the end go.
+    let (sector, rest) = first.split_at(first.len().min(512));
+    file.seek(SeekFrom::Start(sector.len() as u64))?;
+    file.write_all(rest)?;
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(sector)?;
+    file.sync_all()?;
+    file.set_len(moov.start)
+}
+
+/// Copies `path` with the index first, and without room for it.
+fn rewrite(path: &Path) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut boxes = top_level(&mut file)?;
+    let room = boxes.drain(..room_boxes(&boxes)).map(|b| b.len).sum::<u64>();
     let find = |kind: &[u8; 4]| boxes.iter().position(|b| &b.kind == kind);
     let moov_at = find(b"moov").ok_or_else(|| invalid("no index"))?;
     let Some(mdat_at) = find(b"mdat") else {
@@ -34,13 +121,13 @@ pub fn apply(path: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(moov.start))?;
     file.read_exact(&mut index)?;
     // Everything from the media data up to the index moves back by the
-    // index's size.
+    // index's size, less the room that goes.
     let moved = boxes[mdat_at].start..moov.start;
     shift_offsets(&mut index, &|offset| {
         if !moved.contains(&offset) {
             return Some(offset);
         }
-        offset.checked_add(moov.len)
+        (offset - room).checked_add(moov.len)
     })?;
 
     let temp = path.with_extension("faststart.tmp");
@@ -216,6 +303,118 @@ mod tests {
         // The offsets point at the same data as before.
         assert_eq!(&out[moved as usize..moved as usize + 4], b"AAAA");
         assert_eq!(&out[moved as usize + 8..moved as usize + 12], b"CCCC");
+    }
+
+    /// What Media Foundation leaves, after `room` bytes: the index last,
+    /// with `more` bytes in it.
+    fn recording(room: &[u8], more: usize) -> Vec<u8> {
+        let mut file = room.to_vec();
+        file.extend(mp4_box(b"ftyp", b"mp42\0\0\0\0"));
+        file.extend(mp4_box(b"uuid", b"made by"));
+        let data_at = file.len() as u32 + 8;
+        file.extend(mp4_box(b"mdat", b"AAAABBBBCCCC"));
+        let tracks = index([data_at, data_at + 4], data_at as u64 + 8);
+        file.extend(mp4_box(b"moov", &[&tracks[8..], &mp4_box(b"udta", &vec![7; more])].concat()));
+        file
+    }
+
+    /// The room as a recording has it.
+    fn room() -> Vec<u8> {
+        let mut room = start();
+        room.resize(ROOM as usize, 0);
+        room
+    }
+
+    /// Writes `file` to a file of its own (told apart by `name`), hands it
+    /// to `f`, and returns what `f` did and what the file is then.
+    fn on_disk(name: &str, file: &[u8], f: impl Fn(&Path) -> io::Result<()>) -> (io::Result<()>, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("snapr-faststart-{name}-{}.mp4", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let result = f(&path);
+        let out = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (result, out)
+    }
+
+    /// Reads `file` as a player does: the order of its boxes, and what the
+    /// first index's offsets point at.
+    fn play(file: &[u8]) -> (String, Vec<[u8; 4]>) {
+        let (mut kinds, mut data, mut at) = (Vec::new(), None, 0);
+        while at < file.len() {
+            let (len, _) = box_size(&file[at..]).unwrap();
+            let kind = &file[at + 4..at + 8];
+            kinds.push(String::from_utf8(kind.to_vec()).unwrap());
+            if kind == b"moov" && data.is_none() {
+                let found = std::cell::RefCell::new(Vec::new());
+                shift_offsets(&mut file[at..at + len as usize].to_vec(), &|o| {
+                    found.borrow_mut().push(file[o as usize..o as usize + 4].try_into().unwrap());
+                    Some(o)
+                })
+                .unwrap();
+                data = Some(found.into_inner());
+            }
+            at += len as usize;
+        }
+        (kinds.join(" "), data.unwrap())
+    }
+
+    const DATA: [[u8; 4]; 3] = [*b"AAAA", *b"BBBB", *b"CCCC"];
+
+    #[test]
+    fn a_small_recording_comes_out_without_the_room() {
+        let (_, expected) = on_disk("roomless", &recording(&[], 9), apply);
+        let (result, out) = on_disk("small", &recording(&room(), 9), apply);
+        result.unwrap();
+        assert!(out == expected);
+        assert_eq!(play(&out), ("ftyp uuid moov mdat".into(), DATA.into()));
+    }
+
+    #[test]
+    fn the_index_goes_into_the_room() {
+        // Within the first sector, bigger, and as big as fits: the room,
+        // less the file type, the index's tracks and two headers.
+        let tracks = index([0, 0], 0).len();
+        for more in [0, 5000, ROOM as usize - 16 - tracks - 16] {
+            let before = recording(&room(), more);
+            assert_eq!(play(&before), ("ftyp free ftyp uuid mdat moov".into(), DATA.into()));
+            let (result, after) = on_disk("fill", &before, fill);
+            result.unwrap();
+            assert_eq!(play(&after), ("ftyp moov free uuid mdat".into(), DATA.into()), "{more} more");
+
+            // It plays if it stops before the first sector is written, and
+            // before the old index goes. Nothing after the room changes.
+            assert!(after[ROOM as usize..] == before[ROOM as usize..after.len()]);
+            let mut stopped = before.clone();
+            stopped[512..after.len()].copy_from_slice(&after[512..]);
+            assert_eq!(play(&stopped), play(&before));
+            stopped[..512].copy_from_slice(&after[..512]);
+            assert_eq!(play(&stopped), ("ftyp moov free uuid mdat moov".into(), DATA.into()));
+        }
+    }
+
+    #[test]
+    fn an_index_too_big_for_the_room_leaves_the_file_to_be_rewritten() {
+        // A byte more than fits.
+        let before = recording(&room(), ROOM as usize - 16 - index([0, 0], 0).len() - 15);
+        let (result, out) = on_disk("too-big", &before, fill);
+        assert!(result.is_err() && out == before);
+        let (result, out) = on_disk("too-big", &before, apply);
+        result.unwrap();
+        assert_eq!(play(&out), ("ftyp uuid moov mdat".into(), DATA.into()));
+    }
+
+    #[test]
+    fn fills_the_room_when_there_is_no_space_for_a_copy() {
+        let (result, out) = on_disk("no-space", &recording(&room(), 9), |path| {
+            // In the way of the copy.
+            let copy = path.with_extension("faststart.tmp");
+            std::fs::create_dir(&copy).unwrap();
+            let result = apply(path);
+            std::fs::remove_dir(&copy).unwrap();
+            result
+        });
+        result.unwrap();
+        assert_eq!(play(&out), ("ftyp moov free uuid mdat".into(), DATA.into()));
     }
 
     #[test]

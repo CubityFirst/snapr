@@ -96,17 +96,21 @@ fn extract_frame(video: &Path, out: &Path, ffmpeg: &str) -> Option<()> {
 /// original size.
 pub fn to_egui(img: DynamicImage, max: (u32, u32)) -> (egui::ColorImage, [u32; 2]) {
     let full = [img.width(), img.height()];
-    let img = if img.width() > max.0 || img.height() > max.1 {
-        img.thumbnail(max.0, max.1)
+    (rgba_to_egui(&shrink(&img, max)), full)
+}
+
+/// `img`, shrunk to fit `max` if it's larger.
+pub fn shrink(img: &DynamicImage, max: (u32, u32)) -> RgbaImage {
+    if img.width() > max.0 || img.height() > max.1 {
+        img.thumbnail(max.0, max.1).into_rgba8()
     } else {
-        img
-    };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    (
-        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-        full,
-    )
+        img.to_rgba8()
+    }
+}
+
+pub fn rgba_to_egui(img: &RgbaImage) -> egui::ColorImage {
+    let size = [img.width() as usize, img.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
 }
 
 /// The file icon's colours in each theme: the page, its edge, the folded

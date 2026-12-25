@@ -1,0 +1,69 @@
+# Compiles snapr's dependencies as the Release workflow does and caches them
+# on main, where release tags can read them, so a release only has snapr
+# itself left to compile. Does nothing more when the cache is up to date.
+#
+# The targets, the Linux packages and the cache's key must match
+# release.yml's.
+
+name: Release cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - .github/workflows/release-cache.yml
+  # GitHub drops caches after 7 days unused, and a new Rust (out on
+  # Thursdays) needs new ones.
+  schedule:
+    - cron: "43 5 * * 1,5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache:
+    name: Cache ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          shared-key: release-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libasound2-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libgbm-dev libdrm-dev libegl-dev libwayland-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libdbus-1-dev
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo build --release --locked --target ${{ matrix.target }}

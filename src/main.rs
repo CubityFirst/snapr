@@ -25,6 +25,7 @@ mod encode;
 #[cfg(windows)]
 mod explorer_menu;
 mod failmark;
+mod file_check;
 mod focus;
 mod fonts;
 mod gallery;
@@ -36,6 +37,7 @@ mod hotkey;
 mod icons;
 #[cfg(windows)]
 mod install;
+mod interrupt;
 mod keys;
 mod locale;
 #[cfg(target_os = "macos")]
@@ -61,6 +63,7 @@ mod qr;
 mod record;
 mod record_ui;
 mod recording_lock;
+mod redact_picture;
 mod remembered;
 mod secrets;
 mod session;
@@ -70,11 +73,14 @@ mod settings_ui;
 mod setup;
 #[cfg(windows)]
 mod shortcut;
+mod side_by_side;
 mod sound;
 mod stats;
 mod stats_ui;
 mod theme;
 mod thumbnail;
+mod thumbnail_cache;
+mod thumbnail_loader;
 mod toast;
 mod toolbar;
 mod touch;
@@ -84,6 +90,7 @@ mod tray;
 mod trim;
 mod update;
 mod upload;
+mod upload_queue;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -99,7 +106,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::annotate::{RedactImage, Style, Tool};
+use crate::annotate::{Style, Tool};
 use crate::gallery::Gallery;
 use crate::hotkey::GlobalHotkey;
 use crate::main_window::{Action, MainWindow, Page};
@@ -126,6 +133,8 @@ enum UserEvent {
     Output(output::Event),
     /// An upload destination's test finished.
     UploadTest(String, Result<String, String>),
+    /// The image redaction tool's picture was looked for.
+    RedactImage(redact_picture::Looked),
     /// A thumbnail finished loading for the main window.
     ThumbnailReady,
     /// Deleting an uploaded copy finished (destination name, result).
@@ -162,6 +171,9 @@ enum UserEvent {
     /// Files to upload from File Explorer's "Upload with Snapr".
     #[cfg(windows)]
     UploadFiles(Vec<PathBuf>),
+    /// The graphics device snapr started opening is open, or couldn't be.
+    #[cfg(windows)]
+    GpuOpened,
     /// The desktop couldn't bind the hotkeys (Wayland binds them later).
     HotkeyProblem(String),
     /// The keys the desktop has bound to the hotkeys changed.
@@ -320,9 +332,8 @@ struct App {
     /// can carry the link: with the preview already made (recordings), or
     /// `None` to decode it then.
     toast_after_upload: HashMap<PathBuf, Option<egui::ColorImage>>,
-    /// The image redaction tool's picture, with the file and its modified
-    /// time when it was loaded, so it's only decoded again when it changes.
-    redact_image: Option<(PathBuf, Option<std::time::SystemTime>, RedactImage)>,
+    /// The image redaction tool's picture.
+    redact_picture: redact_picture::RedactPicture,
     /// A capture started from the main window, delayed until it's hidden.
     capture_at: Option<(Instant, Start)>,
     /// A recording of this region, started once the capture overlay that
@@ -541,7 +552,11 @@ impl App {
                 return self.quit_if_once_done(event_loop);
             }
         };
-        let out = naming.path_with_extension(&ctx, self.settings.record_format.extension());
+        let out = record::SaveAs {
+            naming,
+            context: ctx.clone(),
+            extension: self.settings.record_format.extension(),
+        };
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let proxy = Mutex::new(self.proxy.clone());
@@ -627,8 +642,9 @@ impl App {
     /// Shows the main window again if a capture started from it hid it.
     fn show_main_window_again(&mut self) {
         if std::mem::take(&mut self.restore_main_window)
-            && let Some(w) = &self.main_window
+            && let Some(w) = &mut self.main_window
         {
+            w.gallery.refresh();
             w.window.set_visible(true);
         }
     }
@@ -661,6 +677,8 @@ impl App {
             self.output.copy_file(path.clone());
         }
         let uploading = !policy::uploads_disabled() && self.settings.uploads.iter().any(|u| u.enabled);
+        // Before its link can come, which adding it again would lose.
+        history::add(&path);
         if uploading {
             self.output.upload_file(path.clone(), ctx);
         }
@@ -678,7 +696,6 @@ impl App {
             w.form.last_capture = self.last_capture.clone();
             w.window.request_redraw();
         }
-        history::add(&path);
         if let Some(w) = &mut self.main_window {
             w.gallery.add(path.clone());
         }
@@ -717,9 +734,6 @@ impl App {
             let held = held;
             held.open()
         };
-        if let Some(family) = self.font_pending.take() {
-            self.style.text.font = fonts::find(&family);
-        }
         let s = &self.settings;
         // Every capture starts by selecting a region; a nested capture keeps
         // the colour and size of the one below.
@@ -749,6 +763,14 @@ impl App {
             s.screenshot_cursor && purpose == Purpose::Screenshot,
         ) {
             Ok(mut session) => {
+                // Only now, as the screen would be grabbed late if the fonts
+                // are still being found (snapr just started).
+                if let Some(family) = self.font_pending.take() {
+                    self.style.text.font = fonts::find(&family);
+                    if self.sessions.is_empty() {
+                        session.style.text.font = self.style.text.font;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if self.sessions.is_empty() {
                     self.focus_back = in_front;
@@ -756,7 +778,9 @@ impl App {
                 session.purpose = purpose;
                 session.tool_keys = std::sync::Arc::new(self.settings.keys.tools.clone());
                 if purpose == Purpose::Screenshot && self.settings.annotate {
-                    session.redact_image = self.load_redact_image();
+                    self.look_for_redact_image();
+                    let (image, hint) = self.redact_picture.now(&self.settings);
+                    (session.redact_image, session.redact_hint) = (image, hint);
                 }
                 self.sessions.push(session);
             }
@@ -786,30 +810,13 @@ impl App {
         None
     }
 
-    /// The image redaction tool's picture, if one is set and can be read.
-    fn load_redact_image(&mut self) -> Option<RedactImage> {
-        let path = PathBuf::from(self.settings.redact_image.trim());
-        if path.as_os_str().is_empty() {
-            return None;
-        }
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let cached = self
-            .redact_image
-            .as_ref()
-            .is_some_and(|(p, m, _)| *p == path && *m == modified);
-        if !cached {
-            match RedactImage::load(&path, false) {
-                Ok(img) => self.redact_image = Some((path, modified, img)),
-                Err(e) => {
-                    eprintln!("redaction image: {e}");
-                    self.redact_image = None;
-                    return None;
-                }
-            }
-        }
-        let mut img = self.redact_image.as_ref()?.2.clone();
-        img.stretch = self.settings.redact_stretch;
-        Some(img)
+    /// Loads the image redaction tool's picture in the background, if one is
+    /// set and it's new or has changed.
+    fn look_for_redact_image(&self) {
+        let proxy = Mutex::new(self.proxy.clone());
+        self.redact_picture.look(&self.settings, move |looked| {
+            let _ = proxy.lock().unwrap().send_event(UserEvent::RedactImage(looked));
+        });
     }
 
     fn end_capture(&mut self, event_loop: &ActiveEventLoop, index: usize, outcome: Outcome) {
@@ -1347,11 +1354,13 @@ impl App {
     }
 
     /// Uploads files dropped on the main window to the enabled destinations.
-    /// PNGs are added to Recent so their links show up there.
+    /// They're added to Recent (by the output thread, all with one write) so
+    /// their links show up there.
     fn upload_files(&mut self, event_loop: &ActiveEventLoop, paths: Vec<PathBuf>) {
         if policy::uploads_disabled() {
             return self.report_on(event_loop, policy::UPLOADS_OFF.into(), true, Page::Destinations);
         }
+        let mut files = Vec::new();
         for path in paths {
             if !path.is_file() {
                 self.report_on(
@@ -1367,10 +1376,6 @@ impl App {
             if let Ok((w, h)) = image::image_dimensions(&path) {
                 (ctx.width, ctx.height) = (w, h);
             }
-            history::add(&path);
-            if let Some(w) = &mut self.main_window {
-                w.gallery.add(path.clone());
-            }
             // Its link from an earlier upload isn't this one's: if this one
             // fails everywhere, its preview mustn't offer that link.
             if self.last_upload.as_ref().is_some_and(|(p, _)| *p == path) {
@@ -1385,8 +1390,15 @@ impl App {
                 w.form.status = self.status.clone();
                 w.window.request_redraw();
             }
-            self.output.upload_file(path, ctx);
+            files.push((path, ctx));
         }
+        if files.is_empty() {
+            return;
+        }
+        if let Some(w) = &mut self.main_window {
+            w.gallery.add_all(files.iter().map(|(p, _)| p.clone()).collect());
+        }
+        self.output.upload_dropped(files);
     }
 
     /// Uploads what's on the clipboard to the enabled destinations: copied
@@ -1483,7 +1495,11 @@ impl App {
                 } else {
                     String::new()
                 };
-                let target = upload.target(secret);
+                let mut target = upload.target(secret);
+                // A wrong address should say so at once.
+                if let crate::upload::Target::S3(t) = &mut target {
+                    t.patience = Duration::ZERO;
+                }
                 if icon || !upload.deletable() {
                     const SIZE: u32 = 256;
                     let image = image::RgbaImage::from_raw(SIZE, SIZE, crate::tray::icon_rgba(SIZE))
@@ -1886,7 +1902,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Output(output::Event::Saved { path, uploading }) => {
                 println!("saved {}", path.display());
-                history::add(&path);
                 self.status = None;
                 self.last_capture = Some(path.clone());
                 if self.settings.show_toast && !self.once {
@@ -1918,7 +1933,6 @@ impl ApplicationHandler<UserEvent> for App {
                 copied,
             }) => {
                 if let Some(path) = &path {
-                    history::set_link(path, Some(&url), remote.clone());
                     self.last_upload = Some((path.clone(), url.clone()));
                     if let Some(t) = self.toast.as_mut().filter(|t| t.path == *path) {
                         t.set_link(url.clone());
@@ -1935,7 +1949,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Output(output::Event::UploadsFinished { path, failed }) => {
-                history::set_failed(&path, &failed);
                 if let Some(w) = &mut self.main_window {
                     w.gallery.set_failed(&path, failed.clone());
                     w.window.request_redraw();
@@ -2061,6 +2074,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.update = status;
             }
+            #[cfg(windows)]
+            UserEvent::GpuOpened => {
+                // Unless a capture that needed it has already said so.
+                if let Some(e) = self.gpu.opened()
+                    && !matches!(&self.status, Some((msg, true)) if msg == e)
+                {
+                    eprintln!("{e}");
+                    self.status = Some((e.to_string(), true));
+                }
+            }
             UserEvent::HotkeyProblem(e) => self.report_on(event_loop, e, true, Page::Hotkeys),
             UserEvent::HotkeyKeysChanged => {
                 if let Some(w) = &self.main_window {
@@ -2075,6 +2098,14 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(e) => (format!("{e} \u{2014} {}", portal::SCREENSHOTS_OFF), true),
                 };
                 self.report(event_loop, msg, is_error);
+            }
+            UserEvent::RedactImage(looked) => {
+                if self.redact_picture.looked(looked, &self.settings) {
+                    let (image, hint) = self.redact_picture.now(&self.settings);
+                    for s in &mut self.sessions {
+                        s.set_redact_image(image.clone(), hint);
+                    }
+                }
             }
             UserEvent::ThumbnailReady => {
                 if let Some(w) = &self.main_window {
@@ -2741,6 +2772,8 @@ fn main() {
     let output_proxy = Mutex::new(proxy.clone());
     let output = Output::spawn(
         config,
+        // `--once` quits before it's heard about any of it.
+        if once { Box::new(|_| {}) } else { Box::new(history::save) },
         Box::new(move |event| {
             let _ = output_proxy
                 .lock()
@@ -2749,7 +2782,23 @@ fn main() {
         }),
     );
 
+    // Finding the graphics card takes most of a second on some PCs, which
+    // the tray, the hotkeys and the first capture's grab needn't wait for.
+    #[cfg(windows)]
+    let gpu = {
+        let mut gpu = gpu::Held::unopened();
+        // `--monitor` never draws anything.
+        if once_grab.is_none() {
+            let proxy = Mutex::new(proxy.clone());
+            gpu.open_soon_then(move || {
+                let _ = proxy.lock().unwrap().send_event(UserEvent::GpuOpened);
+            });
+        }
+        gpu
+    };
+    #[cfg(not(windows))]
     let gpu = gpu::Held::new();
+    #[cfg(not(windows))]
     if let Some(e) = gpu.error() {
         status = Some((e.to_string(), true));
     }
@@ -2792,7 +2841,7 @@ fn main() {
         trimmed: false,
         last_upload: None,
         toast_after_upload: HashMap::new(),
-        redact_image: None,
+        redact_picture: Default::default(),
         capture_at: None,
         record_at: None,
         restore_main_window: false,

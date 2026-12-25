@@ -35,6 +35,8 @@ pub struct MediaFoundation {
     codec: Codec,
     frames: u64,
     samples: u64,
+    /// The latest frame, unless it's HDR (which comes as P010 already).
+    nv12: Vec<u8>,
 }
 
 /// What the video is encoded as.
@@ -56,9 +58,42 @@ impl Codec {
 }
 
 struct Writer {
+    // Declared (and so dropped) before the file it writes to.
     sink: IMFSinkWriter,
+    _file: OutFile,
     video_stream: u32,
     audio_stream: Option<u32>,
+}
+
+/// The file being recorded. Closed when dropped, which the sink writer only
+/// does itself once it has finished the file: after an error or when given
+/// up on, it would stay open, and couldn't really be deleted.
+struct OutFile(IMFByteStream);
+
+impl OutFile {
+    /// Creates the file with room at the start for the index (see
+    /// `faststart`). The MP4 sink begins wherever the file is at, and its
+    /// offsets still count from the start of the file.
+    unsafe fn create(out: &Path) -> windows::core::Result<Self> {
+        unsafe {
+            let file = Self(MFCreateFile(
+                MF_ACCESSMODE_READWRITE,
+                MF_OPENMODE_DELETE_IF_EXIST,
+                MF_FILEFLAGS_NONE,
+                &HSTRING::from(out),
+            )?);
+            file.0.Write(&faststart::start())?;
+            file.0.SetCurrentPosition(faststart::ROOM)?;
+            Ok(file)
+        }
+    }
+}
+
+impl Drop for OutFile {
+    fn drop(&mut self) {
+        // SAFETY: a plain COM call; closing it twice does nothing.
+        let _ = unsafe { self.0.Close() };
+    }
 }
 
 impl MediaFoundation {
@@ -101,6 +136,10 @@ impl MediaFoundation {
             codec,
             frames: 0,
             samples: 0,
+            nv12: match codec {
+                Codec::Hdr(_) => Vec::new(),
+                _ => vec![0; video.width as usize * video.height as usize * 3 / 2],
+            },
         })
     }
 
@@ -111,33 +150,37 @@ impl MediaFoundation {
 
 impl Encoder for MediaFoundation {
     fn video(&mut self, rgba: &[u8]) -> Result<(), String> {
-        let (w, h, fps) = (
-            self.video.width as usize,
-            self.video.height as usize,
-            self.video.fps.max(1) as u64,
-        );
+        if self.codec.hdr().is_none() {
+            rgba_to_nv12(rgba, self.video.width as usize, self.video.height as usize, &mut self.nv12);
+        }
+        self.repeat(rgba)
+    }
+
+    fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+        let fps = self.video.fps.max(1) as u64;
         let time = self.frames * TICKS / fps;
         let duration = (self.frames + 1) * TICKS / fps - time;
+        let frame = if self.codec.hdr().is_some() {
+            // P010 has two bytes per sample.
+            if frame.len() != self.video.width as usize * self.video.height as usize * 3 {
+                return Err("the HDR frame has the wrong size".into());
+            }
+            frame
+        } else {
+            &self.nv12
+        };
         let writer = self.writer()?;
-        let hdr = self.codec.hdr().is_some();
-        // NV12 has a byte per sample, P010 two.
-        let len = w * h * 3 / 2 * if hdr { 2 } else { 1 };
-        if hdr && rgba.len() != len {
-            return Err("the HDR frame has the wrong size".into());
-        }
-        // SAFETY: the sample's buffer is `len` bytes, as filled in.
-        unsafe {
-            writer.write(writer.video_stream, len, time, duration, |buf| {
-                if hdr {
-                    buf.copy_from_slice(rgba)
-                } else {
-                    rgba_to_nv12(rgba, w, h, buf)
-                }
-            })
-        }
-        .map_err(|e| format!("the video encoder failed: {}", e.message()))?;
+        // SAFETY: the sample's buffer is as long as `frame`.
+        unsafe { writer.write(writer.video_stream, frame.len(), time, duration, |buf| buf.copy_from_slice(frame)) }
+            .map_err(|e| format!("the video encoder failed: {}", e.message()))?;
         self.frames += 1;
         Ok(())
+    }
+
+    fn skip(&mut self, frames: u64) -> bool {
+        // The MP4's index has each frame last until the next one's time.
+        self.frames += frames;
+        true
     }
 
     fn audio(&mut self, samples: &[f32]) -> Result<(), String> {
@@ -177,7 +220,8 @@ impl Encoder for MediaFoundation {
         unsafe { self.writer()?.sink.Finalize() }
             .map_err(|e| format!("couldn't finish the video file: {}", e.message()))?;
         // Closes the file. Media Foundation can put the index first itself
-        // (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but the files come out broken.
+        // (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but the files come out broken
+        // (and it would copy the whole file).
         self.writer = None;
         if let Err(e) = faststart::apply(&self.out) {
             eprintln!("couldn't move the index of {}: {e}", self.out.display());
@@ -202,11 +246,8 @@ impl Writer {
             let hardware = !matches!(codec, Codec::H264);
             writer_attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)?;
             writer_attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            let sink = MFCreateSinkWriterFromURL(
-                &HSTRING::from(out),
-                None::<&IMFByteStream>,
-                &writer_attributes,
-            )?;
+            let file = OutFile::create(out)?;
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(out), &file.0, &writer_attributes)?;
 
             let (encoded, input) = match codec {
                 Codec::Hdr(_) => (&MFVideoFormat_HEVC, &MFVideoFormat_P010),
@@ -266,6 +307,7 @@ impl Writer {
             sink.BeginWriting()?;
             Ok(Self {
                 sink,
+                _file: file,
                 video_stream,
                 audio_stream,
             })
@@ -336,6 +378,39 @@ unsafe fn audio_type(a: AudioFormat, subtype: &GUID) -> windows::core::Result<IM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repeated frame comes out as if it had been sent again in full:
+    /// `cargo test repeats_match -- --ignored`.
+    #[test]
+    #[ignore]
+    fn repeats_match_frames_sent_in_full() {
+        let video = VideoFormat { width: 640, height: 360, fps: 30 };
+        let mut rng = fastrand::Rng::with_seed(1);
+        let frames: Vec<Vec<u8>> = (0..3).map(|_| (0..640 * 360 * 4).map(|i| if i / 9000 % 2 == 0 { rng.u8(..) } else { 200 }).collect()).collect();
+        let pictures = |repeat: bool| {
+            let out = std::env::temp_dir().join(format!("snapr-repeat-test-{}-{repeat}.mp4", std::process::id()));
+            let mut enc = MediaFoundation::open(&out, video, None).unwrap();
+            for frame in &frames {
+                enc.video(frame).unwrap();
+                for _ in 0..9 {
+                    if repeat { enc.repeat(frame) } else { enc.video(frame) }.unwrap();
+                }
+            }
+            Box::new(enc).finish().unwrap();
+            let info = crate::decode::probe(&out, "").unwrap();
+            let mut pictures = Vec::new();
+            crate::decode::pictures(&out, "", info, 0.0, (640, 360), &mut |p| {
+                pictures.push(p.image.clone());
+                true
+            })
+            .unwrap();
+            std::fs::remove_file(&out).unwrap();
+            pictures
+        };
+        let (full, repeated) = (pictures(false), pictures(true));
+        assert_eq!(full.len(), 30);
+        assert!(full == repeated);
+    }
 
     /// Records three seconds of moving frames in AV1 to
     /// `%TEMP%/snapr-av1-test.mp4`: `cargo test av1_round_trip -- --ignored --nocapture`.

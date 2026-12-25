@@ -1,7 +1,6 @@
 //! Builds screenshot paths from ShareX-style templates such as `%pn/%y-%mo`
 //! and `%rna{10}`.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -17,6 +16,10 @@ const HEX: &[u8] = b"0123456789ABCDEF";
 const MAX_REPEAT: usize = 64;
 /// Longest window title used in a name.
 const MAX_TITLE_CHARS: usize = 80;
+/// A taken name's numbers are tried one by one up to this, so a deleted
+/// file's is used again, and then in jumps. Few enough that a network drive
+/// taking 20 ms to answer isn't asked for long.
+const IN_ORDER: u32 = 64;
 
 /// Placeholders by category, as offered by the settings window's Insert menu:
 /// (placeholder, description).
@@ -315,6 +318,13 @@ impl Template {
         self.parts.iter().any(|p| matches!(p, Part::Counter(_)))
     }
 
+    /// Whether the clock gives it another name within a second.
+    pub fn ticks(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Time("%S" | "%3f" | "%s")))
+    }
+
     /// Renders an object key for uploads: safe `/`-separated segments plus
     /// `.{ext}` (nothing if `ext` is empty), never empty.
     pub fn render_key(&self, ctx: &Context, ext: &str) -> String {
@@ -413,21 +423,18 @@ impl Naming {
     pub fn preview(&self, ctx: &Context) -> PathBuf {
         let saved = fastrand::get_seed();
         fastrand::seed(0x5eed);
-        let path = self.candidate(ctx, None, "png");
+        let path = self.candidate(ctx, "png");
         fastrand::seed(saved);
         path
     }
 
-    fn candidate(&self, ctx: &Context, suffix: Option<u32>, ext: &str) -> PathBuf {
+    fn candidate(&self, ctx: &Context, ext: &str) -> PathBuf {
         let mut path = self.dir.clone();
         path.extend(components(&self.subdir.render(ctx)));
         let name = self.name.render(ctx);
         let mut name = components(&name).collect::<Vec<_>>().join("_");
         if name.is_empty() {
             name = "screenshot".into();
-        }
-        if let Some(n) = suffix {
-            let _ = write!(name, "-{n}");
         }
         path.join(format!("{name}.{ext}"))
     }
@@ -440,22 +447,60 @@ impl Naming {
     /// Picks a path ending `.{ext}` (say, a recording's `mp4`) that doesn't
     /// overwrite an existing file.
     pub fn path_with_extension(&self, ctx: &Context, ext: &str) -> PathBuf {
+        self.path_where(ctx, ext, |p| (!p.exists()).then(|| p.to_owned()))
+    }
+
+    /// Picks a path ending `.{ext}` that `claim` gives something for, and
+    /// returns that: always the last answer `claim` gave. It may be asked
+    /// about free paths that aren't picked, whose claims are dropped at once.
+    pub fn path_where<T>(&self, ctx: &Context, ext: &str, claim: impl Fn(&Path) -> Option<T>) -> T {
         let retries = if self.name.has_random() { 16 } else { 1 };
+        let mut path = PathBuf::new();
         for _ in 0..retries {
-            let path = self.candidate(ctx, None, ext);
-            if !path.exists() {
-                return path;
+            path = self.candidate(ctx, ext);
+            if let Some(claimed) = claim(&path) {
+                return claimed;
             }
         }
-        (2..)
-            .map(|n| self.candidate(ctx, Some(n), ext))
-            .find(|p| !Path::exists(p))
-            .expect("ran out of suffixes")
+        // Numbers go on the last name drawn, so each is always the same path.
+        let name = path.file_stem().unwrap_or_default().display().to_string();
+        let claim = |n: u32| claim(&path.with_file_name(format!("{name}-{n}.{ext}")));
+        if let Some(claimed) = (2..=IN_ORDER).find_map(claim) {
+            return claimed;
+        }
+        // Then far fewer questions than one per file: doubles the number
+        // until one is free, and halves the gap to the last one taken.
+        let mut taken = IN_ORDER;
+        loop {
+            let mut free = taken.saturating_mul(2);
+            while claim(free).is_none() {
+                assert!(free < u32::MAX, "ran out of suffixes");
+                taken = free;
+                free = free.saturating_mul(2);
+            }
+            while free - taken > 1 {
+                let middle = taken.midpoint(free);
+                if claim(middle).is_some() {
+                    free = middle;
+                } else {
+                    taken = middle;
+                }
+            }
+            // Asked again, as it may have been a few questions ago and
+            // another snapr may have saved there since.
+            if let Some(claimed) = claim(free) {
+                return claimed;
+            }
+            taken = free;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+
     use super::*;
     use chrono::TimeZone;
 
@@ -480,7 +525,7 @@ mod tests {
 
     fn render(name: &str) -> String {
         naming("", name)
-            .candidate(&ctx(), None, "png")
+            .candidate(&ctx(), "png")
             .file_stem()
             .unwrap()
             .to_str()
@@ -522,7 +567,7 @@ mod tests {
 
     #[test]
     fn folders_from_process_and_date() {
-        let p = naming("%pn/%y/%mo", "%h-%mi-%s").candidate(&ctx(), None, "png");
+        let p = naming("%pn/%y/%mo", "%h-%mi-%s").candidate(&ctx(), "png");
         assert_eq!(p, Path::new("base/my_app/2026/10/14-30-05.png"));
     }
 
@@ -530,7 +575,7 @@ mod tests {
     fn values_cannot_escape_base_dir() {
         let mut c = ctx();
         c.process = Some("../../etc".into());
-        let p = naming("../%pn", "x").candidate(&c, None, "png");
+        let p = naming("../%pn", "x").candidate(&c, "png");
         assert_eq!(p, Path::new("base/.._.._etc/x.png"));
     }
 
@@ -558,6 +603,117 @@ mod tests {
         assert_eq!(path, dir.join("clip-2.mp4"));
         assert_eq!(n.path_for(&ctx()), dir.join("clip.png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The paths of `%pn/shot` with these numbers, 1 being the plain name.
+    fn numbered(numbers: impl IntoIterator<Item = u32>) -> HashSet<PathBuf> {
+        let path = |n| match n {
+            1 => "base/my_app/shot.png".into(),
+            n => format!("base/my_app/shot-{n}.png").into(),
+        };
+        numbers.into_iter().map(path).collect()
+    }
+
+    /// The path picked with `taken` there, and how many it asked about.
+    fn pick(n: &Naming, taken: &HashSet<PathBuf>) -> (PathBuf, u32) {
+        let (asked, last) = (Cell::new(0), RefCell::default());
+        let path = n.path_where(&ctx(), "png", |p| {
+            asked.set(asked.get() + 1);
+            last.replace(p.to_owned());
+            (!taken.contains(p)).then(|| p.to_owned())
+        });
+        assert_eq!(path, last.into_inner(), "picked on the last answer");
+        (path, asked.get())
+    }
+
+    /// The first free name, asking about one after the other.
+    fn first_free(taken: &HashSet<PathBuf>) -> PathBuf {
+        (1..).flat_map(|n| numbered([n])).find(|p| !taken.contains(p)).unwrap()
+    }
+
+    #[test]
+    fn picks_the_first_free_number() {
+        let n = naming("%pn", "shot");
+        for files in [0, 1, 2, 31, 63, 64, 65, 66, 100, 127, 128, 129, 1000, 10_000, 100_000] {
+            let taken = numbered(1..=files);
+            let (path, asked) = pick(&n, &taken);
+            assert_eq!(path, first_free(&taken), "{files} taken");
+            assert!(asked < 100 && (files >= 64 || asked == files + 1), "{files} taken: asked {asked}");
+        }
+        // Deleted ones up to IN_ORDER are used again, however many follow.
+        for files in [40, 64, 1000] {
+            for gap in [1, 2, 3, 20, 39, 40, 64] {
+                let taken = numbered((1..=files).filter(|&n| n != gap && n != gap + 5));
+                assert_eq!(pick(&n, &taken).0, first_free(&taken), "{gap} of {files} deleted");
+            }
+        }
+    }
+
+    /// Further on, a deleted one's may be used or not, but never one taken.
+    #[test]
+    fn picks_a_free_number_past_gaps() {
+        let n = naming("%pn", "shot");
+        for gaps in [65..=65, 100..=100, 128..=128, 500..=520, 200..=900, 999..=999] {
+            let taken = numbered((1..=1000).filter(|n| !gaps.contains(n)));
+            let (path, asked) = pick(&n, &taken);
+            assert!(!taken.contains(&path) && asked < 100, "{gaps:?}: {path:?}, asked {asked}");
+        }
+        for _ in 0..200 {
+            let taken = numbered((1..=1000).filter(|&n| n <= 64 || fastrand::u8(..10) > 0));
+            let (path, asked) = pick(&n, &taken);
+            assert!(!taken.contains(&path) && asked < 100, "{path:?}, asked {asked}");
+        }
+    }
+
+    #[test]
+    fn random_names_that_ran_out_get_numbers() {
+        let n = naming("%rna{2}", "%rn");
+        // Every plain name, and up to -300, whatever was drawn.
+        let taken = |p: &Path| {
+            let stem = p.file_stem().unwrap().to_str().unwrap();
+            stem.split_once('-').is_none_or(|(_, n)| n.parse::<u32>().unwrap() <= 300)
+        };
+        let last = RefCell::default();
+        let path = n.path_where(&ctx(), "png", |p| {
+            last.replace(p.to_owned());
+            (!taken(p)).then(|| p.to_owned())
+        });
+        assert_eq!(path, last.into_inner());
+        assert!(path.to_str().unwrap().ends_with("-301.png"), "{path:?}");
+    }
+
+    /// Another snapr saves as each name is found free.
+    #[test]
+    fn never_picks_a_name_taken_meanwhile() {
+        let taken = RefCell::new(numbered(1..=1000));
+        let steals = Cell::new(30);
+        let path = naming("%pn", "shot").path_where(&ctx(), "png", |p| {
+            let free = !taken.borrow().contains(p);
+            if free && steals.get() > 0 {
+                steals.set(steals.get() - 1);
+                taken.borrow_mut().insert(p.to_owned());
+            }
+            free.then(|| p.to_owned())
+        });
+        assert_eq!(steals.get(), 0);
+        assert!(!taken.borrow().contains(&path), "{path:?}");
+    }
+
+    #[test]
+    #[should_panic = "ran out of suffixes"]
+    fn gives_up_when_everything_is_taken() {
+        let asked = Cell::new(0);
+        naming("", "shot").path_where(&ctx(), "png", |_| {
+            asked.set(asked.get() + 1);
+            assert!(asked.get() < 100, "asked too often");
+            None::<()>
+        });
+    }
+
+    #[test]
+    fn a_folder_that_isnt_there_has_every_name() {
+        let n = naming("%pn", "shot");
+        assert_eq!(n.path_for(&ctx()), Path::new("base/my_app/shot.png"));
     }
 
     #[test]
@@ -598,5 +754,30 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Times naming screenshots `code` in `BENCH_FOLDER`, `BENCH_RUNS` times:
+    /// `cargo test --release naming_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn naming_timing() {
+        let naming = Naming {
+            dir: std::env::var("BENCH_FOLDER").expect("set BENCH_FOLDER").into(),
+            subdir: "".parse().unwrap(),
+            name: "code".parse().unwrap(),
+        };
+        let runs = std::env::var("BENCH_RUNS").map_or(1, |n| n.parse().unwrap());
+        let ctx = Context::new(Local::now());
+        let start = std::time::Instant::now();
+        let mut path = PathBuf::new();
+        for _ in 0..runs {
+            path = naming.path_for(&ctx);
+        }
+        println!("{:.3?} each: {}", start.elapsed() / runs, path.display());
     }
 }

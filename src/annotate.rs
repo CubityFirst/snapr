@@ -10,8 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use image::RgbaImage;
 use tiny_skia::{
-    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
-    Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap,
+    PixmapPaint, Stroke, StrokeDash, Transform,
 };
 
 use crate::capture::Rect;
@@ -181,6 +181,115 @@ impl RedactImage {
             stretch,
         })
     }
+
+    /// How much bigger to draw it, across and down, to cover `rect`, and
+    /// where its top-left corner goes.
+    fn placed(&self, rect: tiny_skia::Rect) -> (Point, Point) {
+        let (iw, ih) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let (sx, sy) = if self.stretch {
+            (rect.width() / iw, rect.height() / ih)
+        } else {
+            // Big enough to cover it, centred, cropping the overhang.
+            let s = (rect.width() / iw).max(rect.height() / ih);
+            (s, s)
+        };
+        let at = (
+            rect.x() + (rect.width() - iw * sx) / 2.0,
+            rect.y() + (rect.height() - ih * sy) / 2.0,
+        );
+        ((sx, sy), at)
+    }
+}
+
+/// The area from `a` to `b` out to whole pixels, so no soft edge lets
+/// anything under it show through.
+fn whole_pixels(a: Point, b: Point) -> Option<tiny_skia::Rect> {
+    tiny_skia::Rect::from_ltrb(
+        a.0.min(b.0).floor(),
+        a.1.min(b.1).floor(),
+        a.0.max(b.0).ceil(),
+        a.1.max(b.1).ceil(),
+    )
+}
+
+/// Covers `rect` (whole pixels) with `img`, or black without one, for while
+/// it's dragged: the same pixels as when it's dropped, all opaque, and the
+/// picture in the same place, only blended from the nearest 2x2 pixels rather
+/// than 4x4. Done by hand, as tiny-skia takes about ten times as long to do
+/// even that, at every mouse move.
+fn cover_quickly(pm: &mut Pixmap, rect: tiny_skia::Rect, img: Option<&RedactImage>) {
+    let area = Rect {
+        x: rect.x() as i32,
+        y: rect.y() as i32,
+        w: rect.width() as u32,
+        h: rect.height() as u32,
+    };
+    let canvas = Rect { x: 0, y: 0, w: pm.width(), h: pm.height() };
+    let Some(r) = area.intersect(&canvas) else {
+        return;
+    };
+    let (stride, x0, len) = (pm.width() as usize * 4, r.x as usize * 4, r.w as usize * 4);
+    let rows = pm.data_mut().chunks_exact_mut(stride).skip(r.y as usize).take(r.h as usize);
+    let rows = rows.map(|row| &mut row[x0..x0 + len]);
+    let Some(img) = img else {
+        rows.for_each(|row| row.as_chunks_mut().0.fill([0, 0, 0, 255]));
+        return;
+    };
+
+    let ((sx, sy), at) = img.placed(rect);
+    let iw = img.pixmap.width() as usize;
+    let pixels = img.pixmap.data().as_chunks::<4>().0;
+    let columns: Vec<_> = (r.x..r.right()).map(|x| between(x, at.0, sx, img.pixmap.width())).collect();
+    // Row `y` of the picture, as wide as it's drawn. Its colours are
+    // premultiplied, so made opaque they're what they'd be over black.
+    let widen = |y: u32, out: &mut [u8]| {
+        let line = &pixels[y as usize * iw..][..iw];
+        for (d, &(i, j, f)) in out.as_chunks_mut().0.iter_mut().zip(&columns) {
+            *d = blend_pixels(line[i as usize], line[j as usize], f);
+            d[3] = 255;
+        }
+    };
+    // The two rows last widened, and which they are: drawn bigger, the same
+    // ones do for several rows in a row.
+    let (mut above, mut below) = ((u32::MAX, vec![0; len]), (u32::MAX, vec![0; len]));
+    for (y, row) in (r.y..).zip(rows) {
+        let (i, j, f) = between(y, at.1, sy, img.pixmap.height());
+        if below.0 == i {
+            std::mem::swap(&mut above, &mut below);
+        }
+        for (have, want) in [(&mut above, i), (&mut below, j)] {
+            if have.0 != want {
+                widen(want, &mut have.1);
+                have.0 = want;
+            }
+        }
+        for ((d, &a), &b) in row.iter_mut().zip(&above.1).zip(&below.1) {
+            *d = blend(a, b, f);
+        }
+    }
+}
+
+/// Which two of a picture's `n` pixels the middle of pixel `v` falls between,
+/// and how far it is to the second in 256ths, with the picture starting at
+/// `at` and drawn `scale` times as big. Past its ends, its last pixel goes on.
+fn between(v: i32, at: f32, scale: f32, n: u32) -> (u32, u32, u16) {
+    let p = ((v as f32 + 0.5 - at) / scale - 0.5).clamp(0.0, (n - 1) as f32);
+    let i = p as u32;
+    (i, (i + 1).min(n - 1), ((p - i as f32) * 256.0) as u16)
+}
+
+/// `f` 256ths of the way from `a` to `b`.
+fn blend(a: u8, b: u8, f: u16) -> u8 {
+    ((a as u16 * (256 - f) + b as u16 * f) >> 8) as u8
+}
+
+/// [`blend`] for a whole pixel, two channels at a time.
+fn blend_pixels(a: [u8; 4], b: [u8; 4], f: u16) -> [u8; 4] {
+    const EVERY_OTHER: u32 = 0x00ff_00ff;
+    let (a, b, f) = (u32::from_ne_bytes(a), u32::from_ne_bytes(b), f as u32);
+    let mix = |a: u32, b: u32| (a & EVERY_OTHER) * (256 - f) + (b & EVERY_OTHER) * f;
+    let (even, odd) = (mix(a, b) >> 8, mix(a >> 8, b >> 8));
+    ((even & EVERY_OTHER) | (odd & !EVERY_OTHER)).to_ne_bytes()
 }
 
 /// Premultiplies an image (which may be partly transparent) into a pixmap.
@@ -203,6 +312,13 @@ pub struct TextOptions {
     pub size: u16,
     /// Edge it in black or white, whichever stands out from its colour.
     pub outline: bool,
+}
+
+impl TextOptions {
+    /// How wide the outline's line is; half of it is outside the letters.
+    fn edge(&self) -> f32 {
+        (self.size as f32 * 0.16).max(3.0)
+    }
 }
 
 /// The text sizes offered, in pixels per em.
@@ -861,12 +977,16 @@ impl Annotation {
     }
 
     /// Draws it while it's being dragged out or moved. Blurred and pixelated
-    /// areas show just their outline until they're dropped.
+    /// areas show just their outline until they're dropped, and a picture is
+    /// drawn less smoothly.
     fn draw_active(&self, pm: &mut Pixmap, origin: (i32, i32)) {
+        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
         match &self.shape {
-            Shape::Blur(a, b) | Shape::Pixelate(a, b) => {
-                let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
-                dashed_outline(pm, local(a), local(b));
+            Shape::Blur(a, b) | Shape::Pixelate(a, b) => dashed_outline(pm, local(a), local(b)),
+            Shape::Image(a, b, img) => {
+                if let Some(rect) = whole_pixels(local(a), local(b)) {
+                    cover_quickly(pm, rect, img.as_ref());
+                }
             }
             _ => self.draw(pm, origin),
         }
@@ -918,6 +1038,15 @@ impl Annotation {
         }
     }
 
+    /// The points of a stroke that only grows at its end as it's drawn.
+    fn freehand(&self) -> Option<&[Point]> {
+        match &self.shape {
+            Shape::Pen(pts) => Some(pts),
+            Shape::Highlighter(pts) if self.style.highlighter == HighlighterShape::Freehand => Some(pts),
+            _ => None,
+        }
+    }
+
     fn stroke_width(&self) -> f32 {
         match self.shape {
             Shape::Highlighter(_) => self.style.size.highlighter(),
@@ -936,14 +1065,20 @@ impl Annotation {
             };
         }
         if let Some(r) = self.text_box() {
-            // The outline, and the dashed box and caret while typing.
+            // The dashed box and caret while typing.
             let pad = TEXT_PAD + 3;
-            return Rect {
+            let typing = Rect {
                 x: r.x - pad,
                 y: r.y - pad,
                 w: r.w + 2 * pad as u32,
                 h: r.h + 2 * pad as u32,
             };
+            // Some fonts' letters reach out of it, and big ones' outlines do.
+            let letters = self.text_layout().and_then(|(_, layout)| layout.path).map(|p| p.bounds());
+            return letters.map_or(typing, |b| {
+                let pad = self.style.text.edge() / 2.0 + 1.0;
+                typing.union(&area_around([(b.left(), b.top()), (b.right(), b.bottom())], pad))
+            });
         }
         if let Shape::Step(c, _, tip) = self.shape {
             let r = self.step_radius() + 2.0;
@@ -981,20 +1116,102 @@ impl Annotation {
             }
             _ => self.stroke_width() / 2.0 + 2.0,
         };
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for (x, y) in pts {
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-        }
-        Rect::from_points(
-            ((x0 - pad) as f64, (y0 - pad) as f64),
-            ((x1 + pad) as f64, (y1 + pad) as f64),
-        )
+        area_around(pts, pad)
     }
 
-    fn draw(&self, pm: &mut Pixmap, origin: (i32, i32)) {
-        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
+    /// The part of a `canvas` with its top-left at `origin` that it blurs or
+    /// pixelates, in canvas pixels. `None` for everything else.
+    fn hides(&self, canvas: Rect, origin: (i32, i32)) -> Option<Rect> {
+        let (Shape::Blur(a, b) | Shape::Pixelate(a, b)) = &self.shape else {
+            return None;
+        };
+        let local = |p: &Point| ((p.0 - origin.0 as f32) as f64, (p.1 - origin.1 as f32) as f64);
+        Rect::from_points(local(a), local(b)).intersect(&canvas)
+    }
+
+    /// How much of `all`, the area it hides, has to be hidden again for what's
+    /// in `areas` to come out as if all of it had been. The pixels of `areas`
+    /// are made from pixels in there, and affect no others.
+    fn hide_again(&self, all: Rect, areas: &[Rect]) -> Option<Rect> {
+        let part = areas.iter().filter_map(|r| r.intersect(&all)).reduce(|a, b| a.union(&b))?;
+        let (x0, y0, x1, y1) = match self.shape {
+            Shape::Blur(..) => {
+                // Three passes, each taking in this much more all round.
+                let reach = 3 * self.style.size.blur_radius() as i32;
+                (part.x - reach, part.y - reach, part.right() + reach, part.bottom() + reach)
+            }
+            // The blocks are shuffled over the whole area.
+            _ if self.style.pixelate.secure => return Some(all),
+            _ => {
+                // Whole blocks, which start at the area's corner.
+                let block = self.style.pixelate.block as i32;
+                let start = |v: i32, from: i32| from + (v - from) / block * block;
+                let end = |v: i32, from: i32| start(v + block - 1, from);
+                (start(part.x, all.x), start(part.y, all.y), end(part.right(), all.x), end(part.bottom(), all.y))
+            }
+        };
+        Rect { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 }.intersect(&all)
+    }
+
+    /// Blurs or pixelates `r` (local pixels): all of what it hides, or the
+    /// part [`Self::hide_again`] says.
+    fn hide(&self, pm: &mut Pixmap, r: Rect) {
+        if matches!(self.shape, Shape::Blur(..)) {
+            blur(pm, r, self.style.size.blur_radius());
+        } else {
+            let opts = self.style.pixelate;
+            pixelate(pm, r, opts.block, opts.secure.then_some(self.seed));
+        }
+    }
+
+    /// The areas [`Self::draw`] can touch, in global pixels.
+    fn drawn_areas(&self) -> Vec<Rect> {
+        match self.shape {
+            // Only outlines while they're dragged.
+            Shape::Blur(..) | Shape::Pixelate(..) => vec![self.bounds()],
+            _ => self.active_areas(),
+        }
+    }
+
+    /// The areas [`Self::draw_active`] can touch, in global pixels: for a
+    /// stroke or a big outline, along its lines and not what's inside it.
+    fn active_areas(&self) -> Vec<Rect> {
+        let mut areas = Vec::new();
+        let pad = self.stroke_width() / 2.0 + 2.0;
+        match &self.shape {
+            Shape::Pen(_) | Shape::Highlighter(_) | Shape::Line(..) | Shape::Arrow(..) => {
+                let (lines, heads) = self.ring_shape().unwrap_or_default();
+                lines.iter().for_each(|p| add_areas_along(&mut areas, p, pad));
+                for head in heads {
+                    let b = head.bounds();
+                    add_area(&mut areas, area_around([(b.left(), b.top()), (b.right(), b.bottom())], 2.0));
+                }
+            }
+            Shape::Rect(a, b)
+            | Shape::Ellipse(a, b)
+            | Shape::Blur(a, b)
+            | Shape::Pixelate(a, b)
+            | Shape::ClipSelect(a, b)
+            | Shape::TextSelect(a, b) => {
+                let r = tiny_skia::Rect::from_ltrb(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                let path = r.and_then(|r| match self.shape {
+                    Shape::Ellipse(..) => PathBuilder::from_oval(r),
+                    // The dashed outlines are no thicker than a box's.
+                    _ => Some(PathBuilder::from_rect(r)),
+                });
+                path.iter().for_each(|p| add_areas_along(&mut areas, p, pad));
+            }
+            _ => {}
+        }
+        if areas.is_empty() {
+            areas.push(self.bounds());
+        }
+        areas
+    }
+
+    /// The colour it's drawn in, and how its lines are.
+    fn ink(&self) -> (Paint<'static>, Stroke) {
         let [r, g, b] = self.style.color;
-        let (r_, g_, b_) = (r, g, b);
         let mut paint = Paint {
             anti_alias: true,
             ..Paint::default()
@@ -1012,6 +1229,13 @@ impl Annotation {
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
+        (paint, stroke)
+    }
+
+    fn draw(&self, pm: &mut Pixmap, origin: (i32, i32)) {
+        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
+        let [r_, g_, b_] = self.style.color;
+        let (paint, stroke) = self.ink();
         let id = Transform::identity();
         match &self.shape {
             Shape::Pen(pts) | Shape::Highlighter(pts) => {
@@ -1104,44 +1328,17 @@ impl Annotation {
                     pm.stroke_path(&path, &paint, &stroke, id, None);
                 }
             }
-            Shape::Blur(a, b) | Shape::Pixelate(a, b) => {
-                let r = Rect::from_points(
-                    (
-                        (a.0 - origin.0 as f32) as f64,
-                        (a.1 - origin.1 as f32) as f64,
-                    ),
-                    (
-                        (b.0 - origin.0 as f32) as f64,
-                        (b.1 - origin.1 as f32) as f64,
-                    ),
-                );
-                let Some(r) = r.intersect(&Rect {
-                    x: 0,
-                    y: 0,
-                    w: pm.width(),
-                    h: pm.height(),
-                }) else {
-                    return;
-                };
-                if matches!(self.shape, Shape::Blur(..)) {
-                    blur(pm, r, self.style.size.blur_radius());
-                } else {
-                    let opts = self.style.pixelate;
-                    pixelate(pm, r, opts.block, opts.secure.then_some(self.seed));
+            Shape::Blur(..) | Shape::Pixelate(..) => {
+                let canvas = Rect { x: 0, y: 0, w: pm.width(), h: pm.height() };
+                if let Some(r) = self.hides(canvas, origin) {
+                    self.hide(pm, r);
                 }
             }
             Shape::ClipSelect(a, b) | Shape::TextSelect(a, b) => {
                 dashed_outline(pm, local(a), local(b))
             }
             Shape::Image(a, b, img) => {
-                let (a, b) = (local(a), local(b));
-                // Whole pixels, so no soft edge lets anything show through.
-                let Some(rect) = tiny_skia::Rect::from_ltrb(
-                    a.0.min(b.0).floor(),
-                    a.1.min(b.1).floor(),
-                    a.0.max(b.0).ceil(),
-                    a.1.max(b.1).ceil(),
-                ) else {
+                let Some(rect) = whole_pixels(local(a), local(b)) else {
                     return;
                 };
                 // Black first, so a picture with transparent parts hides
@@ -1150,18 +1347,7 @@ impl Annotation {
                 fill.set_color_rgba8(0, 0, 0, 255);
                 pm.fill_rect(rect, &fill, id, None);
                 let Some(img) = img else { return };
-                let (iw, ih) = (img.pixmap.width() as f32, img.pixmap.height() as f32);
-                let (sx, sy) = if img.stretch {
-                    (rect.width() / iw, rect.height() / ih)
-                } else {
-                    // Big enough to cover it, centred, cropping the overhang.
-                    let s = (rect.width() / iw).max(rect.height() / ih);
-                    (s, s)
-                };
-                let at = (
-                    rect.x() + (rect.width() - iw * sx) / 2.0,
-                    rect.y() + (rect.height() - ih * sy) / 2.0,
-                );
+                let ((sx, sy), at) = img.placed(rect);
                 fill.shader = tiny_skia::Pattern::new(
                     img.pixmap.as_ref().as_ref(),
                     tiny_skia::SpreadMode::Pad,
@@ -1172,14 +1358,7 @@ impl Annotation {
                 pm.fill_rect(rect, &fill, id, None);
             }
             Shape::Erase(a, b, [r, g, b_, alpha]) => {
-                let (a, b) = (local(a), local(b));
-                // Whole pixels, so no soft edge lets the text show through.
-                let Some(rect) = tiny_skia::Rect::from_ltrb(
-                    a.0.min(b.0).floor(),
-                    a.1.min(b.1).floor(),
-                    a.0.max(b.0).ceil(),
-                    a.1.max(b.1).ceil(),
-                ) else {
+                let Some(rect) = whole_pixels(local(a), local(b)) else {
                     return;
                 };
                 let color = tiny_skia::PremultipliedColorU8::from_rgba(*r, *g, *b_, *alpha).map_or(
@@ -1611,7 +1790,7 @@ fn draw_text(
         } else {
             edge.set_color_rgba8(255, 255, 255, 230);
         }
-        pm.stroke_path(&path, &edge, &round((px * 0.16).max(3.0)), id, None);
+        pm.stroke_path(&path, &edge, &round(opts.edge()), id, None);
     }
     let mut paint = Paint {
         anti_alias: true,
@@ -1819,15 +1998,82 @@ fn head_path(curve: &Curve, len: f32, width: f32) -> Option<Path> {
 /// A freehand stroke through `pts`, smoothed through the midpoints of
 /// successive samples.
 fn pen_path(pts: &[Point]) -> Option<Path> {
+    pen_pieces(pts, |_| true)
+}
+
+/// The `wanted` pieces of the stroke through `pts`: piece `i` curves round
+/// point `i`, and the last runs straight on to the end.
+fn pen_pieces(pts: &[Point], wanted: impl Fn(usize) -> bool) -> Option<Path> {
+    let last = pts.len().checked_sub(1)?;
     let mut pb = PathBuilder::new();
-    pb.move_to(pts.first()?.0, pts[0].1);
-    for w in pts.windows(2).skip(1) {
-        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
-        pb.quad_to(w[0].0, w[0].1, mid.0, mid.1);
+    let mut joined = false;
+    for i in 1..=last {
+        if !wanted(i) {
+            joined = false;
+            continue;
+        }
+        if !joined {
+            let from = if i == 1 { pts[0] } else { midpoint(pts[i - 1], pts[i]) };
+            pb.move_to(from.0, from.1);
+            joined = true;
+        }
+        if i == last {
+            pb.line_to(pts[i].0, pts[i].1);
+        } else {
+            let mid = midpoint(pts[i], pts[i + 1]);
+            pb.quad_to(pts[i].0, pts[i].1, mid.0, mid.1);
+        }
     }
-    let last = pts[pts.len() - 1];
-    pb.line_to(last.0, last.1);
     pb.finish()
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+/// tiny-skia draws bigger pictures in tiles of this size.
+const TILE: i32 = 8191;
+
+/// The tile `p` is in, if it's on the canvas.
+fn tile_at(p: Point, canvas: Rect) -> Option<Rect> {
+    let start = |v: f32| (v / TILE as f32).floor() as i32 * TILE;
+    let tile = Rect { x: start(p.0), y: start(p.1), w: TILE as u32, h: TILE as u32 };
+    tile.intersect(&canvas)
+}
+
+/// Whether everything within `by` of `p` is in `r`.
+fn within(r: Rect, p: Point, by: f32) -> bool {
+    p.0 - by >= r.x as f32 && p.1 - by >= r.y as f32 && p.0 + by <= r.right() as f32 && p.1 + by <= r.bottom() as f32
+}
+
+/// Whether the outline `path` is all in `r`.
+fn path_within(r: Rect, path: &Path) -> bool {
+    let b = path.bounds();
+    within(r, (b.left(), b.top()), 0.0) && within(r, (b.right(), b.bottom()), 0.0)
+}
+
+/// Whether the outline of the freehand stroke through `pts` stays within the
+/// canvas, and one tile of it. When it doesn't, tiny-skia cuts all its curves
+/// up another way, which shifts a few pixels' edges along the whole stroke.
+fn fits_in_tile(pts: &[Point], stroke: &Stroke, canvas: Rect) -> bool {
+    let Some(tile) = tile_at(pts[0], canvas) else {
+        return false;
+    };
+    // The curve goes through these, so its edge is surely over the tile's.
+    let ends = [pts[0], pts[pts.len() - 1]];
+    let mut on_it = pts.windows(2).map(|w| midpoint(w[0], w[1])).chain(ends);
+    if !on_it.all(|p| within(tile, p, stroke.width / 2.0 - 0.25)) {
+        return false;
+    }
+    // Only the pieces close to the edge can be over it.
+    let close: Vec<bool> = pts.iter().map(|&p| !within(tile, p, stroke.width + 2.0)).collect();
+    if !close.contains(&true) {
+        return true;
+    }
+    let wanted = |i: usize| close[i.saturating_sub(2)..close.len().min(i + 3)].contains(&true);
+    pen_pieces(pts, wanted)
+        .and_then(|p| p.stroke(stroke, 1.0))
+        .is_some_and(|outline| path_within(tile, &outline))
 }
 
 /// Which ends of an arrow have heads, and their size.
@@ -2031,15 +2277,88 @@ fn copy_rect(src: &Pixmap, dst: &mut Pixmap, r: Rect) {
     }
 }
 
-fn union(a: Option<Rect>, b: Rect) -> Rect {
-    let Some(a) = a else { return b };
-    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-    let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0) as u32,
-        h: (y1 - y0) as u32,
+/// The pixels of `r` (within the pixmap), row after row.
+fn cut(pm: &Pixmap, r: Rect) -> Vec<u8> {
+    let (stride, len) = (pm.width() as usize * 4, r.w as usize * 4);
+    let mut out = Vec::with_capacity(len * r.h as usize);
+    for y in r.y as usize..r.bottom() as usize {
+        let at = y * stride + r.x as usize * 4;
+        out.extend_from_slice(&pm.data()[at..at + len]);
+    }
+    out
+}
+
+/// Puts back what [`cut`] took.
+fn paste(pm: &mut Pixmap, pixels: &[u8], r: Rect) {
+    let (stride, len) = (pm.width() as usize * 4, r.w as usize * 4);
+    for (y, row) in (r.y as usize..).zip(pixels.chunks_exact(len)) {
+        let at = y * stride + r.x as usize * 4;
+        pm.data_mut()[at..at + len].copy_from_slice(row);
+    }
+}
+
+/// The area within `pad` of any of `pts`.
+fn area_around(pts: impl IntoIterator<Item = Point>, pad: f32) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in pts {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    Rect::from_points(
+        ((x0 - pad) as f64, (y0 - pad) as f64),
+        ((x1 + pad) as f64, (y1 + pad) as f64),
+    )
+}
+
+/// How many pixels are redrawn and sent to the GPU in the time it takes to
+/// send one more area, however small.
+const AREA_COST: u64 = 16_384;
+
+fn pixels(r: Rect) -> u64 {
+    r.w as u64 * r.h as u64
+}
+
+/// Adds `r` to `areas`, as one with any it's quicker to redraw and send
+/// together with.
+fn add_area(areas: &mut Vec<Rect>, mut r: Rect) {
+    let together = |a: &Rect, r: Rect| pixels(a.union(&r)) <= pixels(*a) + pixels(r) + AREA_COST;
+    while let Some(i) = areas.iter().position(|a| together(a, r)) {
+        r = areas.swap_remove(i).union(&r);
+    }
+    areas.push(r);
+}
+
+/// Adds the areas within `pad` of the lines of `path`.
+fn add_areas_along(areas: &mut Vec<Rect>, path: &Path, pad: f32) {
+    // A curve stays inside the hull of its control points, so halve it until
+    // that's small.
+    fn add(areas: &mut Vec<Rect>, piece: [Point; 4], pad: f32, halvings: u32) {
+        let area = area_around(piece, pad);
+        if halvings == 0 || pixels(area) <= AREA_COST {
+            return add_area(areas, area);
+        }
+        let (a, b) = split(piece, 0.5);
+        add(areas, a, pad, halvings - 1);
+        add(areas, b, pad, halvings - 1);
+    }
+    let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
+    for segment in path.segments() {
+        let point = |p: tiny_skia::Point| (p.x, p.y);
+        let line = |to: Point| [at, lerp(at, to, 1.0 / 3.0), lerp(at, to, 2.0 / 3.0), to];
+        let piece = match segment {
+            PathSegment::MoveTo(p) => {
+                (start, at) = (point(p), point(p));
+                continue;
+            }
+            PathSegment::LineTo(p) => line(point(p)),
+            PathSegment::QuadTo(c, p) => {
+                let (c, p) = (point(c), point(p));
+                [at, lerp(at, c, 2.0 / 3.0), lerp(p, c, 2.0 / 3.0), p]
+            }
+            PathSegment::CubicTo(c1, c2, p) => [at, point(c1), point(c2), point(p)],
+            PathSegment::Close => line(start),
+        };
+        add(areas, piece, pad, 8);
+        at = piece[3];
     }
 }
 
@@ -2048,7 +2367,7 @@ struct Edit {
     /// Where it was in the list, so it goes back at the same depth.
     index: usize,
     /// How it was, for undo and cancel.
-    original: Annotation,
+    original: Arc<Annotation>,
     kind: EditKind,
 }
 
@@ -2060,27 +2379,40 @@ enum EditKind {
     Move { grab: Point },
 }
 
+/// How much of a freehand stroke is drawn: its first `points`.
+#[derive(Clone, Copy)]
+struct Shown {
+    points: usize,
+    /// See [`fits_in_tile`].
+    fits: bool,
+}
+
 pub struct Canvas {
     /// The selected region, in global pixels.
     pub rect: Rect,
     base: Pixmap,
     committed: Pixmap,
     frame: Pixmap,
-    annotations: Vec<Annotation>,
+    /// Never changed in place, only replaced: the states below share them.
+    annotations: Vec<Arc<Annotation>>,
     /// Earlier and undone states of `annotations`.
-    undo: Vec<Vec<Annotation>>,
-    redo: Vec<Vec<Annotation>>,
+    undo: Vec<Vec<Arc<Annotation>>>,
+    redo: Vec<Vec<Arc<Annotation>>>,
     active: Option<Annotation>,
     /// The annotation being bent or moved, if any.
     editing: Option<Edit>,
     /// Where the active annotation was last drawn (local pixels).
-    active_area: Option<Rect>,
-    /// Area of `frame` changed since the last `take_dirty` (local pixels).
-    dirty: Option<Rect>,
+    active_areas: Vec<Rect>,
+    /// Areas of `frame` changed since the last `take_dirty` (local pixels).
+    dirty: Vec<Rect>,
     /// The active annotation moved but `frame` doesn't show it yet. Drags
     /// only update the shape; it's redrawn once per frame in `take_dirty`,
     /// however many mouse events arrive in between.
     stale: bool,
+    /// The freehand stroke being drawn as `frame` shows it, if it has only
+    /// grown since: then just its end is redrawn. `None` when the active
+    /// annotation has to be redrawn whole.
+    shown: Option<Shown>,
     /// The last ring drawn around a hovered annotation, with what it was for.
     ring: Mutex<Option<Ring>>,
     /// The active annotation is text being typed.
@@ -2194,17 +2526,18 @@ impl Canvas {
             active: None,
             editing: None,
             stale: false,
+            shown: None,
             ring: Mutex::new(None),
             typing: false,
             caret: 0,
             anchor: None,
-            active_area: None,
-            dirty: Some(Rect {
+            active_areas: Vec::new(),
+            dirty: vec![Rect {
                 x: 0,
                 y: 0,
                 w: rect.w,
                 h: rect.h,
-            }),
+            }],
         }
     }
 
@@ -2237,6 +2570,12 @@ impl Canvas {
         .intersect(&self.bounds())
     }
 
+    /// The areas the active annotation can touch, in canvas pixels.
+    fn local_active_areas(&self) -> Vec<Rect> {
+        let areas = self.active.iter().flat_map(Annotation::active_areas);
+        areas.filter_map(|r| self.local(r)).collect()
+    }
+
     /// Redraws everything from the base image.
     fn replay(&mut self) {
         let origin = self.origin();
@@ -2245,7 +2584,6 @@ impl Canvas {
             a.draw(&mut self.committed, origin);
         }
         self.frame = self.committed.clone();
-        self.active_area = None;
         let selection = self.selection();
         if let Some(a) = &self.active {
             if let Some(sel) = selection {
@@ -2255,21 +2593,184 @@ impl Canvas {
             if self.typing {
                 a.draw_typing(&mut self.frame, origin, self.caret);
             }
-            self.active_area = self.local(a.bounds());
         }
-        self.dirty = Some(self.bounds());
+        self.active_areas = self.local_active_areas();
+        self.shown = self.to_show();
+        self.dirty = vec![self.bounds()];
+    }
+
+    /// Redraws what's different now that the annotations in `changed` were
+    /// added or taken away, the lowest of them at `from` in the list.
+    ///
+    /// It comes out exactly as [`Self::replay`] would have it. For that,
+    /// everything that shows there is drawn whole, where it is on the canvas
+    /// (cut off at the area's edge or drawn on a smaller picture, curves are
+    /// rounded differently), then what that drew around it is put back.
+    fn redraw_changed(&mut self, from: usize, changed: &[Arc<Annotation>]) {
+        let (origin, canvas) = (self.origin(), self.bounds());
+        let drawn = |a: &Annotation| a.drawn_areas().into_iter().filter_map(|r| self.local(r)).collect::<Vec<_>>();
+        // What comes out different: blurs over a change spread it.
+        let mut areas = Vec::new();
+        changed.iter().flat_map(|a| drawn(a)).for_each(|r| add_area(&mut areas, r));
+        for a in &self.annotations[from..] {
+            if let Some(part) = a.hides(canvas, origin).and_then(|all| a.hide_again(all, &areas)) {
+                add_area(&mut areas, part);
+            }
+        }
+        // From the top down, what has to be drawn for that, and where it has
+        // to be right: under a blur, a little further out.
+        let mut right = areas.clone();
+        let mut over = Vec::new();
+        let mut draw = Vec::new();
+        for a in self.annotations.iter().rev() {
+            if let Some(all) = a.hides(canvas, origin) {
+                if let Some(part) = a.hide_again(all, &right) {
+                    add_area(&mut right, part);
+                    draw.push((a, Some(part)));
+                }
+                continue;
+            }
+            // Its box first: where a long stroke's lines go takes a while.
+            let shows = |r: &Rect| right.iter().any(|q| q.intersect(r).is_some());
+            if !self.local(a.bounds()).is_some_and(|r| shows(&r)) {
+                continue;
+            }
+            let on = drawn(a);
+            if on.iter().any(shows) {
+                on.into_iter().for_each(|r| add_area(&mut over, r));
+                draw.push((a, None));
+            }
+        }
+        // Drawn on the frame, for `committed` to stay right all round it.
+        right.iter().for_each(|&r| copy_rect(&self.base, &mut self.frame, r));
+        for (a, part) in draw.into_iter().rev() {
+            match part {
+                Some(part) => a.hide(&mut self.frame, part),
+                None => a.draw(&mut self.frame, origin),
+            }
+        }
+        areas.iter().for_each(|&r| copy_rect(&self.frame, &mut self.committed, r));
+        right.into_iter().chain(over).for_each(|r| copy_rect(&self.committed, &mut self.frame, r));
+        // The active annotation goes back on top.
+        self.active_areas.extend(areas);
+        self.shown = None;
+        self.refresh_active();
+    }
+
+    /// Changes the annotations to `to`, an earlier or undone state of them.
+    /// Returns what they were.
+    fn swap_annotations(&mut self, to: Vec<Arc<Annotation>>) -> Vec<Arc<Annotation>> {
+        let was = std::mem::replace(&mut self.annotations, to);
+        let now = &self.annotations;
+        let same = |(a, b): &(&Arc<Annotation>, &Arc<Annotation>)| Arc::ptr_eq(a, b);
+        let from = was.iter().zip(now).take_while(same).count();
+        let after = was[from..].iter().rev().zip(now[from..].iter().rev()).take_while(same).count();
+        let changed = [&was[from..was.len() - after], &now[from..now.len() - after]].concat();
+        self.redraw_changed(from, &changed);
+        was
+    }
+
+    /// The freehand stroke being drawn, in canvas pixels, if one is.
+    fn freehand(&self) -> Option<(Vec<Point>, Paint<'static>, Stroke)> {
+        let a = self.active.as_ref()?;
+        let local = |p: &Point| (p.0 - self.rect.x as f32, p.1 - self.rect.y as f32);
+        let (paint, stroke) = a.ink();
+        Some((a.freehand()?.iter().map(local).collect(), paint, stroke))
+    }
+
+    /// What `shown` is once the active annotation is drawn as it is now.
+    fn to_show(&self) -> Option<Shown> {
+        let (pts, _, stroke) = self.freehand()?;
+        Some(Shown {
+            points: pts.len(),
+            fits: fits_in_tile(&pts, &stroke, self.bounds()),
+        })
+    }
+
+    /// Redraws the end of the freehand stroke being drawn, where its points
+    /// after those `shown` changed it. Returns the area changed, or `None` if
+    /// the stroke has to be redrawn whole.
+    ///
+    /// It comes out exactly as if the whole stroke had been redrawn. For
+    /// that, the pieces near the area are drawn where they are on the canvas
+    /// and not cut off at the area's edge (either would round their curves
+    /// differently), then what they drew around it is put back.
+    fn refresh_tail(&mut self, shown: Shown) -> Option<Rect> {
+        let (pts, paint, stroke) = self.freehand()?;
+        let pad = stroke.width / 2.0 + 2.0;
+        // The line to the last point shown becomes a curve round it, from
+        // halfway from the one before.
+        let tail = pts[shown.points.saturating_sub(2)..].iter().copied();
+        let area = area_around(tail, pad).intersect(&self.bounds())?;
+
+        let (x0, y0) = (area.x as f32 - pad, area.y as f32 - pad);
+        let (x1, y1) = (area.right() as f32 + pad, area.bottom() as f32 + pad);
+        let near: Vec<bool> = (0..pts.len())
+            .map(|i| {
+                let p = &pts[i.saturating_sub(1)..pts.len().min(i + 2)];
+                !(p.iter().all(|p| p.0 < x0)
+                    || p.iter().all(|p| p.0 > x1)
+                    || p.iter().all(|p| p.1 < y0)
+                    || p.iter().all(|p| p.1 > y1))
+            })
+            .collect();
+        // With one more piece either side, so the ones that show start and
+        // end in joins, as in the whole stroke, and the round ends are away
+        // from the area.
+        let wanted = |i: usize| near[i - 1..near.len().min(i + 2)].contains(&true);
+        let mut path = pen_pieces(&pts, wanted)?.stroke(&stroke, 1.0)?;
+        let b = path.bounds();
+        let drawn = area_around([(b.left(), b.top()), (b.right(), b.bottom())], 1.0).intersect(&self.bounds())?;
+        if shown.fits {
+            // A round end that isn't there in the whole stroke may be over
+            // the edge.
+            if !path_within(tile_at(pts[0], self.bounds())?, &path) {
+                return None;
+            }
+        } else {
+            // This part may fit when the whole doesn't. A point off the
+            // canvas, which draws nothing, has it cut up the same way.
+            let mut pb = PathBuilder::new();
+            pb.push_path(&path);
+            pb.move_to(-9.0, b.top());
+            pb.line_to(-9.0, b.top());
+            path = pb.finish()?;
+        }
+
+        let before = cut(&self.frame, drawn);
+        copy_rect(&self.committed, &mut self.frame, area);
+        self.frame.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        let after = cut(&self.frame, area);
+        paste(&mut self.frame, &before, drawn);
+        paste(&mut self.frame, &after, area);
+        Some(area)
     }
 
     /// Redraws the active annotation over the committed image.
     fn refresh_active(&mut self) {
         self.stale = false;
-        let new_area = self.active.as_ref().and_then(|a| self.local(a.bounds()));
-        let area = match (self.active_area, new_area) {
-            (Some(old), Some(new)) => Some(union(Some(old), new)),
-            (a, b) => a.or(b),
-        };
-        if let Some(area) = area {
-            copy_rect(&self.committed, &mut self.frame, area);
+        let now = self.to_show();
+        if let (Some(shown), Some(now)) = (std::mem::replace(&mut self.shown, now), now)
+            && now.points >= shown.points
+            && now.fits == shown.fits
+        {
+            if now.points == shown.points {
+                return;
+            }
+            if let Some(area) = self.refresh_tail(shown) {
+                add_area(&mut self.active_areas, area);
+                add_area(&mut self.dirty, area);
+                return;
+            }
+        }
+        // Where it was, and where it is now.
+        let now = self.local_active_areas();
+        let mut areas = std::mem::replace(&mut self.active_areas, now.clone());
+        now.into_iter().for_each(|r| add_area(&mut areas, r));
+        if !areas.is_empty() {
+            for &r in &areas {
+                copy_rect(&self.committed, &mut self.frame, r);
+            }
             let selection = self.selection();
             if let Some(a) = &self.active {
                 if let Some(sel) = selection {
@@ -2280,9 +2781,8 @@ impl Canvas {
                     a.draw_typing(&mut self.frame, (self.rect.x, self.rect.y), self.caret);
                 }
             }
-            self.dirty = Some(union(self.dirty, area));
+            areas.into_iter().for_each(|r| add_area(&mut self.dirty, r));
         }
-        self.active_area = new_area;
     }
 
     pub fn begin(&mut self, mut annotation: Annotation) {
@@ -2308,6 +2808,7 @@ impl Canvas {
             _ => {}
         }
         self.active = Some(annotation);
+        self.shown = None;
         self.refresh_active();
     }
 
@@ -2319,8 +2820,8 @@ impl Canvas {
             original: a.clone(),
             kind,
         });
-        self.active = Some(a);
-        self.replay();
+        self.active = Some(Annotation::clone(&a));
+        self.redraw_changed(i, &[a]);
     }
 
     /// Picks up the topmost shape drawn with `tool` with a node within
@@ -2419,8 +2920,8 @@ impl Canvas {
         };
         self.undo.push(self.annotations.clone());
         self.redo.clear();
-        self.annotations.remove(i);
-        self.replay();
+        let gone = self.annotations.remove(i);
+        self.redraw_changed(i, &[gone]);
         true
     }
 
@@ -2662,6 +3163,7 @@ impl Canvas {
         let edited = self.active.as_ref().filter(|_| self.editing.is_some());
         self.annotations
             .iter()
+            .map(|a| &**a)
             .chain(edited)
             .flat_map(|a| a.bend_nodes(tool))
             .collect()
@@ -2675,6 +3177,7 @@ impl Canvas {
         {
             a.translate(d);
             self.stale = true;
+            self.shown = None;
         }
     }
 
@@ -2686,6 +3189,9 @@ impl Canvas {
                 None => a.drag_to(p, constrain),
             }
             self.stale = true;
+            if self.editing.is_some() {
+                self.shown = None;
+            }
         }
     }
 
@@ -2725,10 +3231,11 @@ impl Canvas {
             self.undo.push(before);
             self.redo.clear();
             // Text typed away to nothing is gone.
-            if !a.is_empty() {
-                self.annotations.insert(edit.index, a);
+            let dropped = (!a.is_empty()).then(|| Arc::new(a));
+            if let Some(a) = &dropped {
+                self.annotations.insert(edit.index, a.clone());
             }
-            self.replay();
+            self.redraw_changed(edit.index, dropped.as_slice());
             return;
         }
         self.refresh_active();
@@ -2742,19 +3249,19 @@ impl Canvas {
         a.draw(&mut self.committed, (self.rect.x, self.rect.y));
         if let Some(area) = self.local(a.bounds()) {
             copy_rect(&self.committed, &mut self.frame, area);
-            self.dirty = Some(union(self.dirty, area));
+            add_area(&mut self.dirty, area);
         }
         self.undo.push(self.annotations.clone());
         self.redo.clear();
-        self.annotations.push(a);
+        self.annotations.push(Arc::new(a));
     }
 
     pub fn cancel_active(&mut self) {
         self.typing = false;
         self.active = None;
         if let Some(edit) = self.editing.take() {
-            self.annotations.insert(edit.index, edit.original);
-            self.replay();
+            self.annotations.insert(edit.index, edit.original.clone());
+            self.redraw_changed(edit.index, &[edit.original]);
         } else {
             self.refresh_active();
         }
@@ -2770,27 +3277,25 @@ impl Canvas {
 
     pub fn undo(&mut self) {
         if let Some(before) = self.undo.pop() {
-            self.redo
-                .push(std::mem::replace(&mut self.annotations, before));
-            self.replay();
+            let was = self.swap_annotations(before);
+            self.redo.push(was);
         }
     }
 
     pub fn redo(&mut self) {
         if let Some(after) = self.redo.pop() {
-            self.undo
-                .push(std::mem::replace(&mut self.annotations, after));
-            self.replay();
+            let was = self.swap_annotations(after);
+            self.undo.push(was);
         }
     }
 
-    /// The changed area since the last call (local pixels), plus the frame.
-    pub fn take_dirty(&mut self) -> Option<(Rect, &Pixmap)> {
+    /// The areas changed since the last call (local pixels), plus the frame.
+    pub fn take_dirty(&mut self) -> Option<(Vec<Rect>, &Pixmap)> {
         if self.stale {
             self.refresh_active();
         }
-        let r = self.dirty.take()?;
-        Some((r, &self.frame))
+        let areas = std::mem::take(&mut self.dirty);
+        (!areas.is_empty()).then_some((areas, &self.frame))
     }
 
     /// Copies the annotated pixels over `dst`, an image of the global region
@@ -3585,6 +4090,505 @@ mod tests {
         assert_eq!(c.image().as_raw(), before.as_raw());
     }
 
+    /// A freehand stroke's points: a mouse that wanders, darts off, turns
+    /// back on itself and leaves the screen.
+    fn wander(rng: &mut fastrand::Rng, n: usize, w: f32, h: f32) -> Vec<Point> {
+        let (mut x, mut y) = (rng.f32() * w, rng.f32() * h);
+        let (mut dx, mut dy) = (3.0, 1.0);
+        let whole = rng.bool();
+        (0..n)
+            .map(|_| {
+                match rng.u32(0..12) {
+                    0 => (dx, dy) = (-dx, -dy),
+                    1 => (dx, dy) = (rng.f32() * 90.0 - 45.0, rng.f32() * 90.0 - 45.0),
+                    2 | 3 => (dx, dy) = (rng.f32() * 8.0 - 4.0, rng.f32() * 8.0 - 4.0),
+                    4 => (dx, dy) = (dy, 0.0),
+                    _ => {}
+                }
+                // Along the edges as often as over them.
+                (x, y) = ((x + dx).clamp(-30.0, w + 30.0), (y + dy).clamp(0.0, h - 1.0));
+                if whole { (x.round(), y.round()) } else { (x, y) }
+            })
+            .collect()
+    }
+
+    /// Draws `pts` on `c` a few at a time, as frames come, checking that the
+    /// frame is the same as with the whole stroke redrawn, and that no change
+    /// was left out of the dirty area. Returns how much of it was dirty.
+    fn draw_checked(c: &mut Canvas, tool: Tool, style: Style, pts: &[Point], rng: &mut fastrand::Rng) -> u64 {
+        c.take_dirty();
+        let mut screen = c.frame.clone();
+        let mut sent = 0;
+        c.begin(Annotation::new(tool, style, pts[0]).unwrap());
+        let mut left = &pts[1..];
+        while !left.is_empty() {
+            let (now, later) = left.split_at(rng.usize(1..6).min(left.len()));
+            left = later;
+            now.iter().for_each(|&p| c.drag_to(p, false));
+            if let Some((areas, frame)) = c.take_dirty() {
+                for r in areas {
+                    sent += pixels(r);
+                    paste(&mut screen, &cut(frame, r), r);
+                }
+            }
+            let mut whole = c.committed.clone();
+            c.active.as_ref().unwrap().draw(&mut whole, c.origin());
+            assert!(c.frame == whole, "not as redrawn whole, {} points in", pts.len() - left.len());
+            assert!(screen == c.frame, "changed outside the dirty area");
+        }
+        sent
+    }
+
+    #[test]
+    fn growing_strokes_look_as_if_redrawn_whole() {
+        let mut rng = fastrand::Rng::with_seed(5);
+        for i in 0..12 {
+            let (w, h) = (rng.u32(60..400), rng.u32(60..300));
+            let img = RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255]));
+            let mut c = Canvas::new(Rect { x: -700, y: 300, w, h }, img);
+            for tool in [Tool::Pen, Tool::Highlighter] {
+                let style = Style {
+                    size: Size::ALL[i % 3],
+                    highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][i % 2],
+                    ..Style::default()
+                };
+                let pts: Vec<Point> = wander(&mut rng, 120, w as f32, h as f32)
+                    .iter()
+                    .map(|p| (p.0 - 700.0, p.1 + 300.0))
+                    .collect();
+                draw_checked(&mut c, tool, style, &pts, &mut rng);
+                c.commit();
+            }
+        }
+    }
+
+    #[test]
+    fn growing_strokes_look_right_across_tiles() {
+        let mut rng = fastrand::Rng::with_seed(9);
+        let img = RgbaImage::from_pixel(8400, 120, image::Rgba([90, 120, 200, 255]));
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 8400, h: 120 }, img);
+        for tool in [Tool::Pen, Tool::Highlighter] {
+            // Over the seam between them, and all on the far side of it.
+            for x in [8100.0, 8191.0 + 40.0] {
+                let pts: Vec<Point> = wander(&mut rng, 60, 130.0, 120.0).iter().map(|p| (p.0 + x, p.1)).collect();
+                draw_checked(&mut c, tool, Style::default(), &pts, &mut rng);
+                c.commit();
+            }
+        }
+    }
+
+    #[test]
+    fn long_strokes_only_redraw_their_end() {
+        let img = RgbaImage::from_pixel(600, 400, image::Rgba([200, 200, 200, 255]));
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 600, h: 400 }, img);
+        let pts: Vec<Point> = (0..300).map(|i| (300.0 + 280.0 * (i as f32 * 0.05).sin(), 20.0 + i as f32)).collect();
+        let sent = draw_checked(&mut c, Tool::Pen, Style::default(), &pts, &mut fastrand::Rng::with_seed(1));
+        assert!(sent < 600 * 400, "{sent} pixels sent");
+    }
+
+    #[test]
+    fn a_growing_stroke_is_redrawn_whole_when_it_moves_or_the_canvas_does() {
+        let same_as_whole = |c: &mut Canvas| {
+            c.take_dirty();
+            let mut whole = c.committed.clone();
+            c.active.as_ref().unwrap().draw(&mut whole, c.origin());
+            assert!(c.frame == whole);
+        };
+        let mut c = canvas();
+        c.begin(Annotation::new(Tool::Highlighter, Style::default(), (1010.0, 510.0)).unwrap());
+        for x in [1020.0, 1030.0, 1040.0] {
+            c.drag_to((x, 520.0), false);
+        }
+        c.take_dirty();
+        // Moved with Ctrl, then drawn on before that was shown.
+        c.shift_active((5.0, 20.0));
+        c.drag_to((1060.0, 530.0), false);
+        same_as_whole(&mut c);
+        // Onto another monitor, with a point not shown yet.
+        c.drag_to((1090.0, 515.0), false);
+        let img = RgbaImage::from_pixel(200, 60, image::Rgba([90, 200, 90, 255]));
+        c.set_region(Rect { x: 900, y: 500, w: 200, h: 60 }, img);
+        c.drag_to((950.0, 540.0), false);
+        same_as_whole(&mut c);
+        c.drag_to((920.0, 510.0), false);
+        same_as_whole(&mut c);
+        // Dropped, then picked up and dragged.
+        c.commit();
+        assert!(c.begin_move((950.0, 540.0), Tool::Highlighter));
+        c.take_dirty();
+        c.drag_to((960.0, 545.0), false);
+        same_as_whole(&mut c);
+        c.cancel_active();
+        // A new one, the last dropped with a point not shown yet.
+        c.begin(Annotation::new(Tool::Pen, Style::default(), (910.0, 510.0)).unwrap());
+        c.drag_to((950.0, 520.0), false);
+        c.commit();
+        let mut whole = c.base.clone();
+        c.annotations.iter().for_each(|a| a.draw(&mut whole, c.origin()));
+        assert!(c.committed == whole);
+        assert!(c.frame == whole);
+        c.begin(Annotation::new(Tool::Pen, Style::default(), (990.0, 550.0)).unwrap());
+        same_as_whole(&mut c);
+    }
+
+    /// Shows a frame on `screen`, as the GPU has it, by sending only the areas
+    /// said to have changed, and checks it's what redrawing everything gives.
+    /// Returns how many pixels were sent, and in how many areas.
+    fn show_checked(c: &mut Canvas, screen: &mut Pixmap, doing: &str) -> (u64, usize) {
+        let mut sent = (0, 0);
+        if let Some((areas, frame)) = c.take_dirty() {
+            if (screen.width(), screen.height()) != (frame.width(), frame.height()) {
+                *screen = Pixmap::new(frame.width(), frame.height()).unwrap();
+            }
+            sent = (areas.iter().map(|&r| pixels(r)).sum(), areas.len());
+            areas.into_iter().for_each(|r| paste(screen, &cut(frame, r), r));
+        }
+        let mut whole = c.base.clone();
+        c.annotations.iter().for_each(|a| a.draw(&mut whole, c.origin()));
+        assert!(c.committed == whole, "{doing}: the finished annotations differ");
+        if let Some(a) = &c.active {
+            if let Some(sel) = c.selection() {
+                a.draw_selection(&mut whole, c.origin(), sel);
+            }
+            a.draw_active(&mut whole, c.origin());
+            if c.typing {
+                a.draw_typing(&mut whole, c.origin(), c.caret);
+            }
+        }
+        assert!(c.frame == whole, "{doing}: not as redrawn whole");
+        assert!(*screen == whole, "{doing}: changed outside the areas sent");
+        sent
+    }
+
+    /// Draws, moves, bends, drops and undoes all sorts at random, checking
+    /// every frame.
+    fn draw_at_random(seed: u64, mut rect: Rect, drags: usize) {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let screenful = |r: Rect| RgbaImage::from_fn(r.w, r.h, |x, y| image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255]));
+        let mut c = Canvas::new(rect, screenful(rect));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        let picture = Some(RedactImage {
+            pixmap: Arc::new(premultiplied_pixmap(&screenful(Rect { w: 30, h: 20, ..rect })).unwrap()),
+            stretch: false,
+        });
+        for drag in 0..drags {
+            // On the canvas, or now and then off it.
+            let anywhere = |rng: &mut fastrand::Rng, rect: Rect| {
+                let mut along = |at: i32, len: u32| at as f32 + (rng.f32() * 1.2 - 0.1) * len as f32;
+                let p = (along(rect.x, rect.w), along(rect.y, rect.h));
+                if rng.bool() { (p.0.round(), p.1.round()) } else { p }
+            };
+            let tool = Tool::ALL[1 + drag % (Tool::ALL.len() - 1)];
+            let style = Style {
+                size: Size::ALL[rng.usize(0..3)],
+                bends: rng.u8(1..4),
+                clip_shadow: rng.bool(),
+                arrow: ArrowOptions { double: rng.bool(), head_at_start: rng.bool() },
+                highlighter: [HighlighterShape::Box, HighlighterShape::Freehand][rng.usize(0..2)],
+                highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][rng.usize(0..2)],
+                ..Style::default()
+            };
+            let from = anywhere(&mut rng, rect);
+            let held = match rng.u32(0..3) {
+                0 => c.begin_move(from, tool),
+                1 => c.begin_bend(from, 200.0, tool),
+                _ => false,
+            };
+            if !held {
+                c.begin(Annotation::new(tool, style, from).unwrap().with_image(picture.clone()));
+            }
+            // Only the end of a freehand stroke is redrawn, which has tests of
+            // its own. Here the mouse just doesn't leap about in one.
+            let freehand = !held && c.freehand().is_some();
+            let mut p = from;
+            for i in 0..rng.usize(1..9) {
+                match rng.u32(0..4) {
+                    // Over to the other side of where it started, say.
+                    0 if !freehand => p = anywhere(&mut rng, rect),
+                    // Onto the next monitor.
+                    1 if i == 3 && rect.w < 2000 && rng.bool() => {
+                        rect = Rect { x: rect.x - 90, w: rect.w + 90, ..rect };
+                        c.set_region(rect, screenful(rect));
+                    }
+                    _ => p = (p.0 + rng.f32() * 60.0 - 30.0, p.1 + rng.f32() * 60.0 - 30.0),
+                }
+                match rng.u32(0..6) {
+                    0 => c.shift_active((rng.f32() * 40.0 - 20.0, 7.0)),
+                    n => c.drag_to(p, n == 1),
+                }
+                // Not after every move, as several come between frames.
+                if rng.u32(0..3) > 0 {
+                    show_checked(&mut c, &mut screen, &format!("seed {seed}, {tool:?}, drag {drag}, move {i}"));
+                }
+            }
+            match rng.u32(0..5) {
+                0 => c.cancel_active(),
+                _ => c.commit(),
+            }
+            if rng.u32(0..3) > 0 {
+                show_checked(&mut c, &mut screen, &format!("seed {seed}, {tool:?}, drag {drag}, dropped"));
+            }
+            match rng.u32(0..6) {
+                0 => c.undo(),
+                1 => c.redo(),
+                _ => {}
+            }
+            // Blurs take long to draw again each time.
+            if c.annotations.len() > 5 {
+                c = Canvas::new(rect, screenful(rect));
+            }
+        }
+    }
+
+    #[test]
+    fn dragged_shapes_look_as_if_redrawn_whole() {
+        draw_at_random(1, Rect { x: -700, y: 300, w: 900, h: 600 }, 52);
+        draw_at_random(2, Rect { x: 50, y: -20, w: 260, h: 140 }, 52);
+    }
+
+    /// A made-up annotation of any kind as it's kept, over a corner of `rect`
+    /// or most of it, or a little off it.
+    fn anything(rng: &mut fastrand::Rng, rect: Rect, picture: &RedactImage) -> Option<Annotation> {
+        let at = |rng: &mut fastrand::Rng, by: f32| {
+            let mut along = |at: i32, len: u32| at as f32 + (rng.f32() * (1.0 + 2.0 * by) - by) * len as f32;
+            let p = (along(rect.x, rect.w), along(rect.y, rect.h));
+            if rng.bool() { (p.0.round(), p.1.round()) } else { p }
+        };
+        // Half of them blurs and other ways to hide things.
+        let tools = [Tool::Blur, Tool::Pixelate, Tool::Pixelate, Tool::Image, Tool::Eraser, Tool::Clip];
+        let tool = if rng.bool() { tools[rng.usize(0..tools.len())] } else { Tool::ALL[rng.usize(1..Tool::ALL.len())] };
+        let fonts = crate::fonts::installed().map_or(0, <[_]>::len) as u16;
+        let step = StepOptions { size: rng.u16(STEP_SIZES), number: rng.u16(8..60), border: rng.bool() };
+        let style = Style {
+            color: COLORS[rng.usize(0..COLORS.len())],
+            size: Size::ALL[rng.usize(0..3)],
+            bends: rng.u8(BENDS),
+            clip_shadow: rng.bool(),
+            arrow: ArrowOptions { double: rng.bool(), head_at_start: rng.bool() },
+            pixelate: PixelateOptions { block: PIXEL_BLOCKS[rng.usize(0..4)], secure: rng.bool() },
+            step,
+            text: TextOptions {
+                font: (fonts > 0 && rng.bool()).then(|| rng.u16(0..fonts)),
+                size: rng.u16(TEXT_SIZES),
+                outline: rng.u8(0..4) > 0,
+            },
+            highlighter: [HighlighterShape::Freehand, HighlighterShape::Straight, HighlighterShape::Box][rng.usize(0..3)],
+            highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][rng.usize(0..2)],
+            ..Style::default()
+        };
+        let from = at(rng, 0.1);
+        let picture = RedactImage { stretch: rng.bool(), ..picture.clone() };
+        let mut a = Annotation::new(tool, style, from)?.with_image(rng.bool().then_some(picture));
+        if a.freehand().is_some() {
+            let pts = wander(rng, 40, rect.w as f32, rect.h as f32);
+            pts.iter().for_each(|p| a.drag_to((p.0 + rect.x as f32, p.1 + rect.y as f32), false));
+        } else {
+            a.drag_to(if rng.bool() { (from.0 + rng.f32() * 90.0, from.1 + rng.f32() * 60.0) } else { at(rng, 0.1) }, false);
+        }
+        if rng.bool() {
+            let node = a.bend_nodes(tool).len();
+            (0..node).for_each(|i| a.bend_to(i, at(rng, 0.1)));
+        }
+        Some(a)
+    }
+
+    fn made_up_picture() -> RedactImage {
+        // See-through in places.
+        let img = RgbaImage::from_fn(30, 20, |x, y| image::Rgba([(x * 8) as u8, (y * 12) as u8, 90, (x * y) as u8]));
+        RedactImage { pixmap: Arc::new(premultiplied_pixmap(&img).unwrap()), stretch: false }
+    }
+
+    /// Adds, moves, bends, deletes, undoes and redoes all sorts over each
+    /// other, checking after each that the picture is what drawing it all
+    /// again gives, and that all that changed was sent. Returns how many
+    /// times something was changed other than by adding to it.
+    fn edit_at_random(seed: u64, mut rect: Rect, edits: usize) -> usize {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let screenful = |r: Rect| RgbaImage::from_fn(r.w, r.h, |x, y| image::Rgba([(x * 37) as u8, (y * 53) as u8, (x * y) as u8, 255]));
+        let picture = made_up_picture();
+        let mut c = Canvas::new(rect, screenful(rect));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        let mut changed = 0;
+        for edit in 0..edits {
+            let p = (rect.x as f32 + rng.f32() * rect.w as f32, rect.y as f32 + rng.f32() * rect.h as f32);
+            let what = if c.annotations.len() < 3 { 0 } else { rng.u32(0..12) };
+            let doing = format!("seed {seed}, edit {edit}, {what}");
+            changed += (what > 2) as usize;
+            match what {
+                0..=2 => {
+                    let Some(a) = anything(&mut rng, rect, &picture) else { continue };
+                    c.begin(a);
+                    if c.begin_typing() {
+                        c.type_text(["Wfgj", "one two three four", "Qy\nj"][rng.usize(0..3)]);
+                    }
+                    c.commit();
+                }
+                // Undone all the way back, now and then, and forth again.
+                3 | 4 => (0..if rng.u32(0..8) == 0 { 30 } else { 1 }).for_each(|_| c.undo()),
+                5 | 6 => (0..if rng.u32(0..8) == 0 { 30 } else { 1 }).for_each(|_| c.redo()),
+                7 => drop(c.delete_at(p)),
+                8..=10 => {
+                    let (tool, i) = (Tool::ALL[rng.usize(1..Tool::ALL.len())], rng.usize(0..c.annotations.len()));
+                    // By one of its nodes, or a place on it.
+                    let nodes = c.annotations[i].bend_nodes(tool);
+                    let held = match nodes.first() {
+                        Some(&node) => c.begin_bend(node, 3.0, tool),
+                        None => {
+                            let tool = c.annotations[i].mover().unwrap_or(tool);
+                            let on = c.annotations[i].movable_rect(tool);
+                            on.is_some_and(|r| c.begin_move((r.x as f32 + 1.0, r.y as f32 + 1.0), tool))
+                        }
+                    };
+                    if !held {
+                        continue;
+                    }
+                    show_checked(&mut c, &mut screen, &format!("{doing}: picked up"));
+                    c.drag_to(p, false);
+                    if rng.bool() {
+                        show_checked(&mut c, &mut screen, &format!("{doing}: dragged"));
+                    }
+                    if rng.u32(0..4) == 0 { c.cancel_active() } else { c.commit() }
+                }
+                _ if rng.u32(0..6) == 0 => {
+                    rect = Rect { x: rect.x - 13, y: rect.y + 7, w: rect.w + rng.u32(0..9), ..rect };
+                    c.set_region(rect, screenful(rect));
+                }
+                _ => {}
+            }
+            show_checked(&mut c, &mut screen, &doing);
+        }
+        changed
+    }
+
+    #[test]
+    fn edits_and_undo_look_as_if_all_redrawn() {
+        // Side by side, as each takes a while.
+        std::thread::scope(|scope| {
+            for seed in 0..6 {
+                scope.spawn(move || {
+                    let changed = edit_at_random(seed, Rect { x: -200, y: 40, w: 320, h: 210 }, 100);
+                    assert!(changed > 30, "{changed}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn edits_and_undo_look_right_on_a_bigger_canvas() {
+        // Room for blurs to be redone in part, and for areas far apart.
+        edit_at_random(100, Rect { x: 30, y: -10, w: 1100, h: 700 }, 60);
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        edit_at_random(101, Rect { x: 0, y: 0, w: 8300, h: 90 }, 60);
+    }
+
+    #[test]
+    fn everything_draws_within_its_areas() {
+        crate::fonts::find(""); // waits for the fonts to be found
+        let mut rng = fastrand::Rng::with_seed(3);
+        let rect = Rect { x: -40, y: 25, w: 420, h: 330 };
+        let before = to_pixmap(RgbaImage::from_fn(420, 330, |x, y| image::Rgba([(x * 37) as u8, (y * 53) as u8, 99, 255])));
+        let picture = made_up_picture();
+        for i in 0..400 {
+            let Some(mut a) = anything(&mut rng, rect, &picture) else { continue };
+            if let Shape::TextSelect(p, q) = a.shape {
+                a.shape = text_in_box(a.style.text, p, q);
+                if let Shape::Text(_, text, _) = &mut a.shape {
+                    text.push_str("Wj\ngfQ");
+                }
+            }
+            let mut pm = before.clone();
+            a.draw(&mut pm, (rect.x, rect.y));
+            for r in a.drawn_areas() {
+                if let Some(r) = (Rect { x: r.x - rect.x, y: r.y - rect.y, ..r }).intersect(&Rect { x: 0, y: 0, ..rect }) {
+                    copy_rect(&before, &mut pm, r);
+                }
+            }
+            assert!(pm == before, "{i}: {:?} {:?} drew outside its areas", a.shape, a.style);
+        }
+    }
+
+    #[test]
+    fn undoing_something_small_only_redraws_there() {
+        let rect = Rect { x: 0, y: 0, w: 1900, h: 1000 };
+        let mut c = Canvas::new(rect, RgbaImage::from_pixel(1900, 1000, image::Rgba([200, 200, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        // Under a blur of the whole screen, and a small box over that.
+        for (tool, to) in [(Tool::Rect, (300.0, 200.0)), (Tool::Blur, (1900.0, 1000.0)), (Tool::Rect, (300.0, 200.0))] {
+            draw(&mut c, tool, if tool == Tool::Blur { (0.0, 0.0) } else { (200.0, 100.0) }, to);
+            show_checked(&mut c, &mut screen, "drawn");
+        }
+        let mut small = |c: &mut Canvas, doing| {
+            let (sent, _) = show_checked(c, &mut screen, doing);
+            assert!(sent > 0 && sent < 300 * 250, "{doing}: {sent} pixels sent");
+        };
+        c.undo();
+        small(&mut c, "undone");
+        c.redo();
+        small(&mut c, "redone");
+        assert!(c.delete_at((200.0, 150.0)));
+        small(&mut c, "deleted");
+        c.undo();
+        small(&mut c, "put back");
+    }
+
+    #[test]
+    fn dragged_shapes_look_right_across_tiles() {
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        draw_at_random(3, Rect { x: 0, y: 0, w: 8400, h: 200 }, 26);
+    }
+
+    #[test]
+    fn big_outlines_only_redraw_their_lines() {
+        let rect = Rect { x: 0, y: 0, w: 1900, h: 1000 };
+        let mut c = Canvas::new(rect, RgbaImage::from_pixel(1900, 1000, image::Rgba([200, 200, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        for tool in [
+            Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur, Tool::Pixelate, Tool::Clip, Tool::Text,
+        ] {
+            c.begin(Annotation::new(tool, Style::default(), (20.0, 20.0)).unwrap());
+            c.drag_to((1800.0, 900.0), false);
+            show_checked(&mut c, &mut screen, "started");
+            c.drag_to((1820.0, 910.0), false);
+            let (sent, areas) = show_checked(&mut c, &mut screen, "dragged");
+            assert!(sent < 1900 * 1000 / 3, "{tool:?}: {sent} pixels sent");
+            assert!(areas <= 32, "{tool:?}: sent in {areas} areas");
+            c.cancel_active();
+            show_checked(&mut c, &mut screen, "let go");
+        }
+    }
+
+    #[test]
+    fn typing_shows_all_that_changed() {
+        let mut c = canvas();
+        let rect = Rect { x: 1000, y: 500, w: 900, h: 500 };
+        c.set_region(rect, RgbaImage::from_pixel(900, 500, image::Rgba([90, 120, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        // Typed into a box dragged out, then selected, moved and cut down.
+        c.begin(Annotation::new(Tool::Text, Style::default(), (1040.0, 520.0)).unwrap());
+        c.drag_to((1700.0, 900.0), false);
+        show_checked(&mut c, &mut screen, "dragged out");
+        assert!(c.begin_typing());
+        show_checked(&mut c, &mut screen, "empty");
+        for word in ["some ", "words\n", "wrapping over and over the edge of the box ", "\n\nend"] {
+            c.type_text(word);
+            show_checked(&mut c, &mut screen, "typed");
+        }
+        for to in [CaretMove::Up, CaretMove::WordLeft, CaretMove::TextStart, CaretMove::End] {
+            c.move_caret(to, true);
+            show_checked(&mut c, &mut screen, "selected");
+        }
+        c.shift_active((-60.0, 40.0));
+        show_checked(&mut c, &mut screen, "moved");
+        c.delete_selection();
+        c.backspace();
+        show_checked(&mut c, &mut screen, "deleted");
+        c.select_all();
+        c.type_text("x");
+        show_checked(&mut c, &mut screen, "typed over");
+        c.commit();
+        show_checked(&mut c, &mut screen, "done");
+    }
+
     #[test]
     fn arrows_drag_with_their_own_tool_and_keep_their_curve() {
         let mut c = canvas();
@@ -3960,6 +4964,171 @@ mod tests {
         assert_eq!(redact(Some(img)).get_pixel(20, 20).0, [0, 0, 0, 255]);
     }
 
+    /// Pictures of all sorts to cover areas with, both ways of fitting them.
+    fn pictures() -> Vec<Option<RedactImage>> {
+        // Colours changing gently, more or less see-through across.
+        let fade = |w: u32, h: u32, clear: u32| {
+            RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255 - (x * clear / w) as u8])
+            })
+        };
+        let imgs = [
+            fade(1, 1, 0),
+            fade(16, 16, 0),
+            fade(30, 20, 255),
+            fade(640, 200, 0),
+            fade(90, 700, 128),
+            RgbaImage::new(4, 4), // nothing there at all
+        ];
+        let mut all = vec![None];
+        for img in imgs {
+            let pixmap = Arc::new(premultiplied_pixmap(&img).unwrap());
+            all.extend([false, true].map(|stretch| Some(RedactImage { pixmap: pixmap.clone(), stretch })));
+        }
+        all
+    }
+
+    /// Areas on, partly off and next to the test canvas, which is
+    /// (1000, 500)-(1100, 560).
+    const AREAS: [(Point, Point); 10] = [
+        ((1010.0, 510.0), (1030.0, 530.0)),
+        ((1080.6, 552.3), (1003.4, 504.7)), // up and left, between pixels
+        ((1020.49, 510.51), (1020.5, 540.0)), // one pixel across
+        ((1020.0, 510.0), (1020.0, 540.0)), // nothing across
+        ((1000.0, 500.0), (1100.0, 560.0)), // the whole canvas
+        ((900.2, 520.5), (1050.7, 700.1)),
+        ((-4000.0, -3000.0), (9000.0, 6000.0)),
+        ((1099.5, 559.5), (1300.0, 900.0)), // its last pixel
+        ((1100.0, 510.0), (1200.0, 540.0)), // just off it
+        ((-50.0, -50.0), (-10.0, -10.0)),
+    ];
+
+    /// The test canvas filled with `under`, with `area` being dragged out.
+    fn covering(under: [u8; 4], image: &Option<RedactImage>, (from, to): (Point, Point)) -> Canvas {
+        let mut c = canvas();
+        c.set_region(c.rect, RgbaImage::from_pixel(100, 60, image::Rgba(under)));
+        c.begin(
+            Annotation::new(Tool::Image, Style::default(), from)
+                .unwrap()
+                .with_image(image.clone()),
+        );
+        c.drag_to(to, false);
+        c
+    }
+
+    #[test]
+    fn dragging_image_redaction_covers_what_dropping_it_does() {
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        for image in pictures() {
+            for area in AREAS {
+                let (mut on_red, mut on_blue) = (covering(red, &image, area), covering(blue, &image, area));
+                let dragged = (on_red.image(), on_blue.image());
+                // Drawn straight on, as dropping leaves out ones too small to keep.
+                let a = on_red.active.clone().unwrap();
+                let mut dropped = [red, blue].map(|c| to_pixmap(RgbaImage::from_pixel(100, 60, image::Rgba(c))));
+                dropped.iter_mut().for_each(|pm| a.draw(pm, (1000, 500)));
+                let mut furthest = 0;
+                for (i, (r, b)) in dragged.0.pixels().zip(dragged.1.pixels()).enumerate() {
+                    let [on_red, on_blue] = [&dropped[0], &dropped[1]].map(|pm| {
+                        let p = pm.pixels()[i];
+                        [p.red(), p.green(), p.blue(), p.alpha()]
+                    });
+                    if on_red == red && on_blue == blue {
+                        assert_eq!((r.0, b.0), (red, blue), "{area:?}, pixel {i} is outside");
+                        continue;
+                    }
+                    // The same whatever's under it: nothing shows through.
+                    assert_eq!(r, b, "{area:?}, pixel {i} shows what's under it");
+                    assert_eq!(on_red, on_blue);
+                    assert_eq!(r.0[3], 255);
+                    furthest = furthest.max((0..4).map(|c| r.0[c].abs_diff(on_red[c])).max().unwrap());
+                }
+                // And much the same picture, so it doesn't jump when dropped.
+                assert!(furthest <= 24, "{area:?}: {furthest} away from how it's dropped");
+            }
+        }
+    }
+
+    #[test]
+    fn image_redaction_has_no_gaps_across_several_monitors() {
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        let rect = Rect { x: -4000, y: 0, w: 9000, h: 30 };
+        for image in pictures() {
+            let [red, blue] = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|under| {
+                let mut c = Canvas::new(rect, RgbaImage::from_pixel(9000, 30, image::Rgba(under)));
+                let a = Annotation::new(Tool::Image, Style::default(), (-3900.5, -5.0)).unwrap();
+                c.begin(a.with_image(image.clone()));
+                c.drag_to((4990.5, 20.2), false);
+                let dragged = c.image();
+                c.commit();
+                (dragged, c.image())
+            });
+            for (on_red, on_blue) in [(red.0, blue.0), (red.1, blue.1)] {
+                for (x, y, p) in on_red.enumerate_pixels() {
+                    let covered = (99..8991).contains(&x) && y < 21;
+                    assert_eq!(p == on_blue.get_pixel(x, y), covered, "{x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_image_redaction_is_drawn_smoothly() {
+        // As it was before dragging had a quicker way to draw it.
+        let smooth = |pm: &mut Pixmap, img: &RedactImage, (x, y, w, h): (f32, f32, f32, f32)| {
+            let (iw, ih) = (img.pixmap.width() as f32, img.pixmap.height() as f32);
+            let (sx, sy) = match img.stretch {
+                true => (w / iw, h / ih),
+                false => ((w / iw).max(h / ih), (w / iw).max(h / ih)),
+            };
+            let at = (x + (w - iw * sx) / 2.0, y + (h - ih * sy) / 2.0);
+            let rect = tiny_skia::Rect::from_xywh(x, y, w, h).unwrap();
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(0, 0, 0, 255);
+            pm.fill_rect(rect, &fill, Transform::identity(), None);
+            fill.shader = tiny_skia::Pattern::new(
+                img.pixmap.as_ref().as_ref(),
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::FilterQuality::Bicubic,
+                1.0,
+                Transform::from_row(sx, 0.0, 0.0, sy, at.0, at.1),
+            );
+            pm.fill_rect(rect, &fill, Transform::identity(), None);
+        };
+        for image in pictures().into_iter().flatten() {
+            let under = [200, 200, 200, 255];
+            let mut c = covering(under, &Some(image.clone()), ((1010.3, 505.0), (1020.0, 510.0)));
+            // Bigger, off the edge, then back, each of them shown.
+            for to in [(1090.0, 555.0), (1150.0, 600.0), (1060.5, 540.2)] {
+                c.drag_to(to, false);
+                c.take_dirty();
+            }
+            c.commit();
+            let mut expected = to_pixmap(RgbaImage::from_pixel(100, 60, image::Rgba(under)));
+            smooth(&mut expected, &image, (10.0, 5.0, 51.0, 36.0));
+            assert!(c.frame == expected && c.committed == expected, "dropped");
+
+            // Picked up and moved, partly off the canvas.
+            assert!(c.begin_move((1030.0, 520.0), Tool::Image));
+            c.take_dirty();
+            c.drag_to((1080.0, 545.0), false);
+            c.take_dirty();
+            // The canvas grows onto the next monitor meanwhile.
+            let wider = RgbaImage::from_pixel(200, 60, image::Rgba(under));
+            c.set_region(Rect { w: 200, ..c.rect }, wider.clone());
+            c.drag_to((1130.0, 510.0), false);
+            c.commit();
+            let Shape::Image(a, b, _) = c.annotations[0].shape else { unreachable!() };
+            let r = whole_pixels((a.0 - 1000.0, a.1 - 500.0), (b.0 - 1000.0, b.1 - 500.0)).unwrap();
+            let mut moved = to_pixmap(wider);
+            smooth(&mut moved, &image, (r.x(), r.y(), r.width(), r.height()));
+            assert!(c.frame == moved && c.committed == moved, "moved");
+            c.undo();
+            c.redo();
+            assert!(c.frame == moved, "undone and redone");
+        }
+    }
+
     #[test]
     fn pixelate_averages_blocks() {
         let mut img = RgbaImage::from_pixel(28, 28, image::Rgba([0, 0, 0, 255]));
@@ -4096,6 +5265,32 @@ mod tests {
 mod bench {
     use super::*;
 
+    /// Times dragging out a redaction picture against dropping it:
+    /// `cargo test --release image_redaction_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn image_redaction_timing() {
+        for (w, h) in [(1920, 1080), (3840, 2160), (11520, 2160)] {
+            let base = RgbaImage::from_pixel(w, h, image::Rgba([200, 200, 200, 255]));
+            let mut c = Canvas::new(Rect { x: 0, y: 0, w, h }, base);
+            for (iw, ih) in [(16, 16), (1600, 900), (7680, 4320)] {
+                let img = RgbaImage::from_fn(iw, ih, |x, y| image::Rgba([x as u8, y as u8, 90, 255]));
+                let pixmap = Arc::new(premultiplied_pixmap(&img).unwrap());
+                let a = Annotation::new(Tool::Image, Style::default(), (2.0, 2.0)).unwrap();
+                c.begin(a.with_image(Some(RedactImage { pixmap, stretch: false })));
+                let start = std::time::Instant::now();
+                for i in 1..=10 {
+                    c.drag_to((w as f32 - i as f32, h as f32 - i as f32), false);
+                    c.take_dirty();
+                }
+                let each = start.elapsed() / 10;
+                let start = std::time::Instant::now();
+                c.commit();
+                println!("{iw}x{ih} over {w}x{h}: {each:?} a move, {:?} to drop", start.elapsed());
+            }
+        }
+    }
+
     /// Times a large blur: `cargo test --release blur_timing -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -4115,5 +5310,74 @@ mod bench {
             blur(&mut pm, r, Size::Large.blur_radius());
         }
         println!("blur 1500x800: {:?} each", start.elapsed() / 10);
+    }
+
+    /// Times a mouse move dragging out something big on a 4K screen.
+    #[test]
+    #[ignore]
+    fn outline_timing() {
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+        for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur] {
+            c.begin(Annotation::new(tool, Style::default(), (80.0, 40.0)).unwrap());
+            c.drag_to((3600.0, 2000.0), false);
+            c.take_dirty();
+            let mut sent = 0;
+            let start = std::time::Instant::now();
+            for i in 1..=20 {
+                c.drag_to((3600.0 + i as f32 * 5.0, 2000.0 + i as f32 * 3.0), false);
+                sent = c.take_dirty().unwrap().0.into_iter().map(pixels).sum();
+            }
+            println!("{tool:?}: {:?} a move, {} KB sent", start.elapsed() / 20, sent * 4 / 1000);
+            c.cancel_active();
+        }
+    }
+
+    /// Times undoing one box among others on a 4K screen, with and without a
+    /// blur of the whole screen under it.
+    #[test]
+    #[ignore]
+    fn undo_timing() {
+        for (boxes, blurs) in [(1, 0), (50, 0), (50, 1)] {
+            let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+            let mut add = |tool, from: Point, to: Point| {
+                c.begin(Annotation::new(tool, Style::default(), from).unwrap());
+                c.drag_to(to, false);
+                c.commit();
+            };
+            (0..blurs).for_each(|_| add(Tool::Blur, (0.0, 0.0), (3840.0, 2160.0)));
+            for i in 0..boxes {
+                let at = ((i * 431 % 3400) as f32, (i * 277 % 1900) as f32);
+                add(Tool::Rect, at, (at.0 + 300.0, at.1 + 200.0));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                c.undo();
+                c.redo();
+            }
+            println!("{boxes} boxes, {blurs} blurs: {:?} an undo or redo", start.elapsed() / 20);
+        }
+    }
+
+    /// Times a mouse move at the end of long pen strokes on a 4K screen.
+    #[test]
+    #[ignore]
+    fn freehand_timing() {
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+        let at = |i: usize| {
+            let t = i as f32 * 0.004;
+            (1920.0 + 1800.0 * (3.0 * t).sin(), 1080.0 + 1000.0 * (5.2 * t).cos())
+        };
+        for n in [100, 1000, 10_000] {
+            c.begin(Annotation::new(Tool::Pen, Style::default(), at(0)).unwrap());
+            (1..n).for_each(|i| c.drag_to(at(i), false));
+            c.take_dirty();
+            let start = std::time::Instant::now();
+            for i in n..n + 20 {
+                c.drag_to(at(i), false);
+                c.take_dirty();
+            }
+            println!("pen, {n} points: {:?} a move", start.elapsed() / 20);
+            c.cancel_active();
+        }
     }
 }
