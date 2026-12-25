@@ -110,13 +110,11 @@ pub fn percent_done(transfers: &[Arc<Transfer>]) -> Option<u8> {
     Some((sent * 100).checked_div(total).unwrap_or(0) as u8)
 }
 
-/// What's done with an image handed to `Output`.
+/// What's done with an image handed to `Output` to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Save {
     /// A screenshot: saved, copied and uploaded as the settings say.
     Capture,
-    /// Only copied to the clipboard.
-    Copy,
     /// Uploaded (and saved, if screenshots are), but not copied: it came
     /// from the clipboard.
     Upload,
@@ -248,14 +246,12 @@ impl Output {
                         }
                         (ctx.width, ctx.height) = img.dimensions();
                         let mut path = None;
-                        // Saved and uploaded, not only copied.
-                        let capture = how != Save::Copy;
-                        let uploading = capture && !config.uploads.is_empty();
+                        let uploading = !config.uploads.is_empty();
                         // Encoded once, for the file, the clipboard (on
                         // macOS) and the uploads.
                         let png = std::cell::OnceCell::new();
                         let png_bytes = || png.get_or_init(|| encode_png(&img)).as_deref();
-                        if capture && config.save_to_folder {
+                        if config.save_to_folder {
                             if config.naming.uses_counter() {
                                 ctx.counter = next_counter();
                             }
@@ -275,12 +271,10 @@ impl Output {
                                 Err(e) => notify(Event::Failed(e)),
                             }
                         }
-                        if (config.copy_image && how == Save::Capture) || how == Save::Copy {
+                        if config.copy_image && how == Save::Capture {
                             let encoded = if cfg!(target_os = "macos") { png_bytes() } else { None };
-                            match copy_image(&mut clipboard, &img, encoded) {
-                                Ok(()) if !capture => notify(Event::Copied),
-                                Ok(()) => {}
-                                Err(e) => notify(Event::Failed(e)),
+                            if let Err(e) = copy_image(&mut clipboard, &img, encoded) {
+                                notify(Event::Failed(e));
                             }
                         }
                         if uploading {
@@ -519,10 +513,9 @@ impl Output {
         self.transfers.clone()
     }
 
-    /// A screenshot (`capture`), or else an image only to copy.
-    pub fn submit(&self, img: RgbaImage, ctx: Context, capture: bool) {
-        let how = if capture { Save::Capture } else { Save::Copy };
-        let _ = self.tx.send(Job::Save(img, ctx, how));
+    /// Saves, copies and uploads a screenshot, as the settings say.
+    pub fn submit(&self, img: RgbaImage, ctx: Context) {
+        let _ = self.tx.send(Job::Save(img, ctx, Save::Capture));
     }
 
     /// Uploads an image from the clipboard, saved first as a screenshot
@@ -573,7 +566,7 @@ impl Output {
     }
 }
 
-const NO_DESTINATIONS: &str = "upload failed: no upload destinations are set up and enabled";
+pub const NO_DESTINATIONS: &str = "upload failed: no upload destinations are set up and enabled";
 
 /// The destinations each file's uploads failed at, while they run. Only
 /// each destination's latest result counts, so a file uploaded again while
@@ -843,12 +836,17 @@ fn pooled<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-pub fn copy_text(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+/// The clipboard, opened the first time it's needed.
+fn opened(clipboard: &mut Option<arboard::Clipboard>) -> Result<&mut arboard::Clipboard, String> {
     if clipboard.is_none() {
         *clipboard =
             Some(arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?);
     }
-    let clipboard = clipboard.as_mut().expect("just set");
+    Ok(clipboard.as_mut().expect("just set"))
+}
+
+pub fn copy_text(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+    let clipboard = opened(clipboard)?;
     pooled(|| clipboard.set_text(text))
         .map_err(|e| format!("failed to copy to clipboard: {e}"))?;
     #[cfg(target_os = "linux")]
@@ -859,11 +857,7 @@ pub fn copy_text(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Resu
 /// Puts the file on the clipboard (`CF_HDROP` on Windows, a file URL on
 /// macOS, `text/uri-list` on Linux).
 fn copy_files(clipboard: &mut Option<arboard::Clipboard>, path: &Path) -> Result<(), String> {
-    if clipboard.is_none() {
-        *clipboard =
-            Some(arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?);
-    }
-    let clipboard = clipboard.as_mut().expect("just set");
+    let clipboard = opened(clipboard)?;
     pooled(|| clipboard.set().file_list(&[path]))
         .map_err(|e| format!("failed to copy to clipboard: {e}"))?;
     #[cfg(target_os = "linux")]
@@ -933,16 +927,12 @@ fn copy_image(
     img: &RgbaImage,
     _png: Option<&[u8]>,
 ) -> Result<(), String> {
-    if clipboard.is_none() {
-        *clipboard =
-            Some(arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?);
-    }
+    let clipboard = opened(clipboard)?;
     let data = arboard::ImageData {
         width: img.width() as usize,
         height: img.height() as usize,
         bytes: std::borrow::Cow::Borrowed(img.as_raw()),
     };
-    let clipboard = clipboard.as_mut().expect("just set");
     pooled(|| clipboard.set_image(data))
         .map_err(|e| format!("failed to copy to clipboard: {e}"))?;
     #[cfg(target_os = "linux")]
@@ -1046,15 +1036,10 @@ pub fn drag_out(window: &winit::window::Window, paths: &[PathBuf]) {
         BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
     };
     use windows::core::HSTRING;
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    let Ok(handle) = window.window_handle() else {
+    let Some(hwnd) = crate::win32::hwnd(window).map(HWND) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as _);
     // SAFETY: COM calls on the event loop's thread, which winit set up for
     // OLE. The shell's data object carries the files (and their drag image),
     // and a null drop source gets the shell's default one. Each ID list is
@@ -1119,12 +1104,8 @@ fn own_window_at_cursor() -> Option<isize> {
 /// itself, rather than from outside.
 #[cfg(windows)]
 pub fn own_drop(window: &winit::window::Window) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let own = OWN_DROP.lock().unwrap().take();
-    match window.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => own == Some(h.hwnd.get()),
-        _ => false,
-    }
+    own.is_some() && own == crate::win32::hwnd(window).map(|h| h as isize)
 }
 
 #[cfg(not(windows))]

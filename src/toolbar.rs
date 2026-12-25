@@ -1209,11 +1209,17 @@ pub fn undo_button(ui: &mut egui::Ui, redo: bool, enabled: bool, tip: &str) -> e
     icon_button(ui, if redo { Icon::Redo } else { Icon::Undo }, false, enabled, tip)
 }
 
+/// A button like the toolbar's showing `icon`, for bars drawn like it.
+pub fn svg_button(ui: &mut egui::Ui, icon: crate::icons::Svg, enabled: bool, tip: &str) -> egui::Response {
+    icon_button(ui, Icon::Svg(icon), false, enabled, tip)
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Tool(Tool),
     Undo,
     Redo,
+    Svg(crate::icons::Svg),
 }
 
 fn icon_button(
@@ -1279,6 +1285,7 @@ fn draw_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Tool(Tool::Image) => icons::TOOL_IMAGE,
         Icon::Undo => icons::TOOL_UNDO,
         Icon::Redo => icons::TOOL_REDO,
+        Icon::Svg(svg) => svg,
     };
     svg.paint(p, r, color);
 }

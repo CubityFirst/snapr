@@ -14,6 +14,8 @@ use std::path::Path;
 
 use image::RgbaImage;
 
+use crate::encode::ffmpeg_program as program;
+
 #[cfg(target_os = "macos")]
 use avf as platform;
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -40,7 +42,7 @@ pub struct Picture {
 /// The video's length and frame rate; `None` without a video track. `ffmpeg`
 /// is the program to use where the OS has no decoder (Linux).
 pub fn probe(path: &Path, ffmpeg: &str) -> Option<Info> {
-    platform::probe(path, &program(ffmpeg))
+    platform::probe(path, program(ffmpeg))
 }
 
 /// Decodes pictures from `from` seconds on, shrunk to fit `max`, handing
@@ -53,7 +55,7 @@ pub fn pictures(
     max: (u32, u32),
     each: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), String> {
-    platform::pictures(path, &program(ffmpeg), info, from, max, each)
+    platform::pictures(path, program(ffmpeg), info, from, max, each)
 }
 
 /// `pictures`, to play along with a clock: `late` says whether it's past a
@@ -70,7 +72,7 @@ pub fn play(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        mf::play(path, &program(ffmpeg), info, from, max, late, each)
+        mf::play(path, program(ffmpeg), info, from, max, late, each)
     }
     #[cfg(not(windows))]
     {
@@ -90,7 +92,7 @@ pub fn sound(
     channels: u16,
     each: &mut dyn FnMut(Vec<f32>) -> bool,
 ) -> Result<bool, String> {
-    platform::sound(path, &program(ffmpeg), from, rate, channels, each)
+    platform::sound(path, program(ffmpeg), from, rate, channels, each)
 }
 
 /// The video's first picture, shrunk to fit `max`.
@@ -103,13 +105,6 @@ pub fn first_picture(path: &Path, ffmpeg: &str, max: (u32, u32)) -> Option<RgbaI
     })
     .ok()?;
     first
-}
-
-fn program(ffmpeg: &str) -> String {
-    match ffmpeg.trim() {
-        "" => "ffmpeg".into(),
-        p => p.into(),
-    }
 }
 
 /// The size that fits `max` with the same shape, never larger than `w` x `h`.

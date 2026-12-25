@@ -252,23 +252,20 @@ impl Ffmpeg {
         video: VideoFormat,
         audio: Option<AudioFormat>,
     ) -> Result<Self, String> {
-        let program = match config.program.trim() {
-            "" => "ffmpeg".to_string(),
-            p => p.to_string(),
-        };
+        let program = program(&config.program);
         let webm = is_webm(out);
-        let encoder = pick_encoder(&program, webm)?;
+        let encoder = pick_encoder(program, webm)?;
         let (video_path, sound) = match audio {
             Some(format) => {
                 let path = temp_base().with_extension(if webm { "webm" } else { "mp4" });
-                (path, Some(Sound::open(&program, format, webm)?))
+                (path, Some(Sound::open(program, format, webm)?))
             }
             None => (out.to_owned(), None),
         };
-        let mut child = spawn(&program, encoder, &config.options, video, &video_path)?;
+        let mut child = spawn(program, encoder, &config.options, video, &video_path)?;
         let stdin = child.stdin.take();
         Ok(Self {
-            program,
+            program: program.to_string(),
             webm,
             child,
             stdin,
@@ -384,10 +381,7 @@ fn pick_encoder(ffmpeg: &str, webm: bool) -> Result<&'static str, String> {
 /// MP4, or with `webm` WebM: its version and the encoder it would use, or
 /// what's wrong.
 pub fn check(program: &str, webm: bool) -> Result<String, String> {
-    let program = match program.trim() {
-        "" => "ffmpeg",
-        p => p,
-    };
+    let program = self::program(program);
     let output = command(program)
         .arg("-version")
         .stdin(Stdio::null())
@@ -416,7 +410,17 @@ pub fn check(program: &str, webm: bool) -> Result<String, String> {
     })
 }
 
-fn command(program: &str) -> Command {
+/// The program to run for the FFmpeg path in the settings: `ffmpeg` on
+/// `PATH` if it's blank.
+pub fn program(setting: &str) -> &str {
+    match setting.trim() {
+        "" => "ffmpeg",
+        p => p,
+    }
+}
+
+/// A command that runs `program` without a console window.
+pub fn command(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]

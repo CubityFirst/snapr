@@ -147,7 +147,7 @@ pub fn open_ffmpeg(
     Ok(Box::new(ffmpeg::Ffmpeg::open(ffmpeg, out, video, audio)?))
 }
 
-pub use ffmpeg::check as check_ffmpeg;
+pub use ffmpeg::{check as check_ffmpeg, command as ffmpeg_command, program as ffmpeg_program};
 
 /// A bit rate that keeps text sharp: about 0.15 bits per pixel per frame.
 pub fn video_bitrate(v: VideoFormat) -> u32 {

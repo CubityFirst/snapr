@@ -3,10 +3,11 @@
 
 use egui::{RichText, TextEdit};
 
+use crate::main_window::Action;
 use crate::naming::Context;
 use crate::settings::{SpeedUnit, Upload, UploadKind};
 use crate::settings_search::found;
-use crate::settings_ui::{Action, ERROR, Form, SUCCESS, Test, block, card, group, heading, row, template_field};
+use crate::settings_ui::{ERROR, Form, SUCCESS, Test, block, card, group, heading, row, template_field};
 use crate::theme;
 use crate::upload::{DEFAULT_CONCURRENCY, MAX_CONCURRENCY};
 
@@ -206,14 +207,7 @@ impl Form {
                         handle = Some(grab_handle(ui, &id));
                     }
                     theme::switch(ui, &mut u.enabled, RichText::new(&u.name).strong());
-                    let host = u
-                        .endpoint
-                        .split("://")
-                        .nth(1)
-                        .unwrap_or(&u.endpoint)
-                        .split('/')
-                        .next()
-                        .unwrap_or("");
+                    let host = crate::pomf::host(&u.endpoint);
                     let what = match u.kind {
                         UploadKind::Pomf => "Pomf",
                         UploadKind::S3 if u.bucket.is_empty() => "no bucket",

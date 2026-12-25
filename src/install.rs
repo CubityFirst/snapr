@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::settings::Settings;
+use crate::win32::wide;
 
 /// Settings > Apps' entry for snapr.
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\snapr";
@@ -160,10 +161,6 @@ fn leftovers(exe: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(&old))
         .map(|entry| entry.path())
         .collect()
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// Lists snapr in Settings > Apps, for its file where it is now (in case it

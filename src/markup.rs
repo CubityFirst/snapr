@@ -21,9 +21,10 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId, WindowLevel};
 
-use crate::annotate::{COLORS, Tool};
+use crate::annotate::{COLORS, Point, Tool, pen_path, snap_45, square};
 use crate::capture::Rect;
 use crate::gpu::Gpu;
+use crate::icons;
 use crate::settings::ToolKeys;
 use crate::theme;
 use crate::toolbar;
@@ -60,8 +61,6 @@ const FOCUS_GRACE: Duration = Duration::from_millis(150);
 const WIDTH_SHOWN: Duration = Duration::from_millis(900);
 /// A freehand point closer than this (global units) to the last isn't added.
 const MIN_STEP: f32 = 0.75;
-
-type Point = (f32, f32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -150,7 +149,7 @@ impl Mark {
                 if pts.len() == 1 {
                     return dot(pm, a);
                 }
-                if let Some(path) = smooth_path(pts) {
+                if let Some(path) = pen_path(pts) {
                     pm.stroke_path(&path, &paint, &stroke, t, None);
                 }
             }
@@ -224,35 +223,6 @@ impl Mark {
 fn arrow_head(width: f32) -> (f32, f32) {
     let len = width * 3.0 + 9.0;
     (len, len * 0.55)
-}
-
-/// A smooth curve through freehand points: quadratic curves between their
-/// midpoints, as the capture's pen draws.
-fn smooth_path(pts: &[Point]) -> Option<tiny_skia::Path> {
-    let mut pb = PathBuilder::new();
-    pb.move_to(pts.first()?.0, pts[0].1);
-    for w in pts.windows(2).skip(1) {
-        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
-        pb.quad_to(w[0].0, w[0].1, mid.0, mid.1);
-    }
-    let last = pts[pts.len() - 1];
-    pb.line_to(last.0, last.1);
-    pb.finish()
-}
-
-/// `p` moved to the nearest 45° line from `a`.
-fn snap_45(a: Point, p: Point) -> Point {
-    let (dx, dy) = (p.0 - a.0, p.1 - a.1);
-    let len = dx.hypot(dy);
-    let angle = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
-    (a.0 + len * angle.cos(), a.1 + len * angle.sin())
-}
-
-/// `p` moved so the box from `a` to it is square.
-fn square(a: Point, p: Point) -> Point {
-    let (dx, dy) = (p.0 - a.0, p.1 - a.1);
-    let side = dx.abs().max(dy.abs());
-    (a.0 + side.copysign(dx), a.1 + side.copysign(dy))
 }
 
 fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
@@ -661,10 +631,10 @@ fn bar_contents(ui: &mut egui::Ui, view: &BarView, actions: &mut Vec<Action>) {
     if toolbar::undo_button(ui, true, view.can_redo, "Redo  (Ctrl+Y)").clicked() {
         actions.push(Action::Redo);
     }
-    if icon_button(ui, view.can_clear, "Clear  (C or Delete)", crate::icons::MARKUP_CLEAR).clicked() {
+    if toolbar::svg_button(ui, icons::MARKUP_CLEAR, view.can_clear, "Clear  (C or Delete)").clicked() {
         actions.push(Action::Clear);
     }
-    if !view.held && icon_button(ui, true, "Close  (Esc)", crate::icons::MARKUP_CLOSE).clicked() {
+    if !view.held && toolbar::svg_button(ui, icons::MARKUP_CLOSE, true, "Close  (Esc)").clicked() {
         actions.push(Action::Close);
     }
 }
@@ -687,26 +657,6 @@ fn width_readout(ui: &mut egui::Ui, view: &BarView) {
         palette.icon,
     );
     resp.on_hover_text("Thickness: scroll anywhere to change it");
-}
-
-/// A bar button showing `icon`, like the toolbar's.
-fn icon_button(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    tip: &str,
-    icon: crate::icons::Svg,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(toolbar::BUTTON, toolbar::BUTTON), sense);
-    let palette = theme::palette(ui);
-    let color = if enabled { palette.icon } else { palette.icon_disabled };
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, 7.0, palette.wash(22));
-    }
-    // As the toolbar paints its icons, over the middle 24 points.
-    icon.paint(ui.painter(), rect.shrink((toolbar::BUTTON - 24.0) / 2.0), color);
-    let resp = resp.on_hover_text(tip);
-    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// A ring at the cursor as big as the line it draws (`width` across, in

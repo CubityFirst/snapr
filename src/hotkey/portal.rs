@@ -21,11 +21,10 @@ use livesplit_hotkey::{Hotkey, Modifiers};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use crate::app_id::APP_ID;
 use crate::portal::{DESTINATION, PATH, proxy, request, token};
 
 const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
-/// The portal names apps by their desktop file, `snapr.desktop`.
-const APP_ID: &str = "snapr";
 /// How long to wait for more changes before binding: the hotkeys are set one
 /// after another at startup and when settings are saved, and each bind can
 /// show a dialog.

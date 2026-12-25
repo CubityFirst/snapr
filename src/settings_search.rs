@@ -342,9 +342,7 @@ impl Search {
             self.selected = i;
             let e = results[i];
             *page = e.page;
-            let at = ui.input(|i| i.time);
-            let reveal = Reveal { key: shown_key(e.key, settings).into(), at, scrolled: false };
-            ui.data_mut(|d| d.insert_temp(reveal_id(), reveal));
+            reveal(ui.ctx(), shown_key(e.key, settings));
             if entered {
                 // Stay in the box, to go on to another with the arrow keys.
                 ui.memory_mut(|m| m.request_focus(id));

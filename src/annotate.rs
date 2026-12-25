@@ -16,7 +16,7 @@ use tiny_skia::{
 
 use crate::capture::Rect;
 
-type Point = (f32, f32);
+pub type Point = (f32, f32);
 
 /// A ring drawn around a hovered annotation: what it was for, where its
 /// top-left corner goes and the ring itself.
@@ -1997,7 +1997,7 @@ fn head_path(curve: &Curve, len: f32, width: f32) -> Option<Path> {
 
 /// A freehand stroke through `pts`, smoothed through the midpoints of
 /// successive samples.
-fn pen_path(pts: &[Point]) -> Option<Path> {
+pub fn pen_path(pts: &[Point]) -> Option<Path> {
     pen_pieces(pts, |_| true)
 }
 
@@ -2084,14 +2084,16 @@ struct Heads {
     width: f32,
 }
 
-fn snap_45(a: Point, p: Point) -> Point {
+/// `p` moved to the nearest 45° line from `a`.
+pub fn snap_45(a: Point, p: Point) -> Point {
     let (dx, dy) = (p.0 - a.0, p.1 - a.1);
     let len = dx.hypot(dy);
     let angle = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
     (a.0 + len * angle.cos(), a.1 + len * angle.sin())
 }
 
-fn square(a: Point, p: Point) -> Point {
+/// `p` moved so the box from `a` to it is square.
+pub fn square(a: Point, p: Point) -> Point {
     let side = (p.0 - a.0).abs().max((p.1 - a.1).abs());
     (
         a.0 + side.copysign(p.0 - a.0),

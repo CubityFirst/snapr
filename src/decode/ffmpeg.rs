@@ -4,11 +4,12 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use image::RgbaImage;
 
 use super::{Info, MAX_FPS, Picture};
+use crate::encode::ffmpeg_command as command;
 
 /// Kills the process when dropped, so stopping early doesn't leave it
 /// decoding.
@@ -19,17 +20,6 @@ impl Drop for Process {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn command(ffmpeg: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd
 }
 
 /// Reads the video's length and frame rate from what `ffmpeg -i` prints.

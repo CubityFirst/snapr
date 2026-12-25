@@ -16,15 +16,11 @@ pub fn focus(window: &Window) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, SetForegroundWindow,
         };
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         if window.is_visible() == Some(false) || window.is_minimized() == Some(true) {
             return;
         }
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(h) = handle.as_raw()
-        {
-            let hwnd = h.hwnd.get() as _;
+        if let Some(hwnd) = crate::win32::hwnd(window) {
             // SAFETY: a window of ours, alive for the call.
             unsafe {
                 if GetForegroundWindow() != hwnd {

@@ -7,11 +7,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW,
 };
 
-const VERB: &str = r"Software\Classes\*\shell\snapr.upload";
+use crate::win32::wide;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
+const VERB: &str = r"Software\Classes\*\shell\snapr.upload";
 
 /// Adds the menu item (for snapr's file where it is now) or takes it out.
 pub fn set(enabled: bool) -> Result<(), String> {

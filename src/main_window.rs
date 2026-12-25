@@ -56,8 +56,10 @@ pub enum Action {
     Record,
     /// New settings, and new secret keys to store (upload id → key).
     SaveSettings(Settings, HashMap<String, String>),
+    /// Try an upload destination, with a secret key typed but not yet saved.
     TestUpload(Upload, Option<String>),
-    /// Upload snapr's icon to a destination, as a screenshot would be.
+    /// Upload snapr's icon to a destination as a screenshot would be, with
+    /// a secret key typed but not yet saved.
     UploadIcon(Upload, Option<String>),
     CheckForUpdates,
     /// Try registering the hotkeys that couldn't be again.
@@ -65,7 +67,7 @@ pub enum Action {
     /// Have the desktop ask the user to let snapr take screenshots.
     #[cfg(target_os = "linux")]
     AllowScreenshots,
-    /// Quit and start the updated program.
+    /// Quit and start snapr again: the updated program, if one's installed.
     RestartToUpdate,
     /// Copy snapr to the Programs folder and start it from there, with its
     /// window on Settings if true.
@@ -100,26 +102,6 @@ pub enum Action {
     DrawOnScreen,
     /// Use the capture tools' settings from an imported file.
     ImportTools(crate::remembered::Remembered),
-}
-
-impl From<settings_ui::Action> for Action {
-    fn from(a: settings_ui::Action) -> Self {
-        match a {
-            settings_ui::Action::Save(s, secrets) => Action::SaveSettings(s, secrets),
-            settings_ui::Action::Reveal(p) => Action::Reveal(p),
-            settings_ui::Action::TestUpload(u, secret) => Action::TestUpload(u, secret),
-            settings_ui::Action::UploadIcon(u, secret) => Action::UploadIcon(u, secret),
-            settings_ui::Action::CheckForUpdates => Action::CheckForUpdates,
-            settings_ui::Action::ReloadHotkeys => Action::ReloadHotkeys,
-            #[cfg(target_os = "linux")]
-            settings_ui::Action::AllowScreenshots => Action::AllowScreenshots,
-            settings_ui::Action::RestartToUpdate => Action::RestartToUpdate,
-            #[cfg(windows)]
-            settings_ui::Action::MoveToPrograms { settings } => Action::MoveToPrograms { settings },
-            settings_ui::Action::OpenUrl(u) => Action::OpenUrl(u),
-            settings_ui::Action::ImportTools(t) => Action::ImportTools(t),
-        }
-    }
 }
 
 /// One upload: what's going where, a progress bar with how much is done,
@@ -324,17 +306,10 @@ pub struct MainWindow {
     setup: crate::setup::Setup,
     /// The search in the Settings sidebar.
     search: crate::settings_search::Search,
-    /// The capture hotkey, for hints.
-    pub hotkey: String,
-    /// The record hotkey, for the capture menu.
-    pub record_hotkey: String,
-    /// Where screenshots are saved, for the folder button.
-    pub folder: PathBuf,
     /// When egui asked to be repainted next (e.g. for a blinking cursor).
     pub repaint_at: Option<Instant>,
     /// Uploads in progress, shown along the bottom.
     transfers: Transfers,
-    pub speed_unit: SpeedUnit,
     /// The last screenshot's region, for "Last region".
     pub last_region: Option<capture::Rect>,
     /// The windows and displays listed in the capture menu, read when it opens.
@@ -366,7 +341,6 @@ fn fit(screen: LogicalSize<f64>) -> LogicalSize<f64> {
 }
 
 impl MainWindow {
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
         event_loop: &ActiveEventLoop,
         gpu: &Gpu,
@@ -374,7 +348,6 @@ impl MainWindow {
         form: Form,
         gallery: Gallery,
         transfers: Transfers,
-        settings: &Settings,
         stats: crate::stats::Stats,
     ) -> Result<Self, String> {
         let icon = Icon::from_rgba(crate::tray::icon_rgba(64), 64, 64).ok();
@@ -419,12 +392,8 @@ impl MainWindow {
             stats,
             setup: Default::default(),
             search: Default::default(),
-            hotkey: settings.hotkey.clone(),
-            record_hotkey: settings.record_hotkey.clone(),
-            folder: PathBuf::from(&settings.folder),
             repaint_at: None,
             transfers,
-            speed_unit: settings.speed_unit,
             last_region: None,
             capture_menu: Default::default(),
             title_bar: None,
@@ -503,7 +472,7 @@ impl MainWindow {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
                 ui.vertical_centered(|ui| {
-                    let capture_tip = match self.hotkey.trim() {
+                    let capture_tip = match self.form.saved.hotkey.trim() {
                         "" => "Capture region".to_string(),
                         hotkey => format!("Capture region  ({hotkey})"),
                     };
@@ -539,7 +508,7 @@ impl MainWindow {
                         self.page = Page::Settings;
                     }
                     if nav_button(ui, NavIcon::Folder, false, "Open screenshots folder").clicked() {
-                        actions.push(Action::Reveal(self.folder.clone()));
+                        actions.push(Action::Reveal(PathBuf::from(&self.form.saved.folder)));
                     }
                     self.update_button_ui(ui, actions);
                 });
@@ -555,7 +524,7 @@ impl MainWindow {
                     egui::Frame::side_top_panel(ui.style())
                         .inner_margin(egui::Margin::symmetric(20, 10)),
                 )
-                .show(ui, |ui| uploads_ui(ui, &transfers, self.speed_unit));
+                .show(ui, |ui| uploads_ui(ui, &transfers, self.form.saved.speed_unit));
             // Keep the numbers moving.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -571,7 +540,7 @@ impl MainWindow {
             .show(ui, |ui| match self.page {
                 Page::Recent => {
                     let mut gallery_actions = Vec::new();
-                    self.gallery.ui(ui, &self.hotkey, &mut gallery_actions);
+                    self.gallery.ui(ui, &self.form.saved.hotkey, &mut gallery_actions);
                     actions.extend(gallery_actions.into_iter().map(|a| match a {
                         gallery::Action::Capture => Action::Capture,
                         gallery::Action::CaptureTarget(t) => Action::CaptureTarget(t),
@@ -633,9 +602,7 @@ impl MainWindow {
                 }
                 Page::Stats => crate::stats_ui::ui(ui, &self.stats),
                 _ => {
-                    let mut form_actions = Vec::new();
-                    settings_page(ui, &mut self.page, &mut self.search, &mut self.form, &mut form_actions);
-                    actions.extend(form_actions.into_iter().map(Action::from));
+                    settings_page(ui, &mut self.page, &mut self.search, &mut self.form, actions);
                     if std::mem::take(&mut self.form.run_setup) {
                         self.setup = Default::default();
                         self.page = Page::Setup;
@@ -643,32 +610,28 @@ impl MainWindow {
                 }
             });
         page_shown(&self.page, &mut self.form);
-        let mut form_actions = Vec::new();
-        self.form.autosave(ui.ctx(), &mut form_actions);
-        actions.extend(form_actions.into_iter().map(Action::from));
+        self.form.autosave(ui.ctx(), actions);
         self.drop_ui(ui, actions);
     }
 
     /// First-time setup, filling the window.
     fn setup_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let mut form_actions = Vec::new();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())
                     .inner_margin(egui::Margin::symmetric(32, 24)),
             )
-            .show(ui, |ui| match self.setup.ui(ui, &mut self.form, &mut form_actions) {
+            .show(ui, |ui| match self.setup.ui(ui, &mut self.form, actions) {
                 Some(crate::setup::Finish::Done) => self.page = Page::Recent,
                 Some(crate::setup::Finish::OpenSettings) => self.page = Page::Settings,
                 None => {}
             });
-        self.form.autosave(ui.ctx(), &mut form_actions);
-        actions.extend(form_actions.into_iter().map(Action::from));
+        self.form.autosave(ui.ctx(), actions);
     }
 
     /// Saves settings edited too recently to have been saved yet.
     pub fn flush_settings(&mut self) -> Option<Action> {
-        self.form.flush().map(Action::from)
+        self.form.flush()
     }
 
     /// Above the folder button: checks for updates when clicked, spins while
@@ -708,7 +671,7 @@ impl MainWindow {
             .gap(4.0)
             .show(|ui| {
                 theme::compact_menu(ui);
-                let region = egui::Button::new("Region").shortcut_text(self.hotkey.as_str());
+                let region = egui::Button::new("Region").shortcut_text(self.form.saved.hotkey.as_str());
                 if ui.add(region).clicked() {
                     actions.push(Action::Capture);
                     ui.close();
@@ -779,7 +742,7 @@ impl MainWindow {
                 }
                 ui.separator();
                 let record = egui::Button::new("Record region\u{2026}")
-                    .shortcut_text(self.record_hotkey.as_str());
+                    .shortcut_text(self.form.saved.record_hotkey.as_str());
                 if ui.add(record).clicked() {
                     actions.push(Action::Record);
                     ui.close();
@@ -922,7 +885,7 @@ fn settings_page(
     page: &mut Page,
     search: &mut crate::settings_search::Search,
     form: &mut Form,
-    actions: &mut Vec<settings_ui::Action>,
+    actions: &mut Vec<Action>,
 ) {
     // What was showing as the frame began, should the sidebar change it.
     let showing = *page;

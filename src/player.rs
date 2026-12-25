@@ -69,11 +69,7 @@ pub struct Player {
 impl Player {
     /// Starts playing `path` from the beginning.
     pub fn new(path: PathBuf, ffmpeg: &str) -> Self {
-        let ffmpeg = if ffmpeg.trim().is_empty() {
-            "ffmpeg".to_string()
-        } else {
-            ffmpeg.trim().to_string()
-        };
+        let ffmpeg = ffmpeg.to_string();
         let (tx, rx) = mpsc::channel();
         let (p, f) = (path.clone(), ffmpeg.clone());
         let _ = thread::Builder::new()
