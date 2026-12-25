@@ -111,6 +111,24 @@ fn write(entries: &[Entry]) {
     }
 }
 
+/// Adds files uploaded side by side, with one write. `place` says where a
+/// file comes among them, if it's been added: each goes where it would be if
+/// they had been uploaded one after another, whichever was done first.
+pub fn add_in_place(new: Vec<Entry>, place: &dyn Fn(&Path) -> Option<usize>) {
+    let mut entries = read();
+    insert(&mut entries, new, place);
+    write(&entries);
+}
+
+/// [`add_in_place`], to a list in memory.
+pub(crate) fn insert(entries: &mut Vec<Entry>, new: Vec<Entry>, place: &dyn Fn(&Path) -> Option<usize>) {
+    entries.retain(|e| new.iter().all(|n| n.path != e.path));
+    for n in new {
+        let later = entries.iter().position(|e| place(&e.path) > place(&n.path));
+        entries.insert(later.unwrap_or(entries.len()), n);
+    }
+}
+
 /// Whether there's no history file yet, i.e. snapr hasn't saved anything.
 pub fn is_new() -> bool {
     file().is_none_or(|f| !f.exists())
@@ -221,6 +239,31 @@ pub fn scan(folder: &Path, limit: usize, wanted: &dyn Fn() -> bool) -> Vec<(Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_uploaded_side_by_side_are_kept_in_the_order_given() {
+        let entry = |name: String| Entry::new(name.into());
+        // Two were there already.
+        let before = || vec![entry("file 3".into()), entry("old".into()), entry("file 0".into())];
+        let mut one_by_one = before();
+        for i in 0..8 {
+            one_by_one.retain(|e| e.path != Path::new(&format!("file {i}")));
+            one_by_one.push(entry(format!("file {i}")));
+        }
+        for done in [vec![vec![0, 1, 2, 3, 4, 5, 6, 7]], vec![vec![5, 1], vec![7, 0, 6], vec![2], vec![4, 3]]] {
+            let mut entries = before();
+            let mut added = Vec::new();
+            for batch in done {
+                added.extend(batch.iter().copied());
+                let place = |p: &Path| {
+                    let i = p.to_str()?.strip_prefix("file ")?.parse().ok()?;
+                    added.contains(&i).then_some(i)
+                };
+                insert(&mut entries, batch.iter().map(|i| entry(format!("file {i}"))).collect(), &place);
+            }
+            assert_eq!(entries, one_by_one);
+        }
+    }
 
     #[test]
     fn lines_round_trip() {

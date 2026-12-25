@@ -315,6 +315,13 @@ impl Template {
         self.parts.iter().any(|p| matches!(p, Part::Counter(_)))
     }
 
+    /// Whether the clock gives it another name within a second.
+    pub fn ticks(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Time("%S" | "%3f" | "%s")))
+    }
+
     /// Renders an object key for uploads: safe `/`-separated segments plus
     /// `.{ext}` (nothing if `ext` is empty), never empty.
     pub fn render_key(&self, ctx: &Context, ext: &str) -> String {
