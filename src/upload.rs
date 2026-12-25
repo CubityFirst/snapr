@@ -123,6 +123,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5);
 /// How long a host may take none of a request's body before it's given up
 /// on; as long as it gets to answer.
 const STALL: Duration = Duration::from_secs(120);
+/// How long a cancel still waits for the answer once a whole object has been
+/// sent: most come within this, and then it's simply uploaded, link and all,
+/// rather than cancelled but in the bucket.
+const LAST_ANSWER: Duration = Duration::from_millis(500);
 /// How often a request that's under way looks for a cancel.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// Parts uploaded at the same time, unless set otherwise.
@@ -246,8 +250,9 @@ impl S3Target {
         let len = body.len()?;
         progress.total.store(len, Ordering::Relaxed);
         let url = self.object_url(key)?;
-        // This one's wanted, whatever became of one cancelled earlier.
-        UNWANTED.lock().unwrap().retain(|u| *u != url);
+        // This one's wanted, whatever became of one that's cancelled.
+        let wanted = || UNWANTED.lock().unwrap().retain(|u| *u != url);
+        wanted();
         let part_size = PART_SIZE.max(len.div_ceil(MAX_PARTS).next_multiple_of(1024 * 1024));
         let client = self.client(part_size.max(MULTIPART_THRESHOLD));
         let cancelled = || progress.cancelled();
@@ -281,9 +286,13 @@ impl S3Target {
             result
         })();
         match result {
+            Ok(()) => {
+                wanted();
+                Ok(())
+            }
             Err(_) if progress.cancelled() => Err(CANCELLED.into()),
             Err(e) if e == PRECONDITION_FAILED => Err(format!("{key} {EXISTS}")),
-            r => r,
+            Err(e) => Err(e),
         }
     }
 
@@ -297,7 +306,9 @@ impl S3Target {
 }
 
 /// The objects a cancelled upload may still put in the bucket, by URL, to be
-/// deleted if it does. A new upload to the same place takes its URL out.
+/// deleted if it does. Another upload to the same place takes its URL out,
+/// when it starts and when it's done: the same file sent twice has the same
+/// ETag, so that can't tell them apart.
 static UNWANTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// How many clean-ups are running, for [`wait_for_clean_up`].
@@ -728,9 +739,17 @@ impl Client {
         let (client, key, running) = (self.clone(), key.to_string(), Cleaning::start());
         thread::spawn(move || {
             let _running = running;
-            if let Some(id) = &upload_id {
-                client.abort(&key, id);
-            }
+            let may_land = abandoned.iter().any(|(l, _)| matches!(l, Leaves::Object));
+            // Side by side, as either may take a while.
+            let was_free = thread::scope(|scope| {
+                let free = scope.spawn(|| {
+                    may_land && matches!(client.exists(&key, &|| false), Ok(Some(false)))
+                });
+                if let Some(id) = &upload_id {
+                    client.abort(&key, id);
+                }
+                free.join().unwrap_or(false)
+            });
             let mut late_part = false;
             for (leaves, answer) in abandoned {
                 let Ok(Ok(r)) = answer.recv() else { continue };
@@ -742,7 +761,11 @@ impl Client {
                     }
                     Leaves::Part => late_part = true,
                     Leaves::Object if r.body.contains("<Error>") => {}
-                    Leaves::Object => client.take_back(&key, &url),
+                    // If the name was taken, what had it is already gone, and
+                    // people may have its link: better this than nothing. (It
+                    // may also have been this upload, only just there.)
+                    Leaves::Object if was_free => client.take_back(&key, &url, r.object_etag()),
+                    Leaves::Object => eprintln!("{key} was cancelled too late, so it's still there"),
                 }
             }
             // One that arrived during the abort can outlive it.
@@ -773,10 +796,19 @@ impl Client {
     }
 
     /// Deletes an object that got there although its upload was cancelled,
-    /// unless it's been uploaded again since.
-    fn take_back(&self, key: &str, url: &str) {
+    /// if `etag`, which that upload was given, shows it's still the one
+    /// there. A file left over is a nuisance; deleting a good one is a loss.
+    fn take_back(&self, key: &str, url: &str, etag: Option<String>) {
         let result = Watch::new(CLEAN_UP_PATIENCE, &|| false, None).keep_trying(|w| {
             if !UNWANTED.lock().unwrap().iter().any(|u| u == url) {
+                return Ok(());
+            }
+            let there = self.send(&Ask::new("HEAD", key), &Arc::default(), w)?;
+            if there.status >= 500 {
+                return Err(Failure::new(format!("{} from a HEAD", there.status), Some(there.status), true));
+            }
+            let ours = there.status == 200 && etag.is_some() && there.object_etag() == etag;
+            if !ours {
                 return Ok(());
             }
             self.send(&Ask::new("DELETE", key), &Arc::default(), w).map(drop)
@@ -842,6 +874,12 @@ impl Client {
             }
             if (watch.stop)() {
                 sending.stop.store(true, Ordering::Relaxed);
+                if matches!(ask.leaves, Some(Leaves::Object))
+                    && sent == len
+                    && let Ok(Ok(r)) = answer.recv_timeout(LAST_ANSWER)
+                {
+                    return Ok(r);
+                }
                 if let Some(leaves) = ask.leaves {
                     self.abandoned.lock().unwrap().push((leaves, answer));
                 }
@@ -970,6 +1008,16 @@ struct Response {
     etag: Option<String>,
     length: Option<u64>,
     body: String,
+}
+
+impl Response {
+    /// The ETag of the object it's about, without quotes: in a header, or
+    /// for a completed multipart upload, in the answer itself.
+    fn object_etag(&self) -> Option<String> {
+        let etag = self.etag.clone().or_else(|| xml_tag(&self.body, "ETag"))?;
+        let etag = etag.replace("&quot;", "").replace("&#34;", "").replace('"', "");
+        Some(etag.trim().to_string()).filter(|e| !e.is_empty())
+    }
 }
 
 /// Sorted, encoded `name=value` pairs, for both the URL and the signature.
@@ -1342,8 +1390,11 @@ mod fake {
         Refuse,
         /// The same without reading the body, which can lose the answer.
         RefuseEarly,
-        /// It's done, and answered this much later (in ms).
-        Slow(u64),
+        /// Whatever it stores gets there this much later (in ms), and it's
+        /// answered this much after that.
+        Slow(u64, u64),
+        /// The same, but the answer has no ETag.
+        SlowNoEtag(u64, u64),
         /// The body is never read.
         Deaf,
     }
@@ -1394,8 +1445,8 @@ mod fake {
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
         let requests = log.clone();
-        // Lengths by path, and the parts of the upload under way.
-        let stored = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        // Lengths and ETags by path, and the parts of the upload under way.
+        let stored = Arc::new(Mutex::new(HashMap::<String, (usize, String)>::new()));
         let upload = Arc::new(Mutex::new(None::<HashMap<String, usize>>));
         let seen = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
         let fault = Arc::new(fault);
@@ -1403,7 +1454,7 @@ mod fake {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { break };
                 let (requests, stored, upload) = (requests.clone(), stored.clone(), upload.clone());
-                let (seen, fault) = (seen.clone(), fault.clone());
+                let (seen, fault, objects) = (seen.clone(), fault.clone(), stored.clone());
                 thread::spawn(move || {
                     let mut out = conn.try_clone().unwrap();
                     let mut r = BufReader::new(conn);
@@ -1471,6 +1522,9 @@ mod fake {
                         let mut stored = stored.lock().unwrap();
                         let mut upload = upload.lock().unwrap();
                         let gone = query.contains("uploadId") && upload.is_none();
+                        // Told apart by their length and first byte.
+                        let etag = format!("e{len}-{}", body.first().unwrap_or(&0));
+                        let mut object = None;
                         let (status, extra, text) = if fault == Fault::Busy {
                             let xml = "<Error><Code>SlowDown</Code></Error>";
                             ("503 Service Unavailable", String::new(), xml.to_string())
@@ -1479,13 +1533,16 @@ mod fake {
                         } else if chunked {
                             ("411 Length Required", String::new(), String::new())
                         } else if method == "HEAD" {
-                            let (status, len) = match stored.get(&path) {
-                                _ if !can_read => ("403 Forbidden", 0),
-                                Some(len) => ("200 OK", *len),
-                                None => ("404 Not Found", 0),
+                            let (status, len, etag) = match stored.get(&path) {
+                                _ if !can_read => ("403 Forbidden", 0, ""),
+                                Some((len, etag)) => ("200 OK", *len, etag.as_str()),
+                                None => ("404 Not Found", 0, ""),
                             };
                             // No body, as a HEAD has none.
-                            let _ = write!(out, "HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n");
+                            let _ = write!(
+                                out,
+                                "HTTP/1.1 {status}\r\nETag: \"{etag}\"\r\nContent-Length: {len}\r\n\r\n"
+                            );
                             continue;
                         } else if gone {
                             let xml = "<Error><Code>NoSuchUpload</Code></Error>";
@@ -1501,7 +1558,14 @@ mod fake {
                             if let Some(parts) = upload.as_mut().filter(|_| !query.is_empty()) {
                                 parts.insert(query.clone(), len);
                             }
-                            ("200 OK", format!("ETag: \"e{len}\"\r\n"), String::new())
+                            if query.is_empty() {
+                                object = Some((len, etag.clone()));
+                            }
+                            let header = match fault {
+                                Fault::SlowNoEtag(..) => String::new(),
+                                _ => format!("ETag: \"{etag}\"\r\n"),
+                            };
+                            ("200 OK", header, String::new())
                         } else if method == "DELETE" {
                             if query.is_empty() {
                                 stored.remove(&path);
@@ -1510,16 +1574,25 @@ mod fake {
                             }
                             ("204 No Content", String::new(), String::new())
                         } else {
-                            ("200 OK", String::new(), "<CompleteMultipartUploadResult/>".into())
+                            let parts = upload.take().unwrap();
+                            let etag = format!("{etag}-{}", parts.len());
+                            object = Some((parts.values().sum(), etag.clone()));
+                            // Escaped, as S3 does.
+                            let xml = format!(
+                                "<CompleteMultipartUploadResult><ETag>&quot;{etag}&quot;</ETag></CompleteMultipartUploadResult>"
+                            );
+                            ("200 OK", String::new(), xml)
                         };
-                        if writes && status.starts_with("200") {
-                            let parts = upload.take_if(|_| method == "POST");
-                            stored.insert(path, parts.map_or(len, |p| p.values().sum()));
-                        }
                         drop((stored, upload));
+                        if let Fault::Slow(ms, _) | Fault::SlowNoEtag(ms, _) = fault {
+                            thread::sleep(Duration::from_millis(ms));
+                        }
+                        if let Some(object) = object {
+                            objects.lock().unwrap().insert(path, object);
+                        }
                         match fault {
                             Fault::LoseAnswer => return,
-                            Fault::Slow(ms) => thread::sleep(Duration::from_millis(ms)),
+                            Fault::Slow(_, ms) | Fault::SlowNoEtag(_, ms) => thread::sleep(Duration::from_millis(ms)),
                             _ => {}
                         }
                         let _ = write!(
@@ -1553,11 +1626,12 @@ mod fake {
         fake_s3_with(true, |_, _, _| Fault::No)
     }
 
-    /// Waits for a request like this; clean-ups run in the background.
+    /// Waits for a request like this (`query` is how it starts, or empty for
+    /// none); clean-ups run in the background.
     fn arrives(log: &Log, method: &str, query: &str) -> bool {
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
-            if log.lock().unwrap().iter().any(|(m, q, _)| m == method && q.starts_with(query)) {
+            if log.lock().unwrap().iter().any(|(m, q, _)| m == method && q.starts_with(query) && q.is_empty() == query.is_empty()) {
                 return true;
             }
             thread::sleep(Duration::from_millis(10));
@@ -1650,7 +1724,7 @@ mod fake {
     #[test]
     fn cancelling_aborts_the_multipart_upload() {
         let (target, log) = fake_s3_with(true, |method, _, _| match method {
-            "PUT" => Fault::Slow(3000),
+            "PUT" => Fault::Slow(0, 3000),
             _ => Fault::No,
         });
         let (progress, body) = (Progress::default(), in_parts());
@@ -1784,8 +1858,10 @@ mod fake {
         let check = |what: &'static str| {
             let (mut target, log) = fake_s3_with(true, move |method, query, _| match what {
                 "deaf" if method == "PUT" => Fault::Deaf,
-                "slow" if method == "PUT" => Fault::Slow(3000),
-                "slow completion" if method == "POST" && query.starts_with("uploadId") => Fault::Slow(3000),
+                "slow" if method == "PUT" => Fault::Slow(2000, 1000),
+                "slow completion" if method == "POST" && query.starts_with("uploadId") => {
+                    Fault::Slow(2000, 1000)
+                }
                 "dropping" if method == "PUT" => Fault::Drop,
                 _ => Fault::No,
             });
@@ -1828,24 +1904,132 @@ mod fake {
         });
     }
 
-    /// Uploading to the same place again keeps what's there, though the
-    /// upload cancelled before it gets there late.
+    /// Uploads `len` bytes of `byte` to `a.png`.
+    fn put(target: &S3Target, byte: u8, len: usize, progress: &Progress) -> Result<(), String> {
+        target.put_object("a.png", &Body::Bytes(Arc::new(vec![byte; len])), "x/y", true, progress)
+    }
+
+    /// Sends a request about `a.png` as another computer would, unknown to
+    /// the uploads here.
+    fn elsewhere(target: &S3Target, method: &'static str, body: &[u8]) -> Response {
+        let mut watch = Watch::new(Duration::ZERO, &|| false, None);
+        let body = Arc::new(body.to_vec());
+        target.client(0).send(&Ask::new(method, "a.png"), &body, &mut watch).unwrap()
+    }
+
+    /// Cancelled with the answer on its way, it's uploaded, and says so.
     #[test]
-    fn a_cancelled_upload_leaves_the_next_one_alone() {
-        let (target, log) = fake_s3_with(true, |method, _, nth| match (method, nth) {
-            ("PUT", 0) => Fault::Slow(2000),
+    fn a_cancel_that_comes_too_late_leaves_an_upload() {
+        let (target, log) = fake_s3_with(true, |method, _, _| match method {
+            "PUT" => Fault::Slow(0, 100),
             _ => Fault::No,
         });
-        let body = Body::Bytes(Arc::new(vec![1; 1000]));
         let progress = Progress::default();
         thread::scope(|scope| {
-            let upload = scope.spawn(|| target.put_object("a.png", &body, "x/y", true, &progress));
+            let upload = scope.spawn(|| put(&target, 1, 1000, &progress));
             assert!(arrives(&log, "PUT", ""));
             progress.cancel.store(true, Ordering::Relaxed);
-            assert_eq!(upload.join().unwrap().unwrap_err(), CANCELLED);
+            upload.join().unwrap().unwrap();
         });
-        target.put_object("a.png", &body, "x/y", true, &Progress::default()).unwrap();
-        thread::sleep(Duration::from_millis(2500));
-        assert!(!log.lock().unwrap().iter().any(|r| r.0 == "DELETE"));
+        assert_eq!(elsewhere(&target, "HEAD", &[]).status, 200);
+    }
+
+    #[test]
+    fn reads_an_objects_etag() {
+        let etag = |header: Option<&str>, body: &str| {
+            let (etag, body) = (header.map(String::from), body.into());
+            Response { status: 200, etag, length: None, body }.object_etag()
+        };
+        assert_eq!(etag(Some("\"abc-2\""), "").as_deref(), Some("abc-2"));
+        assert_eq!(etag(None, "<R><ETag>&quot;abc-2&quot;</ETag></R>").as_deref(), Some("abc-2"));
+        assert_eq!(etag(None, "<R><ETag>&#34;abc-2&#34;</ETag></R>").as_deref(), Some("abc-2"));
+        assert_eq!(etag(None, "<R><ETag>\"abc-2\"</ETag></R>").as_deref(), Some("abc-2"));
+        assert_eq!(etag(Some("\"\""), ""), None);
+        assert_eq!(etag(None, ""), None);
+    }
+
+    /// An upload cancelled at the very end can still get there. Then it's
+    /// deleted, but only if it's sure to be what's there, and nothing had
+    /// that name before: people may have the link.
+    #[test]
+    fn deletes_a_late_upload_only_if_it_is_its_own() {
+        // Deleted?
+        let cases = [
+            ("ours", true),
+            ("uploaded again", false),
+            ("overlapping", false),
+            ("overlapping, same bytes", false),
+            ("replaced elsewhere", false),
+            ("there before", false),
+            ("HEAD refused", false),
+            ("no ETag", false),
+        ];
+        let check = |what: &'static str, deleted: bool| {
+            let (target, log) = fake_s3_with(true, move |method, _, nth| match (method, nth, what) {
+                // The second one ends before the first is answered.
+                ("PUT", 0, "overlapping") => Fault::Slow(0, 5000),
+                ("PUT", 1, "overlapping") => Fault::Slow(1500, 500),
+                ("PUT", 1, "overlapping, same bytes") => Fault::Slow(1500, 0),
+                // The first is what was there before.
+                ("PUT", 0, "there before") => Fault::No,
+                ("PUT", 1, "there before") => Fault::Slow(2000, 1000),
+                ("PUT", 0, "no ETag") => Fault::SlowNoEtag(2000, 1000),
+                ("PUT", 0, _) => Fault::Slow(2000, 3000),
+                // Every one after the cancel's.
+                ("HEAD", 1.., "HEAD refused") => Fault::Refuse,
+                _ => Fault::No,
+            });
+            if what == "there before" {
+                elsewhere(&target, "PUT", &[9; 10]);
+                log.lock().unwrap().clear();
+            }
+            let progress = Progress::default();
+            thread::scope(|scope| {
+                let first = scope.spawn(|| put(&target, 1, 1000, &progress));
+                assert!(arrives(&log, "PUT", ""));
+                let second = what.starts_with("overlapping").then(|| {
+                    let byte = if what == "overlapping" { 2 } else { 1 };
+                    let second = scope.spawn({
+                        let target = &target;
+                        move || put(target, byte, 1000, &Progress::default())
+                    });
+                    while log.lock().unwrap().iter().filter(|r| r.0 == "PUT").count() < 2 {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    second
+                });
+                progress.cancel.store(true, Ordering::Relaxed);
+                assert_eq!(first.join().unwrap().unwrap_err(), CANCELLED, "{what}");
+                if let Some(s) = second {
+                    s.join().unwrap().unwrap();
+                }
+            });
+            match what {
+                "uploaded again" => put(&target, 1, 1000, &Progress::default()).unwrap(),
+                "replaced elsewhere" => {
+                    while elsewhere(&target, "HEAD", &[]).status != 200 {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    elsewhere(&target, "PUT", &[2; 1000]);
+                }
+                _ => {}
+            }
+            if deleted {
+                assert!(arrives(&log, "DELETE", ""), "{what}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(6000));
+            let log = log.lock().unwrap();
+            assert!(!log.iter().any(|r| r.0 == "DELETE"), "{what}: {log:?}");
+        };
+        let wrong: Vec<_> = thread::scope(|scope| {
+            let check = &check;
+            cases
+                .map(|(what, deleted)| (what, scope.spawn(move || check(what, deleted))))
+                .into_iter()
+                .filter_map(|(what, t)| t.join().is_err().then_some(what))
+                .collect()
+        });
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }
