@@ -56,9 +56,42 @@ impl Codec {
 }
 
 struct Writer {
+    // Declared (and so dropped) before the file it writes to.
     sink: IMFSinkWriter,
+    _file: OutFile,
     video_stream: u32,
     audio_stream: Option<u32>,
+}
+
+/// The file being recorded. Closed when dropped, which the sink writer only
+/// does itself once it has finished the file: after an error or when given
+/// up on, it would stay open, and couldn't really be deleted.
+struct OutFile(IMFByteStream);
+
+impl OutFile {
+    /// Creates the file with room at the start for the index (see
+    /// `faststart`). The MP4 sink begins wherever the file is at, and its
+    /// offsets still count from the start of the file.
+    unsafe fn create(out: &Path) -> windows::core::Result<Self> {
+        unsafe {
+            let file = Self(MFCreateFile(
+                MF_ACCESSMODE_READWRITE,
+                MF_OPENMODE_DELETE_IF_EXIST,
+                MF_FILEFLAGS_NONE,
+                &HSTRING::from(out),
+            )?);
+            file.0.Write(&faststart::start())?;
+            file.0.SetCurrentPosition(faststart::ROOM)?;
+            Ok(file)
+        }
+    }
+}
+
+impl Drop for OutFile {
+    fn drop(&mut self) {
+        // SAFETY: a plain COM call; closing it twice does nothing.
+        let _ = unsafe { self.0.Close() };
+    }
 }
 
 impl MediaFoundation {
@@ -177,7 +210,8 @@ impl Encoder for MediaFoundation {
         unsafe { self.writer()?.sink.Finalize() }
             .map_err(|e| format!("couldn't finish the video file: {}", e.message()))?;
         // Closes the file. Media Foundation can put the index first itself
-        // (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but the files come out broken.
+        // (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but the files come out broken
+        // (and it would copy the whole file).
         self.writer = None;
         if let Err(e) = faststart::apply(&self.out) {
             eprintln!("couldn't move the index of {}: {e}", self.out.display());
@@ -202,11 +236,8 @@ impl Writer {
             let hardware = !matches!(codec, Codec::H264);
             writer_attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)?;
             writer_attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            let sink = MFCreateSinkWriterFromURL(
-                &HSTRING::from(out),
-                None::<&IMFByteStream>,
-                &writer_attributes,
-            )?;
+            let file = OutFile::create(out)?;
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(out), &file.0, &writer_attributes)?;
 
             let (encoded, input) = match codec {
                 Codec::Hdr(_) => (&MFVideoFormat_HEVC, &MFVideoFormat_P010),
@@ -266,6 +297,7 @@ impl Writer {
             sink.BeginWriting()?;
             Ok(Self {
                 sink,
+                _file: file,
                 video_stream,
                 audio_stream,
             })
