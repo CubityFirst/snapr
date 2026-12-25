@@ -35,6 +35,8 @@ pub struct MediaFoundation {
     codec: Codec,
     frames: u64,
     samples: u64,
+    /// The latest frame, unless it's HDR (which comes as P010 already).
+    nv12: Vec<u8>,
 }
 
 /// What the video is encoded as.
@@ -101,6 +103,10 @@ impl MediaFoundation {
             codec,
             frames: 0,
             samples: 0,
+            nv12: match codec {
+                Codec::Hdr(_) => Vec::new(),
+                _ => vec![0; video.width as usize * video.height as usize * 3 / 2],
+            },
         })
     }
 
@@ -111,31 +117,29 @@ impl MediaFoundation {
 
 impl Encoder for MediaFoundation {
     fn video(&mut self, rgba: &[u8]) -> Result<(), String> {
-        let (w, h, fps) = (
-            self.video.width as usize,
-            self.video.height as usize,
-            self.video.fps.max(1) as u64,
-        );
+        if self.codec.hdr().is_none() {
+            rgba_to_nv12(rgba, self.video.width as usize, self.video.height as usize, &mut self.nv12);
+        }
+        self.repeat(rgba)
+    }
+
+    fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+        let fps = self.video.fps.max(1) as u64;
         let time = self.frames * TICKS / fps;
         let duration = (self.frames + 1) * TICKS / fps - time;
+        let frame = if self.codec.hdr().is_some() {
+            // P010 has two bytes per sample.
+            if frame.len() != self.video.width as usize * self.video.height as usize * 3 {
+                return Err("the HDR frame has the wrong size".into());
+            }
+            frame
+        } else {
+            &self.nv12
+        };
         let writer = self.writer()?;
-        let hdr = self.codec.hdr().is_some();
-        // NV12 has a byte per sample, P010 two.
-        let len = w * h * 3 / 2 * if hdr { 2 } else { 1 };
-        if hdr && rgba.len() != len {
-            return Err("the HDR frame has the wrong size".into());
-        }
-        // SAFETY: the sample's buffer is `len` bytes, as filled in.
-        unsafe {
-            writer.write(writer.video_stream, len, time, duration, |buf| {
-                if hdr {
-                    buf.copy_from_slice(rgba)
-                } else {
-                    rgba_to_nv12(rgba, w, h, buf)
-                }
-            })
-        }
-        .map_err(|e| format!("the video encoder failed: {}", e.message()))?;
+        // SAFETY: the sample's buffer is as long as `frame`.
+        unsafe { writer.write(writer.video_stream, frame.len(), time, duration, |buf| buf.copy_from_slice(frame)) }
+            .map_err(|e| format!("the video encoder failed: {}", e.message()))?;
         self.frames += 1;
         Ok(())
     }

@@ -540,13 +540,17 @@ fn put_recorder(id: u32, recorder: Recorder, frames: Receiver<Frame>) {
 
 /// Where a recording's pictures come from.
 trait Frames {
-    /// Takes in the newest picture of the screen, if it changed.
-    fn update(&mut self) -> Result<(), String>;
+    /// The frames' width and height.
+    fn size(&self) -> (u32, u32);
+    /// Takes in the newest picture of the screen; `true` if it changed.
+    fn update(&mut self) -> Result<bool, String>;
     /// Lets go of what came in while paused.
     fn skip(&mut self);
     /// The frame to encode now, in the encoder's format, with the pointer
     /// drawn in at `cursor` (its top-left, relative to the region).
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8];
+    /// What `frame` last gave.
+    fn last(&self) -> &[u8];
     /// Stops capturing.
     fn release(self: Box<Self>) {}
 }
@@ -559,6 +563,8 @@ struct ScreenFrames {
     /// The screen as last captured, and what's sent: that plus the pointer.
     latest: Vec<u8>,
     out: Vec<u8>,
+    /// Whether the last frame sent was `out`, with the pointer drawn in.
+    pointer_in: bool,
 }
 
 /// One monitor's share of the picture.
@@ -673,6 +679,7 @@ impl ScreenFrames {
             size,
             out: first.clone(),
             latest: first,
+            pointer_in: false,
         }
     }
 
@@ -701,13 +708,19 @@ impl ScreenFrames {
 }
 
 impl Frames for ScreenFrames {
-    fn update(&mut self) -> Result<(), String> {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn update(&mut self) -> Result<bool, String> {
+        let mut changed = false;
         for part in &mut self.parts {
             match &mut part.feed {
                 Feed::Frames(_, frames) => {
                     if let Some(frame) = frames.try_iter().last() {
                         let frame_size = (frame.width, frame.height);
                         crop_into(&frame.raw, frame_size, part.region, &mut self.latest, self.size.0, part.at);
+                        changed = true;
                     }
                 }
                 #[cfg(windows)]
@@ -716,11 +729,12 @@ impl Frames for ScreenFrames {
                         let (w, h) = (part.region.w, part.region.h);
                         let whole = Rect { x: 0, y: 0, ..part.region };
                         crop_into(duplicator.picture(), (w, h), whole, &mut self.latest, self.size.0, part.at);
+                        changed = true;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn skip(&mut self) {
@@ -737,14 +751,16 @@ impl Frames for ScreenFrames {
     }
 
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8] {
-        match cursor {
-            Some((at, image)) => {
-                self.out.copy_from_slice(&self.latest);
-                cursor::blend(&mut self.out, self.size.0, self.size.1, image, at);
-                &self.out
-            }
-            None => &self.latest,
+        self.pointer_in = cursor.is_some();
+        if let Some((at, image)) = cursor {
+            self.out.copy_from_slice(&self.latest);
+            cursor::blend(&mut self.out, self.size.0, self.size.1, image, at);
         }
+        self.last()
+    }
+
+    fn last(&self) -> &[u8] {
+        if self.pointer_in { &self.out } else { &self.latest }
     }
 
     fn release(self: Box<Self>) {
@@ -756,13 +772,18 @@ impl Frames for ScreenFrames {
 #[cfg(windows)]
 struct HdrFrames {
     duplicator: crate::hdr::Duplicator,
+    size: (u32, u32),
     out: Vec<u8>,
 }
 
 #[cfg(windows)]
 impl Frames for HdrFrames {
-    fn update(&mut self) -> Result<(), String> {
-        self.duplicator.poll(0).map(drop)
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn update(&mut self) -> Result<bool, String> {
+        self.duplicator.poll(0)
     }
 
     fn skip(&mut self) {
@@ -771,6 +792,10 @@ impl Frames for HdrFrames {
 
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8] {
         self.duplicator.p010(cursor, &mut self.out);
+        &self.out
+    }
+
+    fn last(&self) -> &[u8] {
         &self.out
     }
 }
@@ -798,6 +823,7 @@ fn open_hdr(
     let encoder = encode::open_hdr(out, format, audio, info)?;
     let frames = HdrFrames {
         duplicator,
+        size: (region.w, region.h),
         out: Vec::new(),
     };
     Ok((Box::new(frames), encoder, first))
@@ -805,7 +831,9 @@ fn open_hdr(
 
 /// Feeds the encoder one frame per tick until stopped, repeating the latest
 /// frame when the screen hasn't changed (DXGI only reports changes), and
-/// with it the sound that has arrived. Time spent paused is left out of the
+/// with it the sound that has arrived. A frame that's the same as the one
+/// before is only sent again, not drawn and converted again, so recording a
+/// still screen takes little work. Time spent paused is left out of the
 /// video. With `cursor_origin` (the region's global top-left corner), the
 /// mouse pointer is drawn in. Starts `clock` along with the video.
 fn pump(
@@ -819,21 +847,28 @@ fn pump(
 ) -> Result<(), String> {
     let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
     let mut cursors = cursor::Cursors::new();
-    // The pointer's image and where it goes, relative to the region.
+    let (width, height) = frames.size();
+    // The pointer's image and where it goes, relative to the region, while
+    // any of it is in there.
     let pointer = |cursors: &mut cursor::Cursors| -> Option<((i32, i32), cursor::Image)> {
         let origin = cursor_origin?;
         let (at, image) = cursors.current()?;
-        Some(((at.0 - origin.0, at.1 - origin.1), image.clone()))
+        let (x, y) = (at.0 - origin.0, at.1 - origin.1);
+        let inside = x < width as i32 && y < height as i32 && x + image.width as i32 > 0 && y + image.height as i32 > 0;
+        inside.then(|| ((x, y), image.clone()))
     };
     // Encoders take a moment to start, mostly on their first frame. Time
     // (the sound's too) starts once that's done, or the wait would be made
     // up for by repeating that frame: a freeze.
-    let p = pointer(&mut cursors);
-    encoder.video(frames.frame(p.as_ref().map(|(at, i)| (*at, i))))?;
+    // The pointer in the last frame sent.
+    let mut drawn = pointer(&mut cursors);
+    encoder.video(frames.frame(drawn.as_ref().map(|(at, i)| (*at, i))))?;
     let mut start = Instant::now();
     clock.lock().unwrap().start();
     flags.live.store(true, Ordering::Relaxed);
     let mut written: u64 = 1;
+    // Whether the screen has changed since the last frame sent.
+    let mut changed = false;
     while !flags.stop.load(Ordering::Relaxed) {
         if flags.pause.load(Ordering::Relaxed) {
             let paused_at = Instant::now();
@@ -842,15 +877,21 @@ fn pump(
                 thread::sleep(Duration::from_millis(30));
             }
             start += paused_at.elapsed();
+            // `skip` may have taken in changes.
+            changed = true;
             continue;
         }
-        frames.update()?;
-        let p = pointer(&mut cursors);
-        let frame = frames.frame(p.as_ref().map(|(at, i)| (*at, i)));
+        changed |= frames.update()?;
         // Catch up if encoding fell behind, so the video keeps real time.
         let due = (start.elapsed().as_secs_f64() / interval.as_secs_f64()) as u64 + 1;
         while written < due {
-            encoder.video(frame)?;
+            let p = pointer(&mut cursors);
+            if changed || p != drawn {
+                encoder.video(frames.frame(p.as_ref().map(|(at, i)| (*at, i))))?;
+                (drawn, changed) = (p, false);
+            } else {
+                encoder.repeat(frames.last())?;
+            }
             written += 1;
         }
         if let Some(sound) = &mut sound {
@@ -1013,6 +1054,71 @@ mod tests {
             shades.len() as f64 / fps as f64
         );
         assert!(repeats_at_start == 0, "the video starts frozen");
+    }
+
+    /// What reached a `Counting` encoder: each new frame's first byte, or
+    /// `None` for a repeat of the one before.
+    type Sent = Arc<Mutex<Vec<Option<u8>>>>;
+
+    struct Counting(Sent);
+
+    impl Encoder for Counting {
+        fn video(&mut self, frame: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(Some(frame[0]));
+            Ok(())
+        }
+        fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+            let mut sent = self.0.lock().unwrap();
+            let last = sent.iter().rev().find_map(|s| *s);
+            assert_eq!(last, Some(frame[0]), "a repeat is of the last frame sent");
+            sent.push(None);
+            Ok(())
+        }
+        fn audio(&mut self, _: &[f32]) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Only frames where the screen changed are converted; the rest repeat
+    /// the last one, and no change is missed, however it falls between
+    /// frames.
+    #[test]
+    fn still_frames_are_repeated() {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = std::sync::mpsc::channel();
+        let flags = Arc::new(Flags::default());
+        let sent = Sent::default();
+        let (pump_flags, pump_sent) = (flags.clone(), sent.clone());
+        let pumping = thread::spawn(move || {
+            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+            let clock = Mutex::new(Clock::default());
+            pump(&mut source, 200, None, &mut Counting(pump_sent), None, &pump_flags, &clock).unwrap();
+        });
+        // Waits for the frame sent to be `shade`, then for a repeat of it.
+        let settles_on = |shade: u8| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let seen = sent.lock().unwrap().clone();
+                if seen.iter().rev().find_map(|s| *s) == Some(shade) && seen.last() == Some(&None) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{shade} never came: {seen:?}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        settles_on(0);
+        for shade in 1..=5 {
+            tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap();
+            settles_on(shade);
+        }
+        flags.stop.store(true, Ordering::Relaxed);
+        pumping.join().unwrap();
+        let new: Vec<u8> = sent.lock().unwrap().iter().flatten().copied().collect();
+        assert_eq!(new, [0, 1, 2, 3, 4, 5]);
     }
 
     /// An encoder whose `finish` succeeds or fails as told.

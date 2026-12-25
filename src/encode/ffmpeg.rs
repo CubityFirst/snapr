@@ -34,7 +34,7 @@ pub struct Ffmpeg {
     sound: Option<Sound>,
     width: usize,
     height: usize,
-    /// The frame being sent, as NV12.
+    /// The latest frame, as NV12.
     nv12: Vec<u8>,
 }
 
@@ -93,6 +93,10 @@ impl Ffmpeg {
 impl Encoder for Ffmpeg {
     fn video(&mut self, rgba: &[u8]) -> Result<(), String> {
         rgba_to_nv12(rgba, self.width, self.height, &mut self.nv12);
+        self.repeat(rgba)
+    }
+
+    fn repeat(&mut self, _: &[u8]) -> Result<(), String> {
         self.stdin
             .as_mut()
             .expect("open until finished")
