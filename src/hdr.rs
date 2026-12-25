@@ -6,6 +6,9 @@
 //! picture; they're scaled to fit by their brightest channel, so they keep
 //! their colour rather than turning white or shifting hue.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use image::RgbaImage;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -42,7 +45,13 @@ pub struct HdrDisplay {
     pub peak_nits: f32,
     adapter: IDXGIAdapter1,
     output: IDXGIOutput5,
+    /// Shared by the adapter's displays, as opening one takes a while: the
+    /// first to be captured leaves it here for the next. It goes with them,
+    /// so nothing keeps the GPU awake after a capture.
+    device: Rc<Cell<Option<Device>>>,
 }
+
+type Device = (ID3D11Device, ID3D11DeviceContext);
 
 /// The displays currently in HDR mode.
 pub fn displays() -> Vec<HdrDisplay> {
@@ -57,6 +66,7 @@ unsafe fn find() -> windows::core::Result<Vec<HdrDisplay>> {
         let mut a = 0;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
             a += 1;
+            let device = Rc::default();
             let mut o = 0;
             while let Ok(output) = adapter.EnumOutputs(o) {
                 o += 1;
@@ -83,6 +93,7 @@ unsafe fn find() -> windows::core::Result<Vec<HdrDisplay>> {
                     peak_nits: desc.MaxLuminance.max(100.0),
                     adapter: adapter.clone(),
                     output: output5,
+                    device: Rc::clone(&device),
                 });
             }
         }
@@ -147,26 +158,17 @@ unsafe fn sdr_white(device: &str) -> Option<f32> {
 impl HdrDisplay {
     /// The display's picture, tone-mapped to SDR.
     pub fn capture(&self) -> Result<RgbaImage, String> {
-        let (w, h, pixels) = self.capture_scrgb()?;
-        let mapping = ToneMap::new(self.sdr_white_nits);
-        let mut out = RgbaImage::new(w, h);
-        for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels.as_chunks::<4>().0) {
-            let rgb = mapping.apply([src[0], src[1], src[2]]);
-            dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-        Ok(out)
-    }
-
-    /// The display's picture as linear scRGB (RGBA floats).
-    pub fn capture_scrgb(&self) -> Result<(u32, u32, Vec<f32>), String> {
         // SAFETY: Direct3D calls on objects created here; the mapped
         // texture is read within its row pitch and unmapped.
         unsafe { self.duplicate() }.map_err(|e| format!("couldn't capture the HDR display: {}", e.message()))
     }
 
-    unsafe fn duplicate(&self) -> windows::core::Result<(u32, u32, Vec<f32>)> {
+    unsafe fn duplicate(&self) -> windows::core::Result<RgbaImage> {
         unsafe {
-            let (device, context) = device(&self.adapter)?;
+            let (device, context) = match self.device.take() {
+                Some(open) => open,
+                None => device(&self.adapter)?,
+            };
             let duplication = self.output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])?;
             // Frames that only move the pointer come with an empty picture;
             // wait for one with the desktop (a new duplication gets one
@@ -185,9 +187,13 @@ impl HdrDisplay {
                 }
                 let result = (|| {
                     let texture: ID3D11Texture2D = resource.as_ref().expect("acquired").cast()?;
-                    read_texture(&device, &context, &texture)
+                    read_texture(&device, &context, &texture, &ToneMap::new(self.sdr_white_nits))
                 })();
                 let _ = duplication.ReleaseFrame();
+                // One that failed isn't passed on: the GPU may have been reset.
+                if result.is_ok() {
+                    self.device.set(Some((device, context)));
+                }
                 return result;
             }
         }
@@ -371,13 +377,8 @@ impl Duplicator {
 
     /// The latest picture, tone-mapped to SDR (for a preview).
     pub fn sdr_picture(&self) -> RgbaImage {
-        let mapping = ToneMap::new(self.sdr_white_nits);
-        let mut out = RgbaImage::new(self.region.w, self.region.h);
-        for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.latest.as_chunks::<4>().0) {
-            let rgb = mapping.apply([f16_to_f32(src[0]), f16_to_f32(src[1]), f16_to_f32(src[2])]);
-            dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-        out
+        let Rect { w, h, .. } = self.region;
+        ToneMap::new(self.sdr_white_nits).picture(&self.latest, w as usize * 4, w, h)
     }
 
     /// The latest picture as HDR10 P010 (see `to_p010`), with the pointer
@@ -522,7 +523,7 @@ pub fn to_p010(
 }
 
 /// A Direct3D device on `adapter`.
-pub(crate) unsafe fn device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+pub(crate) unsafe fn device(adapter: &IDXGIAdapter1) -> windows::core::Result<Device> {
     unsafe {
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(
@@ -540,12 +541,13 @@ pub(crate) unsafe fn device(adapter: &IDXGIAdapter1) -> windows::core::Result<(I
     }
 }
 
-/// Copies an FP16 texture to memory as floats.
+/// Copies an FP16 texture to memory, tone-mapped to SDR.
 unsafe fn read_texture(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
-) -> windows::core::Result<(u32, u32, Vec<f32>)> {
+    mapping: &ToneMap,
+) -> windows::core::Result<RgbaImage> {
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
@@ -567,14 +569,14 @@ unsafe fn read_texture(
         context.CopyResource(&staging, texture);
         let mut mapped = Default::default();
         context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let (w, h) = (desc.Width as usize, desc.Height as usize);
-        let mut pixels = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), w * 8);
-            pixels.extend(row.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))));
-        }
+        // Straight from the texture, with no copy of it in between. The last
+        // row's padding may not be there.
+        let pitch = mapped.RowPitch as usize / 2;
+        let len = pitch * (desc.Height as usize - 1) + desc.Width as usize * 4;
+        let pixels = std::slice::from_raw_parts(mapped.pData as *const u16, len);
+        let picture = mapping.picture(pixels, pitch, desc.Width, desc.Height);
         context.Unmap(&staging, 0);
-        Ok((w as u32, h as u32, pixels))
+        Ok(picture)
     }
 }
 
@@ -596,28 +598,101 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// scRGB to 8-bit sRGB, with SDR white as full brightness.
-#[derive(Debug, Clone, Copy)]
-pub struct ToneMap {
-    /// scRGB value of SDR white.
-    white: f32,
+/// scRGB half floats to 8-bit sRGB, with SDR white as full brightness.
+/// `powf` for every channel of every pixel takes over half a second on a 4K
+/// display, while there are only 65,536 half floats: they're all worked out
+/// first, which takes about a millisecond.
+struct ToneMap {
+    /// Each half float's sRGB code, or `BRIGHT` if it's brighter than white.
+    codes: Vec<u16>,
+    /// Each half float where white is 1. Out-of-gamut (negative) ones are 0.
+    linear: Vec<f32>,
+    encoder: Encoder,
 }
 
+const BRIGHT: u16 = 0x100;
+
 impl ToneMap {
-    pub fn new(sdr_white_nits: f32) -> Self {
+    fn new(sdr_white_nits: f32) -> Self {
+        // scRGB value of SDR white.
+        let white = sdr_white_nits.max(1.0) / 80.0;
+        let encoder = Encoder::new();
+        let linear: Vec<f32> = (0..=u16::MAX).map(|h| (f16_to_f32(h) / white).max(0.0)).collect();
+        let codes = linear
+            .iter()
+            .map(|&c| if c > 1.0 { BRIGHT } else { encoder.encode(c) as u16 })
+            .collect();
+        Self { codes, linear, encoder }
+    }
+
+    /// The SDR picture of `w` by `h` RGBA pixels whose rows start `pitch`
+    /// half floats apart.
+    fn picture(&self, pixels: &[u16], pitch: usize, w: u32, h: u32) -> RgbaImage {
+        let mut out = RgbaImage::new(w, h);
+        for (dst, src) in out.chunks_exact_mut(w as usize * 4).zip(pixels.chunks(pitch)) {
+            for (dst, src) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                let [r, g, b] = [src[0], src[1], src[2]].map(|h| self.codes[h as usize]);
+                *dst = if (r | g | b) & BRIGHT == 0 {
+                    [r as u8, g as u8, b as u8, 255]
+                } else {
+                    self.highlight(src)
+                };
+            }
+        }
+        out
+    }
+
+    /// A pixel brighter than white: scaled down by its largest channel,
+    /// keeping the hue.
+    #[inline]
+    fn highlight(&self, src: &[u16; 4]) -> [u8; 4] {
+        let rgb = [src[0], src[1], src[2]].map(|h| self.linear[h as usize]);
+        let scale = 1.0 / rgb[0].max(rgb[1]).max(rgb[2]);
+        let [r, g, b] = rgb.map(|c| self.encoder.encode(c * scale));
+        [r, g, b, 255]
+    }
+}
+
+/// `srgb_encode` without the arithmetic.
+struct Encoder {
+    /// The least linear value with each code, and one that's never reached.
+    starts: [f32; 257],
+    /// The code at each `STEPS`th from 0 to 1.
+    guess: [u8; STEPS + 1],
+}
+
+/// Enough that no two codes start within the same step: they're closest
+/// together near black, 1 / (12.92 * 255) apart.
+const STEPS: usize = 4096;
+
+impl Encoder {
+    fn new() -> Self {
+        let mut starts = [f32::INFINITY; 257];
+        for (code, start) in starts[..256].iter_mut().enumerate() {
+            // Floats from 0 up are in the order of their bits.
+            let (mut low, mut high) = (0, 1f32.to_bits());
+            while low < high {
+                let mid = (low + high) / 2;
+                if srgb_encode(f32::from_bits(mid)) as usize >= code {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            *start = f32::from_bits(low);
+        }
         Self {
-            white: sdr_white_nits.max(1.0) / 80.0,
+            starts,
+            guess: std::array::from_fn(|i| srgb_encode(i as f32 / STEPS as f32)),
         }
     }
 
-    pub fn apply(&self, rgb: [f32; 3]) -> [u8; 3] {
-        // Out-of-gamut (negative) parts are dropped.
-        let rgb = rgb.map(|c| (c / self.white).max(0.0));
-        // Brighter than white: scale down by the largest channel, keeping
-        // the hue.
-        let m = rgb[0].max(rgb[1]).max(rgb[2]);
-        let scale = if m > 1.0 { 1.0 / m } else { 1.0 };
-        rgb.map(|c| srgb_encode(c * scale))
+    /// `linear` isn't negative. NaN (infinity scaled down) is 0, as it is in
+    /// `srgb_encode`.
+    #[inline]
+    fn encode(&self, linear: f32) -> u8 {
+        let code = self.guess[((linear * STEPS as f32) as usize).min(STEPS)];
+        code + (linear >= self.starts[code as usize + 1]) as u8
     }
 }
 
@@ -670,25 +745,117 @@ mod tests {
         }
     }
 
+    /// The half float nearest to `v`.
+    fn half(v: f32) -> u16 {
+        let off = |h: &u16| (f16_to_f32(*h) - v).abs();
+        (0..0x7C00).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap()
+    }
+
+    fn map(t: &ToneMap, rgb: [u16; 3]) -> [u8; 3] {
+        let [r, g, b, a] = t.picture(&[rgb[0], rgb[1], rgb[2], 0], 4, 1, 1).into_raw()[..] else {
+            panic!("one pixel");
+        };
+        assert_eq!(a, 255);
+        [r, g, b]
+    }
+
+    /// What the tables stand in for, worked out for each pixel.
+    fn exact(sdr_white_nits: f32, rgb: [u16; 3]) -> [u8; 3] {
+        let white = sdr_white_nits.max(1.0) / 80.0;
+        let rgb = rgb.map(|h| (f16_to_f32(h) / white).max(0.0));
+        let m = rgb[0].max(rgb[1]).max(rgb[2]);
+        let scale = if m > 1.0 { 1.0 / m } else { 1.0 };
+        rgb.map(|c| srgb_encode(c * scale))
+    }
+
     #[test]
     fn sdr_content_is_unchanged() {
         // SDR brightness at 240 nits: scRGB 3.0 is white.
         let t = ToneMap::new(240.0);
-        assert_eq!(t.apply([0.0, 0.0, 0.0]), [0, 0, 0]);
-        assert_eq!(t.apply([3.0; 3]), [255, 255, 255]);
+        assert_eq!(map(&t, [0; 3]), [0, 0, 0]);
+        assert_eq!(map(&t, [half(3.0); 3]), [255, 255, 255]);
         // Mid grey (sRGB 128 = linear 0.2158).
-        assert_eq!(t.apply([0.2158 * 3.0; 3]), [128, 128, 128]);
+        assert_eq!(map(&t, [half(0.2158 * 3.0); 3]), [128, 128, 128]);
     }
 
     #[test]
     fn highlights_keep_their_colour() {
         let t = ToneMap::new(200.0);
         let white = 200.0 / 80.0;
-        assert_eq!(t.apply([white * 5.0; 3]), [255, 255, 255]);
+        assert_eq!(map(&t, [half(white * 5.0); 3]), [255, 255, 255]);
         // A bright orange stays orange instead of turning yellow-white.
-        let orange = t.apply([white * 3.0, white * 1.5, 0.0]);
+        let orange = map(&t, [half(white * 3.0), half(white * 1.5), 0]);
         assert_eq!(orange[0], 255);
         assert!((180..195).contains(&orange[1]) && orange[2] == 0, "{orange:?}");
+    }
+
+    #[test]
+    fn every_half_float_maps_exactly() {
+        for nits in [0.0, 80.0, 200.0, 233.6, 480.0] {
+            let t = ToneMap::new(nits);
+            let white = half(nits.max(1.0) / 80.0);
+            // Next to nothing, dark, about white, a highlight, the brightest,
+            // infinity, NaN and a negative.
+            for other in [0, 0x2E66, white - 1, white, white + 1, 0x4900, 0x7BFF, 0x7C00, 0x7E00, 0xBC00] {
+                for h in 0..=u16::MAX {
+                    let rgb = [[h, other, 0x3555], [other, 0x3555, h], [0x3555, h, other]][h as usize % 3];
+                    assert_eq!(map(&t, rgb), exact(nits, rgb), "{rgb:x?} at {nits} nits");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_map_exactly() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for nits in [80.0, 200.0, 480.0] {
+            let t = ToneMap::new(nits);
+            for (w, h) in [(1, 1), (1, 7), (333, 101), (640, 3)] {
+                // Rows are padded with something that would show.
+                let pitch = w * 4 + 12;
+                let mut pixels: Vec<u16> = (0..pitch * h).map(|_| rng.u16(..0x5000)).collect();
+                pixels.truncate(pixels.len() - 12);
+                let picture = t.picture(&pixels, pitch, w as u32, h as u32);
+                for (x, y, p) in picture.enumerate_pixels() {
+                    let i = y as usize * pitch + x as usize * 4;
+                    let [r, g, b] = exact(nits, [pixels[i], pixels[i + 1], pixels[i + 2]]);
+                    assert_eq!(p.0, [r, g, b, 255], "{x},{y} of {w}x{h} at {nits} nits");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_is_exact() {
+        let e = Encoder::new();
+        let check = |bits: u32| {
+            let v = f32::from_bits(bits);
+            assert_eq!(e.encode(v), srgb_encode(v), "{v}");
+        };
+        // Around where each code and each step starts, where it could go wrong.
+        let steps = (0..=STEPS).map(|i| i as f32 / STEPS as f32);
+        for v in e.starts[..256].iter().copied().chain(steps) {
+            (v.to_bits().saturating_sub(200)..=v.to_bits() + 200).for_each(check);
+        }
+        (0..=1f32.to_bits()).step_by(9973).for_each(check);
+        assert_eq!(e.encode(f32::NAN), srgb_encode(f32::NAN));
+    }
+
+    /// Times a 4K display's tone mapping, tables included:
+    /// `cargo test --release tone_map_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tone_map_timing() {
+        let (w, h) = (3840, 2160);
+        for (what, brightest) in [("SDR", half(2.5)), ("with highlights", half(5.0))] {
+            let mut rng = fastrand::Rng::with_seed(1);
+            let pixels: Vec<u16> = (0..w * h * 4).map(|_| rng.u16(0x3000..=brightest)).collect();
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                std::hint::black_box(ToneMap::new(200.0).picture(&pixels, w * 4, w as u32, h as u32));
+            }
+            println!("4K {what}: {:?} each", start.elapsed() / 10);
+        }
     }
 }
 
