@@ -14,9 +14,11 @@ use egui_wgpu::wgpu;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::MouseButton;
 use winit::raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle,
+    HasWindowHandle, RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle,
 };
+use winit::window::Window;
 use x11rb::connection::Connection;
+use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
@@ -46,6 +48,39 @@ pub fn wanted(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
         .display_handle()
         .is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)));
     wayland && std::env::var_os("DISPLAY").is_some()
+}
+
+/// Readies a hidden winit window to be shown on X11: on top, at `at` if
+/// given, and without taking the keyboard unless `focus`. Does nothing for
+/// a Wayland window.
+///
+/// winit asks the window manager for these by message, which it ignores for
+/// a window that isn't showing yet, and moves the window without saying it
+/// was put there on purpose, so it's placed like any other. What a window
+/// manager goes by when a window appears is the properties set here.
+pub fn before_showing(window: &Window, at: Option<PhysicalPosition<i32>>, focus: bool) {
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Xlib(h) = handle.as_raw() else { return };
+    let id = h.window as u32;
+    let set = || -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, _) = XCBConnection::connect(None)?;
+        if let (Some(state), Some(above)) = (atom(&conn, b"_NET_WM_STATE"), atom(&conn, b"_NET_WM_STATE_ABOVE")) {
+            conn.change_property32(PropMode::REPLACE, id, state, AtomEnum::ATOM, &[above])?.check()?;
+        }
+        // Shown at no one's asking, which keeps it from being focused.
+        if !focus && let Some(time) = atom(&conn, b"_NET_WM_USER_TIME") {
+            conn.change_property32(PropMode::REPLACE, id, time, AtomEnum::CARDINAL, &[0])?.check()?;
+        }
+        if let Some(at) = at {
+            let mut hints = WmSizeHints::get_normal_hints(&conn, id)?.reply()?.unwrap_or_default();
+            hints.position = Some((WmSizeHintsSpecification::UserSpecified, at.x, at.y));
+            hints.set_normal_hints(&conn, id)?.check()?;
+        }
+        Ok(())
+    };
+    if let Err(e) = set() {
+        eprintln!("couldn't tell the window manager where a window goes: {e}");
+    }
 }
 
 /// A connection to XWayland, or to the X server itself on X11. Positions and sizes on it are in its pixels.

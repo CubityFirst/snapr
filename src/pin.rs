@@ -202,6 +202,8 @@ impl Pin {
         if let Some(p) = position {
             window.set_outer_position(p);
         }
+        #[cfg(target_os = "linux")]
+        crate::x11::before_showing(&window, position, true);
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);

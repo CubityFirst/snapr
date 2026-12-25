@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use egui::RichText;
 use egui_wgpu::winit::Painter;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, Touch, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
@@ -277,9 +277,12 @@ impl Toast {
         crate::record_ui::exclude_from_capture(&window);
         #[cfg(target_os = "macos")]
         not_shared(&window);
-        if let Some(pos) = corner_position(event_loop, &window) {
+        let position = corner_position(event_loop, &window);
+        if let Some(pos) = position {
             window.set_outer_position(pos);
         }
+        #[cfg(target_os = "linux")]
+        x11::before_showing(&window, position, false);
 
         let (painter, state) = egui_window::set_up(&window, ctx.clone(), gpu)
             .map_err(|e| format!("couldn't set up the preview: {e}"))?;
@@ -501,6 +504,9 @@ impl Toast {
                 MouseButton::Right => return Some(Action::Dismiss),
                 _ => {}
             },
+            // On X11, winit says where the mouse is, wherever that is, when
+            // the window gets the keyboard.
+            Pointer::Moved(position) if self.pressed_at.is_none() && !self.holds(position) => {}
             Pointer::Moved(position) => {
                 self.cursor = position;
                 // Also after a drag, which swallows the mouse's comings and goings.
@@ -517,6 +523,16 @@ impl Toast {
             Pointer::Left => self.expires_at = Some(Instant::now() + AFTER_HOVER),
         }
         None
+    }
+
+    /// Whether `position` is over the window.
+    fn holds(&self, position: PhysicalPosition<f64>) -> bool {
+        match &self.backend {
+            Backend::Winit { window, .. } => within(position, window.inner_size()),
+            // Only hears of the mouse while it's over it.
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) => true,
+        }
     }
 
     fn scale_factor(&self) -> f64 {
@@ -768,6 +784,11 @@ fn mouse_icon(ui: &mut egui::Ui, button: MouseButton) {
     icons::MOUSE.paint(ui.painter(), rect, p.text_weak);
 }
 
+/// Whether a position in a window of this size is over it.
+fn within(p: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> bool {
+    (0.0..size.width as f64).contains(&p.x) && (0.0..size.height as f64).contains(&p.y)
+}
+
 /// Bottom-right of the primary screen's work area (above the taskbar).
 fn corner_position(event_loop: &ActiveEventLoop, window: &Window) -> Option<PhysicalPosition<i32>> {
     let monitor = event_loop
@@ -837,7 +858,24 @@ pub fn preview_of(img: impl Into<image::DynamicImage>) -> egui::ColorImage {
 
 #[cfg(test)]
 mod tests {
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
     use crate::settings::ToastSize;
+
+    #[test]
+    fn only_a_mouse_over_the_window_is_within_it() {
+        let size = PhysicalSize::new(332, 226);
+        for (x, y, over) in [
+            (0.0, 0.0, true),
+            (331.5, 225.5, true),
+            (332.0, 100.0, false),
+            (100.0, 226.0, false),
+            (-1.0, 100.0, false),
+            (100.0, -400.0, false),
+        ] {
+            assert_eq!(super::within(PhysicalPosition::new(x, y), size), over, "{x}, {y}");
+        }
+    }
 
     /// Renders a preview of a 16:9 screenshot to `target/toast-preview.png`:
     /// `cargo test toast_preview -- --ignored`.
