@@ -261,11 +261,12 @@ pub enum Held {
     /// otherwise spend as long failing a second time.
     #[cfg(windows)]
     Lost(String, std::time::Instant),
-    /// Being opened again on another thread, while a capture grabs the
-    /// screen.
+    /// Being opened on another thread, while snapr starts or a capture grabs
+    /// the screen.
     #[cfg(windows)]
     Opening(std::thread::JoinHandle<Result<Gpu, String>>),
     /// It couldn't be set up when snapr started.
+    #[cfg(not(windows))]
     Failed(String),
 }
 
@@ -288,6 +289,13 @@ pub struct Kept {
 }
 
 impl Held {
+    /// Not opened until something needs it.
+    #[cfg(windows)]
+    pub fn unopened() -> Self {
+        Self::Released(None)
+    }
+
+    #[cfg(not(windows))]
     pub fn new() -> Self {
         match Gpu::new() {
             Ok(gpu) => Self::Open(gpu),
@@ -307,6 +315,7 @@ impl Held {
     /// failed too recently to try again.
     pub fn error(&self) -> Option<&str> {
         match self {
+            #[cfg(not(windows))]
             Self::Failed(e) => Some(e),
             #[cfg(windows)]
             Self::Lost(e, at) if at.elapsed() < RETRY_AFTER => Some(e),
@@ -339,6 +348,7 @@ impl Held {
         }
         match self {
             Self::Open(gpu) => Ok(gpu),
+            #[cfg(not(windows))]
             Self::Failed(e) => Err(e.clone()),
             #[cfg(windows)]
             Self::Lost(e, _) => Err(e.clone()),
@@ -353,6 +363,13 @@ impl Held {
     /// capture comes up as quickly as ever.
     #[cfg(windows)]
     pub fn open_soon(&mut self) {
+        self.open_soon_then(|| {});
+    }
+
+    /// `open_soon`, calling `done` from that thread once it's opened or
+    /// failed, for `opened` to take up.
+    #[cfg(windows)]
+    pub fn open_soon_then(&mut self, done: impl FnOnce() + Send + 'static) {
         if let Self::Lost(_, at) = self
             && at.elapsed() >= RETRY_AFTER
         {
@@ -363,11 +380,25 @@ impl Held {
             // Else `open` starts from scratch.
             if let Ok(thread) = std::thread::Builder::new()
                 .name("open-gpu".into())
-                .spawn(move || reopen(kept))
+                .spawn(move || {
+                    let gpu = reopen(kept);
+                    done();
+                    gpu
+                })
             {
                 *self = Self::Opening(thread);
             }
         }
+    }
+
+    /// Takes up what `open_soon_then` said is done, unless something already
+    /// has. Why it failed, if it did.
+    #[cfg(windows)]
+    pub fn opened(&mut self) -> Option<&str> {
+        if matches!(self, Self::Opening(_)) {
+            let _ = self.open();
+        }
+        self.error()
     }
 
     /// Whether there's a device, or one's being opened.
@@ -382,8 +413,10 @@ impl Held {
     /// over a few seconds). Only once no window draws on it.
     #[cfg(windows)]
     pub fn release(&mut self) {
-        // Opened for a capture that then failed, and never taken up.
-        if matches!(self, Self::Opening(_)) {
+        // Opened for a capture that then failed, and never taken up. One
+        // still opening after all this time isn't waited for: its driver may
+        // be stuck, and the tray would be with it.
+        if matches!(self, Self::Opening(thread) if thread.is_finished()) {
             let _ = self.open();
         }
         if !matches!(self, Self::Open(_)) {
