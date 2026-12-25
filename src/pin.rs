@@ -656,7 +656,7 @@ impl Pin {
         if path.extension().is_none() {
             path.set_extension("png");
         }
-        self.notice = Some(match self.image.save(&path) {
+        self.notice = Some(match crate::output::save_image(&path, &self.image) {
             Ok(()) => "Saved",
             Err(e) => {
                 eprintln!("couldn't save {}: {e}", path.display());

@@ -805,6 +805,29 @@ fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
     Some(png)
 }
 
+/// Saves `image` where the user chose, in the format the name asks for. The
+/// file is only touched once the picture is encoded: `RgbaImage::save`
+/// empties it first, and then can't write a JPEG, which has no transparency.
+pub fn save_image(path: &Path, image: &RgbaImage) -> Result<(), String> {
+    let format = image::ImageFormat::from_path(path).map_err(|e| e.to_string())?;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    if format == image::ImageFormat::Jpeg {
+        let on_white = |p: &image::Rgba<u8>| {
+            let alpha = p.0[3] as u32;
+            image::Rgb([0, 1, 2].map(|i| ((p.0[i] as u32 * alpha + 255 * (255 - alpha)) / 255) as u8))
+        };
+        let mut rgb = image::RgbImage::new(image.width(), image.height());
+        for (to, from) in rgb.pixels_mut().zip(image.pixels()) {
+            *to = on_white(from);
+        }
+        rgb.write_to(&mut bytes, format)
+    } else {
+        image.write_to(&mut bytes, format)
+    }
+    .map_err(|e| e.to_string())?;
+    crate::atomic::write(path, bytes.into_inner()).map_err(|e| e.to_string())
+}
+
 /// Runs a clipboard write in its own autorelease pool on macOS. The output
 /// thread runs as long as snapr and has no run loop to drain a pool, so the
 /// objects AppKit autoreleases while copying (for an image, its pixels and
@@ -1146,6 +1169,40 @@ fn open_folder(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each format the picture can be named as is written, see-through parts
+    /// white where there's no transparency, and a picture that can't be
+    /// written leaves whatever had that name alone.
+    #[test]
+    fn saves_a_picture_as_its_name_says() {
+        let dir = std::env::temp_dir().join(format!("snapr-save-image-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = RgbaImage::from_fn(16, 16, |x, _| {
+            image::Rgba(if x < 8 { [200, 30, 30, 255] } else { [0, 0, 0, 0] })
+        });
+        for name in ["a.png", "a.jpg", "a.JPEG", "a.webp", "a.bmp", "a.gif"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "an older file").unwrap();
+            save_image(&path, &picture).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let saved = image::ImageReader::open(&path).unwrap().with_guessed_format().unwrap();
+            assert_eq!(saved.format(), image::ImageFormat::from_path(&path).ok(), "{name}");
+            let saved = saved.decode().unwrap().to_rgba8();
+            assert_eq!(saved.dimensions(), (16, 16), "{name}");
+            assert!(saved.get_pixel(1, 1).0[0] > 150, "{name}");
+            if name.to_lowercase().contains(".jp") {
+                assert!(saved.get_pixel(14, 8).0[..3].iter().all(|c| *c > 240), "{name}");
+            }
+        }
+        // One pixel too wide for a JPEG.
+        let wide = RgbaImage::new(65536, 1);
+        for (name, picture) in [("b.jpg", &wide), ("b.txt", &picture)] {
+            let path = dir.join(name);
+            std::fs::write(&path, "an older file").unwrap();
+            assert!(save_image(&path, picture).is_err(), "{name}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "an older file", "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reveal_makes_the_folder_then_opens_it_off_this_thread() {
