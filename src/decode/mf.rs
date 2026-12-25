@@ -250,7 +250,8 @@ unsafe fn seek(reader: &IMFSourceReader, to: f64) -> MfResult<()> {
     }
 }
 
-/// The next sample of `stream` with its time in seconds; `None` at the end. The sample can be missing (a gap).
+/// The next sample of `stream` with its time in seconds; `None` at the end.
+/// The sample can be missing (a gap).
 unsafe fn read(reader: &IMFSourceReader, stream: u32) -> MfResult<Option<(f64, Option<IMFSample>)>> {
     let (mut flags, mut time, mut sample) = (0u32, 0i64, None);
     unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))? };
