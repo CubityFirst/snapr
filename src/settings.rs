@@ -1236,7 +1236,16 @@ mod tests {
     }
 
     #[test]
-    fn capture_hotkeys_have_their_own_ids() {
+    fn capture_hotkeys_round_trip() {
+        // Without keys, as they're saved until they're given some.
+        let settings = Settings {
+            tool_hotkeys: ToolAction::CAPTURES
+                .map(|action| ToolHotkey { action, hotkey: String::new() })
+                .to_vec(),
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings, "{text}");
         let ids: std::collections::HashSet<_> = ToolAction::CAPTURES.map(ToolAction::id).into();
         assert_eq!(ids.len(), ToolAction::CAPTURES.len());
     }
@@ -1302,6 +1311,8 @@ mod tests {
     fn window_keys_default_for_older_configs() {
         let old: Settings = toml::from_str("hotkey = \"Alt + Shift + KeyS\"").unwrap();
         assert_eq!(*old.keys, Keys::default());
+        assert_eq!(old.keys.tools.pen, "KeyP");
+        assert_eq!(old.keys.pin.zoom_reset, "Digit0");
         assert!(old.keys.window_zoom);
         // A table with only some keys: the rest are the defaults.
         let some: Settings = toml::from_str("[keys.tools]\npen = \"KeyQ\"\n").unwrap();
