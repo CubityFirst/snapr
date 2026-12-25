@@ -205,6 +205,13 @@ pub struct TextOptions {
     pub outline: bool,
 }
 
+impl TextOptions {
+    /// How wide the outline's line is; half of it is outside the letters.
+    fn edge(&self) -> f32 {
+        (self.size as f32 * 0.16).max(3.0)
+    }
+}
+
 /// The text sizes offered, in pixels per em.
 pub const TEXT_SIZES: std::ops::RangeInclusive<u16> = 10..=160;
 
@@ -945,14 +952,20 @@ impl Annotation {
             };
         }
         if let Some(r) = self.text_box() {
-            // The outline, and the dashed box and caret while typing.
+            // The dashed box and caret while typing.
             let pad = TEXT_PAD + 3;
-            return Rect {
+            let typing = Rect {
                 x: r.x - pad,
                 y: r.y - pad,
                 w: r.w + 2 * pad as u32,
                 h: r.h + 2 * pad as u32,
             };
+            // Some fonts' letters reach out of it, and big ones' outlines do.
+            let letters = self.text_layout().and_then(|(_, layout)| layout.path).map(|p| p.bounds());
+            return letters.map_or(typing, |b| {
+                let pad = self.style.text.edge() / 2.0 + 1.0;
+                typing.union(&area_around([(b.left(), b.top()), (b.right(), b.bottom())], pad))
+            });
         }
         if let Shape::Step(c, _, tip) = self.shape {
             let r = self.step_radius() + 2.0;
@@ -993,13 +1006,67 @@ impl Annotation {
         area_around(pts, pad)
     }
 
-    /// The areas [`Self::draw_active`] can touch, in global pixels: for a big
-    /// outline, along its lines and not what's inside it.
+    /// The part of a `canvas` with its top-left at `origin` that it blurs or
+    /// pixelates, in canvas pixels. `None` for everything else.
+    fn hides(&self, canvas: Rect, origin: (i32, i32)) -> Option<Rect> {
+        let (Shape::Blur(a, b) | Shape::Pixelate(a, b)) = &self.shape else {
+            return None;
+        };
+        let local = |p: &Point| ((p.0 - origin.0 as f32) as f64, (p.1 - origin.1 as f32) as f64);
+        Rect::from_points(local(a), local(b)).intersect(&canvas)
+    }
+
+    /// How much of `all`, the area it hides, has to be hidden again for what's
+    /// in `areas` to come out as if all of it had been. The pixels of `areas`
+    /// are made from pixels in there, and affect no others.
+    fn hide_again(&self, all: Rect, areas: &[Rect]) -> Option<Rect> {
+        let part = areas.iter().filter_map(|r| r.intersect(&all)).reduce(|a, b| a.union(&b))?;
+        let (x0, y0, x1, y1) = match self.shape {
+            Shape::Blur(..) => {
+                // Three passes, each taking in this much more all round.
+                let reach = 3 * self.style.size.blur_radius() as i32;
+                (part.x - reach, part.y - reach, part.right() + reach, part.bottom() + reach)
+            }
+            // The blocks are shuffled over the whole area.
+            _ if self.style.pixelate.secure => return Some(all),
+            _ => {
+                // Whole blocks, which start at the area's corner.
+                let block = self.style.pixelate.block as i32;
+                let start = |v: i32, from: i32| from + (v - from) / block * block;
+                let end = |v: i32, from: i32| start(v + block - 1, from);
+                (start(part.x, all.x), start(part.y, all.y), end(part.right(), all.x), end(part.bottom(), all.y))
+            }
+        };
+        Rect { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 }.intersect(&all)
+    }
+
+    /// Blurs or pixelates `r` (local pixels): all of what it hides, or the
+    /// part [`Self::hide_again`] says.
+    fn hide(&self, pm: &mut Pixmap, r: Rect) {
+        if matches!(self.shape, Shape::Blur(..)) {
+            blur(pm, r, self.style.size.blur_radius());
+        } else {
+            let opts = self.style.pixelate;
+            pixelate(pm, r, opts.block, opts.secure.then_some(self.seed));
+        }
+    }
+
+    /// The areas [`Self::draw`] can touch, in global pixels.
+    fn drawn_areas(&self) -> Vec<Rect> {
+        match self.shape {
+            // Only outlines while they're dragged.
+            Shape::Blur(..) | Shape::Pixelate(..) => vec![self.bounds()],
+            _ => self.active_areas(),
+        }
+    }
+
+    /// The areas [`Self::draw_active`] can touch, in global pixels: for a
+    /// stroke or a big outline, along its lines and not what's inside it.
     fn active_areas(&self) -> Vec<Rect> {
         let mut areas = Vec::new();
         let pad = self.stroke_width() / 2.0 + 2.0;
         match &self.shape {
-            Shape::Line(..) | Shape::Arrow(..) => {
+            Shape::Pen(_) | Shape::Highlighter(_) | Shape::Line(..) | Shape::Arrow(..) => {
                 let (lines, heads) = self.ring_shape().unwrap_or_default();
                 lines.iter().for_each(|p| add_areas_along(&mut areas, p, pad));
                 for head in heads {
@@ -1148,30 +1215,10 @@ impl Annotation {
                     pm.stroke_path(&path, &paint, &stroke, id, None);
                 }
             }
-            Shape::Blur(a, b) | Shape::Pixelate(a, b) => {
-                let r = Rect::from_points(
-                    (
-                        (a.0 - origin.0 as f32) as f64,
-                        (a.1 - origin.1 as f32) as f64,
-                    ),
-                    (
-                        (b.0 - origin.0 as f32) as f64,
-                        (b.1 - origin.1 as f32) as f64,
-                    ),
-                );
-                let Some(r) = r.intersect(&Rect {
-                    x: 0,
-                    y: 0,
-                    w: pm.width(),
-                    h: pm.height(),
-                }) else {
-                    return;
-                };
-                if matches!(self.shape, Shape::Blur(..)) {
-                    blur(pm, r, self.style.size.blur_radius());
-                } else {
-                    let opts = self.style.pixelate;
-                    pixelate(pm, r, opts.block, opts.secure.then_some(self.seed));
+            Shape::Blur(..) | Shape::Pixelate(..) => {
+                let canvas = Rect { x: 0, y: 0, w: pm.width(), h: pm.height() };
+                if let Some(r) = self.hides(canvas, origin) {
+                    self.hide(pm, r);
                 }
             }
             Shape::ClipSelect(a, b) | Shape::TextSelect(a, b) => {
@@ -1655,7 +1702,7 @@ fn draw_text(
         } else {
             edge.set_color_rgba8(255, 255, 255, 230);
         }
-        pm.stroke_path(&path, &edge, &round((px * 0.16).max(3.0)), id, None);
+        pm.stroke_path(&path, &edge, &round(opts.edge()), id, None);
     }
     let mut paint = Paint {
         anti_alias: true,
@@ -2232,7 +2279,7 @@ struct Edit {
     /// Where it was in the list, so it goes back at the same depth.
     index: usize,
     /// How it was, for undo and cancel.
-    original: Annotation,
+    original: Arc<Annotation>,
     kind: EditKind,
 }
 
@@ -2258,10 +2305,11 @@ pub struct Canvas {
     base: Pixmap,
     committed: Pixmap,
     frame: Pixmap,
-    annotations: Vec<Annotation>,
+    /// Never changed in place, only replaced: the states below share them.
+    annotations: Vec<Arc<Annotation>>,
     /// Earlier and undone states of `annotations`.
-    undo: Vec<Vec<Annotation>>,
-    redo: Vec<Vec<Annotation>>,
+    undo: Vec<Vec<Arc<Annotation>>>,
+    redo: Vec<Vec<Arc<Annotation>>>,
     active: Option<Annotation>,
     /// The annotation being bent or moved, if any.
     editing: Option<Edit>,
@@ -2463,6 +2511,77 @@ impl Canvas {
         self.dirty = vec![self.bounds()];
     }
 
+    /// Redraws what's different now that the annotations in `changed` were
+    /// added or taken away, the lowest of them at `from` in the list.
+    ///
+    /// It comes out exactly as [`Self::replay`] would have it. For that,
+    /// everything that shows there is drawn whole, where it is on the canvas
+    /// (cut off at the area's edge or drawn on a smaller picture, curves are
+    /// rounded differently), then what that drew around it is put back.
+    fn redraw_changed(&mut self, from: usize, changed: &[Arc<Annotation>]) {
+        let (origin, canvas) = (self.origin(), self.bounds());
+        let drawn = |a: &Annotation| a.drawn_areas().into_iter().filter_map(|r| self.local(r)).collect::<Vec<_>>();
+        // What comes out different: blurs over a change spread it.
+        let mut areas = Vec::new();
+        changed.iter().flat_map(|a| drawn(a)).for_each(|r| add_area(&mut areas, r));
+        for a in &self.annotations[from..] {
+            if let Some(part) = a.hides(canvas, origin).and_then(|all| a.hide_again(all, &areas)) {
+                add_area(&mut areas, part);
+            }
+        }
+        // From the top down, what has to be drawn for that, and where it has
+        // to be right: under a blur, a little further out.
+        let mut right = areas.clone();
+        let mut over = Vec::new();
+        let mut draw = Vec::new();
+        for a in self.annotations.iter().rev() {
+            if let Some(all) = a.hides(canvas, origin) {
+                if let Some(part) = a.hide_again(all, &right) {
+                    add_area(&mut right, part);
+                    draw.push((a, Some(part)));
+                }
+                continue;
+            }
+            // Its box first: where a long stroke's lines go takes a while.
+            let shows = |r: &Rect| right.iter().any(|q| q.intersect(r).is_some());
+            if !self.local(a.bounds()).is_some_and(|r| shows(&r)) {
+                continue;
+            }
+            let on = drawn(a);
+            if on.iter().any(shows) {
+                on.into_iter().for_each(|r| add_area(&mut over, r));
+                draw.push((a, None));
+            }
+        }
+        // Drawn on the frame, for `committed` to stay right all round it.
+        right.iter().for_each(|&r| copy_rect(&self.base, &mut self.frame, r));
+        for (a, part) in draw.into_iter().rev() {
+            match part {
+                Some(part) => a.hide(&mut self.frame, part),
+                None => a.draw(&mut self.frame, origin),
+            }
+        }
+        areas.iter().for_each(|&r| copy_rect(&self.frame, &mut self.committed, r));
+        right.into_iter().chain(over).for_each(|r| copy_rect(&self.committed, &mut self.frame, r));
+        // The active annotation goes back on top.
+        self.active_areas.extend(areas);
+        self.shown = None;
+        self.refresh_active();
+    }
+
+    /// Changes the annotations to `to`, an earlier or undone state of them.
+    /// Returns what they were.
+    fn swap_annotations(&mut self, to: Vec<Arc<Annotation>>) -> Vec<Arc<Annotation>> {
+        let was = std::mem::replace(&mut self.annotations, to);
+        let now = &self.annotations;
+        let same = |(a, b): &(&Arc<Annotation>, &Arc<Annotation>)| Arc::ptr_eq(a, b);
+        let from = was.iter().zip(now).take_while(same).count();
+        let after = was[from..].iter().rev().zip(now[from..].iter().rev()).take_while(same).count();
+        let changed = [&was[from..was.len() - after], &now[from..now.len() - after]].concat();
+        self.redraw_changed(from, &changed);
+        was
+    }
+
     /// The freehand stroke being drawn, in canvas pixels, if one is.
     fn freehand(&self) -> Option<(Vec<Point>, Paint<'static>, Stroke)> {
         let a = self.active.as_ref()?;
@@ -2613,8 +2732,8 @@ impl Canvas {
             original: a.clone(),
             kind,
         });
-        self.active = Some(a);
-        self.replay();
+        self.active = Some(Annotation::clone(&a));
+        self.redraw_changed(i, &[a]);
     }
 
     /// Picks up the topmost shape drawn with `tool` with a node within
@@ -2713,8 +2832,8 @@ impl Canvas {
         };
         self.undo.push(self.annotations.clone());
         self.redo.clear();
-        self.annotations.remove(i);
-        self.replay();
+        let gone = self.annotations.remove(i);
+        self.redraw_changed(i, &[gone]);
         true
     }
 
@@ -2956,6 +3075,7 @@ impl Canvas {
         let edited = self.active.as_ref().filter(|_| self.editing.is_some());
         self.annotations
             .iter()
+            .map(|a| &**a)
             .chain(edited)
             .flat_map(|a| a.bend_nodes(tool))
             .collect()
@@ -3023,10 +3143,11 @@ impl Canvas {
             self.undo.push(before);
             self.redo.clear();
             // Text typed away to nothing is gone.
-            if !a.is_empty() {
-                self.annotations.insert(edit.index, a);
+            let dropped = (!a.is_empty()).then(|| Arc::new(a));
+            if let Some(a) = &dropped {
+                self.annotations.insert(edit.index, a.clone());
             }
-            self.replay();
+            self.redraw_changed(edit.index, dropped.as_slice());
             return;
         }
         self.refresh_active();
@@ -3044,15 +3165,15 @@ impl Canvas {
         }
         self.undo.push(self.annotations.clone());
         self.redo.clear();
-        self.annotations.push(a);
+        self.annotations.push(Arc::new(a));
     }
 
     pub fn cancel_active(&mut self) {
         self.typing = false;
         self.active = None;
         if let Some(edit) = self.editing.take() {
-            self.annotations.insert(edit.index, edit.original);
-            self.replay();
+            self.annotations.insert(edit.index, edit.original.clone());
+            self.redraw_changed(edit.index, &[edit.original]);
         } else {
             self.refresh_active();
         }
@@ -3068,17 +3189,15 @@ impl Canvas {
 
     pub fn undo(&mut self) {
         if let Some(before) = self.undo.pop() {
-            self.redo
-                .push(std::mem::replace(&mut self.annotations, before));
-            self.replay();
+            let was = self.swap_annotations(before);
+            self.redo.push(was);
         }
     }
 
     pub fn redo(&mut self) {
         if let Some(after) = self.redo.pop() {
-            self.undo
-                .push(std::mem::replace(&mut self.annotations, after));
-            self.replay();
+            let was = self.swap_annotations(after);
+            self.undo.push(was);
         }
     }
 
