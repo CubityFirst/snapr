@@ -172,6 +172,7 @@ pub fn upload(mut args: impl Iterator<Item = String>) -> i32 {
             }
         }
     }
+    crate::upload::wait_for_clean_up();
     status
 }
 

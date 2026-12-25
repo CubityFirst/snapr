@@ -144,6 +144,8 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, unit: SpeedUnit) {
     }
     if cancelling {
         text += " \u{00b7} cancelling\u{2026}";
+    } else if t.progress.retrying.load(Ordering::Relaxed) {
+        text += " \u{00b7} trying again\u{2026}";
     } else if sent >= total && total > 0 {
         text += " \u{00b7} finishing\u{2026}";
     } else if rate > 0.0 && sent > 0 {

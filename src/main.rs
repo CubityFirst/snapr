@@ -1485,7 +1485,11 @@ impl App {
                 } else {
                     String::new()
                 };
-                let target = upload.target(secret);
+                let mut target = upload.target(secret);
+                // A wrong address should say so at once.
+                if let crate::upload::Target::S3(t) = &mut target {
+                    t.patience = Duration::ZERO;
+                }
                 if icon || !upload.deletable() {
                     const SIZE: u32 = 256;
                     let image = image::RgbaImage::from_raw(SIZE, SIZE, crate::tray::icon_rgba(SIZE))
