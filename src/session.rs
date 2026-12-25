@@ -189,6 +189,8 @@ pub struct Session {
     pub style: Style,
     /// What the image redaction tool covers areas with; black boxes without.
     pub redact_image: Option<RedactImage>,
+    /// Said while the tool is picked and there's no picture: why not.
+    pub redact_hint: &'static str,
     /// The keys that pick the tools, set in Settings.
     pub tool_keys: Arc<ToolKeys>,
     modifiers: ModifiersState,
@@ -305,6 +307,7 @@ impl Session {
             tool,
             style,
             redact_image: None,
+            redact_hint: crate::redact_picture::NOT_CHOSEN,
             tool_keys: Arc::default(),
             modifiers: ModifiersState::empty(),
             close_on_right_release: false,
@@ -509,10 +512,7 @@ impl Session {
                 })
                 .or_else(|| {
                     (self.annotate && self.tool == Tool::Image && self.redact_image.is_none())
-                        .then_some(
-                            "No redaction image chosen \u{2014} pick one in Settings. \
-                             Drawing black boxes for now.",
-                        )
+                        .then_some(self.redact_hint)
                 })
                 .filter(|_| !dragging && on_this_monitor),
             cursor_info: self
@@ -659,7 +659,7 @@ impl Session {
         let Some(canvas) = &mut self.canvas else {
             return;
         };
-        let Some((mut dirty, pixmap)) = canvas.take_dirty() else {
+        let Some((mut areas, pixmap)) = canvas.take_dirty() else {
             return;
         };
         let (w, h) = (pixmap.width(), pixmap.height());
@@ -696,45 +696,36 @@ impl Session {
                 o.set_layer(gpu, &view);
             }
             self.layer = Some(Layer { texture, size });
-            dirty = Rect { x: 0, y: 0, w, h };
+            areas = vec![Rect { x: 0, y: 0, w, h }];
         }
         let layer = self.layer.as_ref().expect("just created");
-        // Send only the changed rectangle, not whole rows of the canvas.
-        let packed: Vec<u8>;
-        let (data, row_bytes) = if dirty.w == w {
-            let offset = (dirty.y as u32 * w * 4) as usize;
-            (&pixmap.data()[offset..], w * 4)
-        } else {
-            let (stride, x0, len) = (w as usize * 4, dirty.x as usize * 4, dirty.w as usize * 4);
-            packed = (dirty.y as usize..dirty.bottom() as usize)
-                .flat_map(|y| &pixmap.data()[y * stride + x0..y * stride + x0 + len])
-                .copied()
-                .collect();
-            (&packed[..], dirty.w * 4)
-        };
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &layer.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: dirty.x as u32,
-                    y: dirty.y as u32,
-                    z: 0,
+        // Send only the changed areas, not whole rows of the canvas: wgpu
+        // copies just their part of each row.
+        for r in areas {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &layer.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: dirty.w,
-                height: dirty.h,
-                depth_or_array_layers: 1,
-            },
-        );
+                pixmap.data(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: (r.y as u64 * w as u64 + r.x as u64) * 4,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: r.w,
+                    height: r.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     pub fn window_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> Outcome {
@@ -1362,6 +1353,15 @@ impl Session {
         Outcome::Continue
     }
 
+    /// Covers areas with this picture from now on, or with black boxes and
+    /// says why. Those covered already stay as they are.
+    pub fn set_redact_image(&mut self, image: Option<RedactImage>, hint: &'static str) {
+        let before = self.snap();
+        self.redact_image = image;
+        self.redact_hint = hint;
+        self.invalidate(before, true);
+    }
+
     /// Fires postponed redraws that are due; returns when to wake next.
     pub fn poll(&mut self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
@@ -1429,6 +1429,7 @@ mod tests {
             tool,
             style: Style::default(),
             redact_image: None,
+            redact_hint: crate::redact_picture::NOT_CHOSEN,
             tool_keys: Arc::default(),
             modifiers: ModifiersState::empty(),
             close_on_right_release: false,
@@ -1444,6 +1445,40 @@ mod tests {
         s.on_press();
         s.on_move(to);
         s.on_release();
+    }
+
+    /// The picture arriving partway through covers what's drawn after it;
+    /// what was covered before stays covered as it was.
+    #[test]
+    fn a_redaction_image_that_arrives_late_changes_nothing_covered() {
+        let picture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/late-redaction.png");
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&picture).unwrap();
+        let picture = RedactImage::load(&picture, false).unwrap();
+        let screen = RgbaImage::from_pixel(100, 100, image::Rgba([10, 200, 30, 255]));
+        let mut s = session(Canvas::new(Rect { x: 0, y: 0, w: 100, h: 100 }, screen), Tool::Image);
+        // As a press does, with an overlay there.
+        let press = |s: &mut Session, p| {
+            let a = Annotation::new(s.tool, s.style, p).unwrap().with_image(s.redact_image.clone());
+            s.canvas.as_mut().unwrap().begin(a);
+            s.grab = Grab::Draw;
+        };
+        let drag = |s: &mut Session, p| s.canvas.as_mut().unwrap().drag_to(p, false);
+        press(&mut s, (10.0, 10.0));
+        drag(&mut s, (40.0, 40.0));
+        s.on_release();
+        // In the middle of a drag, too.
+        press(&mut s, (50.0, 10.0));
+        drag(&mut s, (60.0, 20.0));
+        s.set_redact_image(Some(picture), "");
+        drag(&mut s, (90.0, 40.0));
+        s.on_release();
+        press(&mut s, (10.0, 60.0));
+        drag(&mut s, (40.0, 90.0));
+        s.on_release();
+        let image = s.canvas.as_mut().unwrap().image();
+        let at = |x, y| image.get_pixel(x, y).0;
+        assert_eq!((at(25, 25), at(75, 25)), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        assert_eq!(at(25, 75), [255, 0, 0, 255]);
     }
 
     #[test]

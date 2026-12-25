@@ -2,18 +2,22 @@
 //! prints their links, for scripts and AI agents. Keys stay in the
 //! credential store; nothing but the links is printed.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Arguments;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
-use crate::history::{self, Remote};
+use crate::history::{self, Entry, Remote};
 use crate::settings::{Loaded, Settings, Upload};
-use crate::upload::{Body, Progress};
+use crate::side_by_side::{self, Ended, Ready};
+use crate::upload::{Body, Target};
 use crate::clipboard_upload::{self, Contents};
-use crate::{naming, output, policy, secrets};
+use crate::{interrupt, naming, output, policy, secrets};
 
 const HELP: &str = "snapr upload - upload files and print their links
 
@@ -136,41 +140,27 @@ pub fn upload(mut args: impl Iterator<Item = String>) -> i32 {
     } else {
         String::new()
     };
-    let target = upload.target(secret);
-
-    for item in items {
-        let name = name.as_deref();
-        let (what, result) = match item {
-            Item::File(file) => {
-                let result = std::path::absolute(&file)
-                    .map_err(|e| e.to_string())
-                    .and_then(|path| send(upload, &target, &key, name, force, &path));
-                (file.display().to_string(), result)
-            }
-            Item::Image(image) => {
-                let result = send_image(&settings, upload, &target, &key, name, force, &image);
-                ("the clipboard's image".into(), result)
-            }
-            Item::Text(text) => {
-                let mut ctx = naming::Context::new(chrono::Local::now());
-                ctx.title = Some(clipboard_upload::TEXT_TITLE.into());
-                let object = object_key(&key, name, "txt", &ctx);
-                let body = Body::Bytes(Arc::new(text.into_bytes()));
-                ("the clipboard's text".into(), put(upload, &target, &object, &body, "txt", force))
-            }
-        };
-        match result {
-            Ok(url) => say(format_args!("{url}")),
-            Err(e) => {
-                let hint = if e.ends_with(crate::upload::EXISTS) {
-                    " (--force replaces it)"
-                } else {
-                    ""
-                };
-                warn(format_args!("snapr upload: {what}: {e}{hint}"));
-                status = 1;
-            }
+    let sender = Sender {
+        settings: &settings,
+        upload: Arc::new(upload.clone()),
+        target: upload.target(secret),
+        key: &key,
+        name: name.as_deref(),
+        force,
+        given: HashSet::new(),
+    };
+    interrupt::watch();
+    let print = |line: Result<String, String>| match line {
+        Ok(url) => say(format_args!("{url}")),
+        Err(e) => {
+            warn(format_args!("snapr upload: {e}"));
+            status = 1;
         }
+    };
+    let stopped = sender.send_all(items, &interrupt::came, history::add_in_place, print);
+    crate::upload::wait_for_clean_up();
+    if stopped {
+        interrupt::end();
     }
     status
 }
@@ -182,81 +172,205 @@ enum Item {
     Text(String),
 }
 
-/// Uploads an image from the clipboard: saved first as a screenshot would
-/// be, if they are, and then sent as that file; else sent as a PNG with
-/// nothing kept.
-fn send_image(
-    settings: &Settings,
-    upload: &Upload,
-    target: &crate::upload::Target,
-    key: &naming::Template,
-    name: Option<&str>,
-    force: bool,
-    image: &RgbaImage,
-) -> Result<String, String> {
-    let mut ctx = naming::Context::new(chrono::Local::now());
-    (ctx.width, ctx.height) = image.dimensions();
-    if settings.save_to_folder {
-        let naming = settings.naming()?;
-        if naming.uses_counter() {
-            ctx.counter = output::next_counter();
+impl Item {
+    /// What it's called in errors.
+    fn name(&self) -> String {
+        match self {
+            Item::File(file) => file.display().to_string(),
+            Item::Image(_) => "the clipboard's image".into(),
+            Item::Text(_) => "the clipboard's text".into(),
         }
-        let path = naming.path_for(&ctx);
-        let saved = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .map_err(|e| e.to_string())
-            .and_then(|()| image.save(&path).map_err(|e| e.to_string()));
-        if let Err(e) = saved {
-            return Err(format!("couldn't save {}: {e}", path.display()));
-        }
-        return send(upload, target, key, name, force, &path);
     }
-    let mut png = Vec::new();
-    image
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| format!("couldn't encode it: {e}"))?;
-    let object = object_key(key, name, "png", &ctx);
-    put(upload, target, &object, &Body::Bytes(Arc::new(png)), "png", force)
 }
 
-/// Sends `body` as `object`; returns its link.
-fn put(
-    upload: &Upload,
-    target: &crate::upload::Target,
-    object: &str,
-    body: &Body,
-    ext: &str,
+/// An item ready to be named and sent.
+struct Checked {
+    /// The file, for Recent, if it is one.
+    path: Option<PathBuf>,
+    body: Body,
+    ext: String,
+    ctx: naming::Context,
+    /// When it was first to be named.
+    since: Instant,
+}
+
+/// How many files go to a bucket at the same time (see `side_by_side` for
+/// what else limits it).
+const AT_ONCE: usize = 16;
+/// The same for Pomf hosts. They're small and public, and one that finds it
+/// too much turns files away, which can't be tried again without risking
+/// having them there twice.
+const POMF_AT_ONCE: usize = 2;
+/// How long to wait for a file's name to differ from those already given out.
+const NEXT_TICK: Duration = Duration::from_millis(1100);
+
+/// What uploads the items.
+struct Sender<'a> {
+    settings: &'a Settings,
+    upload: Arc<Upload>,
+    target: Target,
+    key: &'a naming::Template,
+    name: Option<&'a str>,
     force: bool,
-) -> Result<String, String> {
-    upload.put(target, object, body, output::content_type(ext), force, &Progress::default())
+    /// The names given out so far.
+    given: HashSet<String>,
 }
 
-/// The object key: `name` (checked before anything was sent), or else
-/// rendered from the destination's key template.
-fn object_key(key: &naming::Template, name: Option<&str>, ext: &str, ctx: &naming::Context) -> String {
-    match name {
-        Some(n) => object_name(n, ext).expect("a name"),
-        None => {
-            let mut ctx = ctx.clone();
-            if key.uses_counter() && ctx.counter == 0 {
+impl Sender<'_> {
+    /// Uploads `items` side by side, and has `print` print each one's link or
+    /// error in the order given. The files among them go in Recent, through
+    /// `record`, as soon as they're uploaded. Returns whether `stop` ended it
+    /// early.
+    fn send_all(
+        mut self,
+        items: Vec<Item>,
+        stop: &dyn Fn() -> bool,
+        record: impl Fn(Vec<Entry>, &dyn Fn(&Path) -> Option<usize>),
+        mut print: impl FnMut(Result<String, String>),
+    ) -> bool {
+        let bucket = matches!(self.target, Target::S3(_));
+        let at_once = if bucket { AT_ONCE } else { POMF_AT_ONCE };
+        if items.len() > 1 {
+            self.target.share_connections(at_once);
+        }
+        let names: Vec<String> = items.iter().map(Item::name).collect();
+        // Each file's path and object key, for Recent.
+        let sent = RefCell::new(vec![None; items.len()]);
+        // Where files in Recent come among the items.
+        let mut places = HashMap::<PathBuf, usize>::new();
+        let deletable = self.upload.deletable().then(|| self.upload.id.clone());
+        let count = items.len();
+        let mut items = items.into_iter();
+        let mut unnamed = None;
+        let prepare = |i: usize| {
+            let mut item = match unnamed.take() {
+                Some(item) => item,
+                None => self.check(items.next().expect("one of them"))?,
+            };
+            let Some(object) = self.object_key(&mut item) else {
+                unnamed = Some(item);
+                return Ok(None);
+            };
+            let Checked { path, body, ext, .. } = item;
+            sent.borrow_mut()[i] = path.map(|p| (p, object.clone()));
+            // One that can't be read says so when it's sent.
+            let len = body.len().unwrap_or(0);
+            let (upload, target, force) = (self.upload.clone(), self.target.clone(), self.force);
+            Ok(Some(Ready {
+                name: bucket.then(|| object.clone()),
+                len,
+                held: self.target.held(len),
+                send: Box::new(move |progress| {
+                    upload.put(&target, &object, &body, output::content_type(&ext), force, progress)
+                }),
+            }))
+        };
+        let ended = |ended: &[Ended]| {
+            let mut new = Vec::new();
+            for (i, result) in ended {
+                let Ok(url) = result else { continue };
+                let Some((path, key)) = sent.borrow_mut()[*i].take() else { continue };
+                // The same file given twice is listed where it's last.
+                if places.get(&path).is_some_and(|p| p > i) {
+                    continue;
+                }
+                places.insert(path.clone(), *i);
+                new.retain(|e: &Entry| e.path != path);
+                new.push(Entry {
+                    link: Some(url.clone()),
+                    remote: deletable.clone().map(|upload_id| Remote { upload_id, key }),
+                    ..Entry::new(path)
+                });
+            }
+            if !new.is_empty() {
+                record(new, &|p| places.get(p).copied());
+            }
+        };
+        let report = |i: usize, result: Result<String, String>| {
+            print(result.map_err(|e| {
+                let hint = if e.ends_with(crate::upload::EXISTS) {
+                    " (--force replaces it)"
+                } else {
+                    ""
+                };
+                format!("{}: {e}{hint}", names[i])
+            }));
+        };
+        side_by_side::run(count, at_once, stop, prepare, ended, report)
+    }
+
+    /// Checks there's something to send.
+    fn check(&self, item: Item) -> Result<Checked, String> {
+        match item {
+            Item::File(file) => file_item(std::path::absolute(&file).map_err(|e| e.to_string())?),
+            Item::Image(image) => self.image(&image),
+            Item::Text(text) => {
+                let mut ctx = naming::Context::new(chrono::Local::now());
+                ctx.title = Some(clipboard_upload::TEXT_TITLE.into());
+                Ok(bytes_item(text.into_bytes(), "txt", ctx))
+            }
+        }
+    }
+
+    /// An image from the clipboard: saved first as a screenshot would be, if
+    /// they are, and then sent as that file; else sent as a PNG with nothing
+    /// kept.
+    fn image(&self, image: &RgbaImage) -> Result<Checked, String> {
+        let mut ctx = naming::Context::new(chrono::Local::now());
+        (ctx.width, ctx.height) = image.dimensions();
+        if self.settings.save_to_folder {
+            let naming = self.settings.naming()?;
+            if naming.uses_counter() {
                 ctx.counter = output::next_counter();
             }
-            key.render_key(&ctx, ext)
+            let path = naming.path_for(&ctx);
+            let saved = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .map_err(|e| e.to_string())
+                .and_then(|()| image.save(&path).map_err(|e| e.to_string()));
+            if let Err(e) = saved {
+                return Err(format!("couldn't save {}: {e}", path.display()));
+            }
+            return file_item(path);
         }
+        let mut png = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("couldn't encode it: {e}"))?;
+        Ok(bytes_item(png, "png", ctx))
+    }
+
+    /// The object key: `--name` (checked before anything was sent), or else
+    /// rendered from the destination's key template. `None` if it's better
+    /// to ask again in a moment.
+    fn object_key(&mut self, item: &mut Checked) -> Option<String> {
+        if let Some(n) = self.name {
+            return Some(object_name(n, &item.ext).expect("a name"));
+        }
+        if self.key.uses_counter() && item.ctx.counter == 0 {
+            item.ctx.counter = output::next_counter();
+        }
+        let mut object = self.key.render_key(&item.ctx, &item.ext);
+        // Files named by the second got names of their own when each took a
+        // while to upload. Now they're quicker than that, so they wait for it.
+        if self.key.ticks()
+            && matches!(self.target, Target::S3(_))
+            && self.given.contains(&object)
+        {
+            item.ctx.time = chrono::Local::now();
+            object = self.key.render_key(&item.ctx, &item.ext);
+            if self.given.contains(&object) && item.since.elapsed() < NEXT_TICK {
+                return None;
+            }
+        }
+        self.given.insert(object.clone());
+        Some(object)
     }
 }
 
-/// Uploads one file, as `name` or else named as a dropped file would be,
-/// replacing what's there already if `force`; returns its link.
-fn send(
-    upload: &Upload,
-    target: &crate::upload::Target,
-    key: &naming::Template,
-    name: Option<&str>,
-    force: bool,
-    path: &Path,
-) -> Result<String, String> {
+/// A file, to be named as a dropped file would be.
+fn file_item(path: PathBuf) -> Result<Checked, String> {
     if !path.is_file() {
         return Err("not a file".into());
     }
@@ -267,18 +381,27 @@ fn send(
         .to_ascii_lowercase();
     let mut ctx = naming::Context::new(chrono::Local::now());
     ctx.title = path.file_stem().map(|s| s.to_string_lossy().into_owned());
-    if let Ok((w, h)) = image::image_dimensions(path) {
+    if let Ok((w, h)) = image::image_dimensions(&path) {
         (ctx.width, ctx.height) = (w, h);
     }
-    let object = object_key(key, name, &ext, &ctx);
-    let url = put(upload, target, &object, &Body::File(path.to_owned()), &ext, force)?;
-    history::add(path);
-    let remote = upload.deletable().then(|| Remote {
-        upload_id: upload.id.clone(),
-        key: object,
-    });
-    history::set_link(path, Some(&url), remote);
-    Ok(url)
+    Ok(Checked {
+        body: Body::File(path.clone()),
+        path: Some(path),
+        ext,
+        ctx,
+        since: Instant::now(),
+    })
+}
+
+/// Something that isn't a file.
+fn bytes_item(bytes: Vec<u8>, ext: &str, ctx: naming::Context) -> Checked {
+    Checked {
+        path: None,
+        body: Body::Bytes(Arc::new(bytes)),
+        ext: ext.into(),
+        ctx,
+        since: Instant::now(),
+    }
 }
 
 /// The object key for `--name`: its folders tidied as a key template's are
@@ -365,6 +488,11 @@ fn fail(msg: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::UploadKind;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn settings(uploads: &[(&str, bool)], link_from: &str) -> Settings {
         Settings {
@@ -414,5 +542,215 @@ mod tests {
         assert_eq!(picked(&s, Some("off")).unwrap(), "Off");
         assert_eq!(picked(&s, Some("my r2")).unwrap(), "My R2");
         assert!(picked(&s, Some("nope")).is_err());
+    }
+
+    /// A made-up host on this computer: a bucket that ignores conditions, as
+    /// some do, and a Pomf host. A file whose name has `slow` in it takes a
+    /// while to arrive, and `refused` is. Counts the connections made and the
+    /// most requests there were at once.
+    #[derive(Default)]
+    struct Host {
+        stored: Mutex<Vec<String>>,
+        connections: AtomicUsize,
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Host {
+        fn start() -> (Arc<Self>, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let host = Arc::new(Self::default());
+            let h = host.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    h.connections.fetch_add(1, Ordering::Relaxed);
+                    let h = h.clone();
+                    std::thread::spawn(move || {
+                        let mut r = BufReader::new(stream);
+                        while h.answer(&mut r).is_some() {}
+                    });
+                }
+            });
+            (host, address)
+        }
+
+        fn answer(&self, r: &mut BufReader<TcpStream>) -> Option<()> {
+            let (mut request, mut len) = (String::new(), 0);
+            r.read_line(&mut request).ok().filter(|n| *n > 0)?;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).ok()?;
+                let line = line.trim_end().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length:") {
+                    len = n.trim().parse().ok()?;
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).ok()?;
+            self.most.fetch_max(self.now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let mut words = request.split(' ');
+            let (method, path) = (words.next()?, words.next()?.to_owned());
+            std::thread::sleep(Duration::from_millis(if path.contains("slow") { 150 } else { 5 }));
+            let mut stored = self.stored.lock().unwrap();
+            let (status, text) = match method {
+                "HEAD" if stored.contains(&path) => ("200 OK", String::new()),
+                "HEAD" => ("404 Not Found", String::new()),
+                _ if path.contains("refused") => ("403 Forbidden", String::new()),
+                "POST" => {
+                    let link = String::from_utf8(body).unwrap().split("filename=\"").nth(1)?.split('"').next()?.to_owned();
+                    ("200 OK", format!(r#"{{"success":true,"files":[{{"url":"https://pomf.example/{link}"}}]}}"#))
+                }
+                _ => {
+                    stored.push(path);
+                    ("200 OK", String::new())
+                }
+            };
+            drop(stored);
+            self.now.fetch_sub(1, Ordering::Relaxed);
+            write!(r.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{text}", text.len()).ok()
+        }
+    }
+
+    /// What `snapr upload` prints for these files, and what's in Recent
+    /// after.
+    fn uploads(address: &str, kind: UploadKind, key: &str, force: bool, files: &[PathBuf]) -> (Vec<Result<String, String>>, Vec<Entry>) {
+        let upload = Upload {
+            id: "bench".into(),
+            kind,
+            endpoint: address.into(),
+            bucket: "b".into(),
+            access_key_id: "made-up".into(),
+            public_url: if kind == UploadKind::S3 { "https://s3.example".into() } else { String::new() },
+            path_style: true,
+            ..Upload::default()
+        };
+        let sender = Sender {
+            settings: &Settings::default(),
+            target: upload.target("made-up".into()),
+            upload: Arc::new(upload),
+            key: &key.parse().unwrap(),
+            name: None,
+            force,
+            given: HashSet::new(),
+        };
+        let recent = RefCell::new(Vec::new());
+        let mut printed = Vec::new();
+        let items = files.iter().cloned().map(Item::File).collect();
+        let record = |new, place: &dyn Fn(&Path) -> Option<usize>| history::insert(&mut recent.borrow_mut(), new, place);
+        assert!(!sender.send_all(items, &|| false, record, |line| printed.push(line)));
+        (printed, recent.into_inner())
+    }
+
+    fn files(test: &str, names: &[&str]) -> Vec<PathBuf> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/cli-upload").join(test);
+        let file = |name: &&str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if !name.contains("missing") {
+                std::fs::write(&path, "made up").unwrap();
+            }
+            path
+        };
+        names.iter().map(file).collect()
+    }
+
+    /// Prints what uploading them one after another did.
+    #[test]
+    fn many_files_come_to_the_same_as_one_by_one() {
+        let (host, address) = Host::start();
+        let mut names = vec![
+            "slow.txt", "a.txt", "b.txt", "missing.txt", "other/slow.txt", "a.txt", "refused.txt", "c.txt",
+        ];
+        let more: Vec<String> = (0..60).map(|i| format!("shot {i}.txt")).collect();
+        names.extend(more.iter().map(String::as_str));
+        let files = files("many", &names);
+        let (printed, recent) = uploads(&address, UploadKind::S3, "%t", false, &files);
+
+        let (mut taken, mut links) = (HashSet::new(), Vec::new());
+        for (name, (file, line)) in names.iter().zip(files.iter().zip(&printed)) {
+            let name = name.rsplit('/').next().unwrap();
+            let expected = if name.contains("missing") {
+                Err("not a file".into())
+            } else if name.contains("refused") {
+                Err("403 Forbidden: no details".into())
+            } else if !taken.insert(name) {
+                Err(format!("{name} is already in the bucket (--force replaces it)"))
+            } else {
+                Ok(format!("https://s3.example/{}", name.replace(' ', "%20")))
+            };
+            let expected = expected.map_err(|e: String| format!("{}: {e}", file.display()));
+            assert_eq!(*line, expected);
+            if let Ok(link) = expected {
+                links.push((file.clone(), Some(link), Some(name.to_owned())));
+            }
+        }
+        assert_eq!(printed.len(), files.len());
+        let recent: Vec<_> = recent.into_iter().map(|e| (e.path, e.link, e.remote.map(|r| r.key))).collect();
+        assert_eq!(recent, links);
+        let most = host.most.load(Ordering::Relaxed);
+        assert!((2..=AT_ONCE).contains(&most), "{most}");
+        // Two requests each, over connections kept from file to file.
+        assert!(host.connections.load(Ordering::Relaxed) <= AT_ONCE);
+    }
+
+    #[test]
+    fn a_name_given_twice_goes_to_the_last_with_force() {
+        let (host, address) = Host::start();
+        let files = files("force", &["slow.txt", "other/slow.txt", "a.txt", "a.txt"]);
+        let (printed, recent) = uploads(&address, UploadKind::S3, "%t", true, &files);
+        assert!(printed.iter().all(Result::is_ok), "{printed:?}");
+        // Each was there before the next with its name was sent.
+        assert_eq!(host.stored.lock().unwrap().iter().filter(|p| p.contains("slow")).count(), 2);
+        assert_eq!(recent.iter().map(|e| &e.path).collect::<Vec<_>>(), [&files[0], &files[1], &files[3]]);
+    }
+
+    /// They had different names when each took a while.
+    #[test]
+    fn files_named_by_the_clock_wait_for_a_name_of_their_own() {
+        let (_host, address) = Host::start();
+        let files = files("clock", &["a.txt", "b.txt", "c.txt"]);
+        for key in ["%h-%mi-%s", "%s %ms"] {
+            let (printed, _) = uploads(&address, UploadKind::S3, key, false, &files);
+            assert!(printed.iter().all(Result::is_ok), "{printed:?}");
+        }
+    }
+
+    /// However long a busy computer takes to ask again, it's named by the
+    /// time it is then.
+    #[test]
+    fn a_file_that_waited_is_named_by_the_time_now() {
+        let upload = Upload { endpoint: "http://127.0.0.1:1".into(), bucket: "b".into(), ..Upload::default() };
+        let mut item = bytes_item(Vec::new(), "txt", naming::Context::new(chrono::Local::now()));
+        item.ctx.time -= chrono::Duration::seconds(5);
+        item.since = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let key = "%h-%mi-%s".parse::<naming::Template>().unwrap();
+        let taken = key.render_key(&item.ctx, "txt");
+        let mut sender = Sender {
+            settings: &Settings::default(),
+            target: upload.target(String::new()),
+            upload: Arc::new(upload),
+            key: &key,
+            name: None,
+            force: false,
+            given: HashSet::from([taken.clone()]),
+        };
+        assert_ne!(sender.object_key(&mut item).unwrap(), taken);
+    }
+
+    #[test]
+    fn a_pomf_host_gets_fewer_at_once() {
+        let (host, address) = Host::start();
+        let names: Vec<String> = (0..12).map(|i| format!("{i}.txt")).collect();
+        let files = files("pomf", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (printed, recent) = uploads(&address, UploadKind::Pomf, "%t", false, &files);
+        let links: Vec<_> = names.iter().map(|n| Ok(format!("https://pomf.example/{n}"))).collect();
+        assert_eq!(printed, links);
+        assert_eq!(recent.len(), 12);
+        assert!(recent.iter().all(|e| e.remote.is_none()));
+        assert!(host.most.load(Ordering::Relaxed) <= POMF_AT_ONCE);
     }
 }

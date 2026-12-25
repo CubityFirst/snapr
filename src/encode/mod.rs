@@ -7,7 +7,9 @@
 //!
 //! Video arrives as RGBA frames at a fixed rate and sound as one stream of
 //! interleaved stereo f32 samples (already mixed, see `mix`), both following
-//! the recording clock, so frame and sample counts are the timestamps.
+//! the recording clock, so frame and sample counts are the timestamps. A
+//! recorder that can't keep up leaves frames out (`Encoder::skip`), but
+//! still counts them.
 
 #[cfg(target_os = "macos")]
 mod avf;
@@ -53,6 +55,17 @@ pub struct AudioFormat {
 pub trait Encoder {
     /// Appends a frame (RGBA, `width * height * 4` bytes) lasting 1/fps s.
     fn video(&mut self, rgba: &[u8]) -> Result<(), String>;
+    /// Appends the previous frame again. `frame` is that frame, for encoders
+    /// that don't keep what they made of it.
+    fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.video(frame)
+    }
+    /// Leaves out the next `frames` frames: the last one is shown until the
+    /// one after them, which keeps its time. `false`, with nothing done, for
+    /// encoders that need every frame.
+    fn skip(&mut self, _frames: u64) -> bool {
+        false
+    }
     /// Appends interleaved samples right after the previous ones. Ignored
     /// without an audio track.
     fn audio(&mut self, samples: &[f32]) -> Result<(), String>;
@@ -206,6 +219,80 @@ fn nv12(rgba: &[u8], w: usize, h: usize, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames left out leave the others at their own times, and the video as
+    /// long as its sound, in every format the system records:
+    /// `cargo test frames_left_out -- --ignored --nocapture`.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(windows, ignore)]
+    fn frames_left_out_leave_the_rest_on_time() {
+        let video = VideoFormat { width: 640, height: 360, fps: 30 };
+        let audio = AudioFormat { sample_rate: 48_000, channels: 2 };
+        // A stretch without a gap, single frames left out, then two seconds.
+        let sent: Vec<u64> = (0..10).chain((10..30).step_by(2)).chain([90, 91, 95, 119]).collect();
+        type Open = Box<dyn Fn(&Path) -> Result<Box<dyn Encoder>, String>>;
+        #[allow(unused_mut)]
+        let mut formats: Vec<(&str, usize, Open)> =
+            vec![("test.mp4", 4 * 2, Box::new(move |p| open(p, video, Some(audio), &Default::default())))];
+        #[cfg(windows)]
+        formats.extend([
+            ("test.webm", 4 * 2, Box::new(move |p: &Path| open(p, video, Some(audio), &Default::default())) as Open),
+            ("av1.mp4", 4 * 2, Box::new(move |p: &Path| open_av1(p, video, Some(audio)))),
+            ("hdr.mp4", 3 * 2, Box::new(move |p: &Path| {
+                open_hdr(p, video, Some(audio), HdrInfo { peak_nits: 1000.0, sdr_white_nits: 200.0 })
+            })),
+        ]);
+        for (name, half_bytes, open) in formats {
+            let path = std::env::temp_dir().join(format!("snapr-gaps-{}-{name}", std::process::id()));
+            let mut enc = match open(&path) {
+                Ok(e) => e,
+                // AV1 and HDR take a GPU that does them.
+                Err(e) if !name.starts_with("test") => {
+                    println!("{name}: skipped, {e}");
+                    continue;
+                }
+                Err(e) => panic!("{name}: {e}"),
+            };
+            let mut next = 0;
+            for &n in &sent {
+                if n > next {
+                    assert!(enc.skip(n - next));
+                }
+                let frame = vec![(60 + n) as u8; 640 * 360 / 2 * half_bytes];
+                enc.video(&frame).unwrap();
+                enc.audio(&vec![0.1; (n + 1 - next) as usize * 1600 * 2]).unwrap();
+                next = n + 1;
+            }
+            enc.finish().unwrap();
+
+            let info = crate::decode::probe(&path, "").unwrap();
+            let mut times = Vec::new();
+            crate::decode::pictures(&path, "", info, 0.0, (8, 8), &mut |p| {
+                times.push(p.time);
+                true
+            })
+            .unwrap();
+            let mut samples = 0;
+            crate::decode::sound(&path, "", 0.0, 48_000, 2, &mut |s| {
+                samples += s.len();
+                true
+            })
+            .unwrap();
+            let sound = samples as f64 / 2.0 / 48_000.0;
+            println!("{name}: {info:?}, {} pictures, {sound:.3} s of sound", times.len());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(times.len(), sent.len(), "{name}: {times:?}");
+            // Windows' H.264 starts a frame late, gaps or not.
+            let start = times[0];
+            assert!(start < 0.035, "{name}: starts at {start}");
+            for (time, &n) in times.iter().zip(&sent) {
+                assert!((time - start - n as f64 / 30.0).abs() < 0.002, "{name}: frame {n} at {time}");
+            }
+            assert!((info.duration.unwrap() - 4.0).abs() < 0.05, "{name}: {info:?}");
+            assert!((sound - 4.0).abs() < 0.06, "{name}: {sound} s of sound");
+        }
+    }
 
     fn nv12_of(rgb: [u8; 3]) -> (u8, u8, u8) {
         let rgba: Vec<u8> = (0..4).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect();
