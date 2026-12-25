@@ -28,14 +28,13 @@ permissions:
   contents: write
 
 jobs:
-  # The tests and clippy on every platform. Nothing is built or published
-  # until they pass.
+  # The tests and clippy on every platform. The builds run alongside them, but
+  # nothing is published until these pass too.
   ci:
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.asset }}
-    needs: ci
     strategy:
       fail-fast: false
       matrix:
@@ -161,7 +160,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [ci, build]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
