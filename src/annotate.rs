@@ -4028,6 +4028,176 @@ mod tests {
         same_as_whole(&mut c);
     }
 
+    /// Shows a frame on `screen`, as the GPU has it, by sending only the areas
+    /// said to have changed, and checks it's what redrawing everything gives.
+    /// Returns how many pixels were sent, and in how many areas.
+    fn show_checked(c: &mut Canvas, screen: &mut Pixmap, doing: &str) -> (u64, usize) {
+        let mut sent = (0, 0);
+        if let Some((areas, frame)) = c.take_dirty() {
+            if (screen.width(), screen.height()) != (frame.width(), frame.height()) {
+                *screen = Pixmap::new(frame.width(), frame.height()).unwrap();
+            }
+            sent = (areas.iter().map(|&r| pixels(r)).sum(), areas.len());
+            areas.into_iter().for_each(|r| paste(screen, &cut(frame, r), r));
+        }
+        let mut whole = c.base.clone();
+        c.annotations.iter().for_each(|a| a.draw(&mut whole, c.origin()));
+        assert!(c.committed == whole, "{doing}: the finished annotations differ");
+        if let Some(a) = &c.active {
+            if let Some(sel) = c.selection() {
+                a.draw_selection(&mut whole, c.origin(), sel);
+            }
+            a.draw_active(&mut whole, c.origin());
+            if c.typing {
+                a.draw_typing(&mut whole, c.origin(), c.caret);
+            }
+        }
+        assert!(c.frame == whole, "{doing}: not as redrawn whole");
+        assert!(*screen == whole, "{doing}: changed outside the areas sent");
+        sent
+    }
+
+    /// Draws, moves, bends, drops and undoes all sorts at random, checking
+    /// every frame.
+    fn draw_at_random(seed: u64, mut rect: Rect, drags: usize) {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let screenful = |r: Rect| RgbaImage::from_fn(r.w, r.h, |x, y| image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255]));
+        let mut c = Canvas::new(rect, screenful(rect));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        let picture = Some(RedactImage {
+            pixmap: Arc::new(premultiplied_pixmap(&screenful(Rect { w: 30, h: 20, ..rect })).unwrap()),
+            stretch: false,
+        });
+        for drag in 0..drags {
+            // On the canvas, or now and then off it.
+            let anywhere = |rng: &mut fastrand::Rng, rect: Rect| {
+                let mut along = |at: i32, len: u32| at as f32 + (rng.f32() * 1.2 - 0.1) * len as f32;
+                let p = (along(rect.x, rect.w), along(rect.y, rect.h));
+                if rng.bool() { (p.0.round(), p.1.round()) } else { p }
+            };
+            let tool = Tool::ALL[1 + drag % (Tool::ALL.len() - 1)];
+            let style = Style {
+                size: Size::ALL[rng.usize(0..3)],
+                bends: rng.u8(1..4),
+                clip_shadow: rng.bool(),
+                arrow: ArrowOptions { double: rng.bool(), head_at_start: rng.bool() },
+                highlighter: [HighlighterShape::Box, HighlighterShape::Freehand][rng.usize(0..2)],
+                highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][rng.usize(0..2)],
+                ..Style::default()
+            };
+            let from = anywhere(&mut rng, rect);
+            let held = match rng.u32(0..3) {
+                0 => c.begin_move(from, tool),
+                1 => c.begin_bend(from, 200.0, tool),
+                _ => false,
+            };
+            if !held {
+                c.begin(Annotation::new(tool, style, from).unwrap().with_image(picture.clone()));
+            }
+            let mut p = from;
+            for i in 0..rng.usize(1..9) {
+                match rng.u32(0..4) {
+                    // Over to the other side of where it started, say.
+                    0 => p = anywhere(&mut rng, rect),
+                    // Onto the next monitor.
+                    1 if i == 3 && rect.w < 2000 && rng.bool() => {
+                        rect = Rect { x: rect.x - 90, w: rect.w + 90, ..rect };
+                        c.set_region(rect, screenful(rect));
+                    }
+                    _ => p = (p.0 + rng.f32() * 60.0 - 30.0, p.1 + rng.f32() * 60.0 - 30.0),
+                }
+                match rng.u32(0..6) {
+                    0 => c.shift_active((rng.f32() * 40.0 - 20.0, 7.0)),
+                    n => c.drag_to(p, n == 1),
+                }
+                // Not after every move, as several come between frames.
+                if rng.u32(0..3) > 0 {
+                    show_checked(&mut c, &mut screen, &format!("seed {seed}, {tool:?}, drag {drag}, move {i}"));
+                }
+            }
+            match rng.u32(0..5) {
+                0 => c.cancel_active(),
+                _ => c.commit(),
+            }
+            if rng.u32(0..3) > 0 {
+                show_checked(&mut c, &mut screen, &format!("seed {seed}, {tool:?}, drag {drag}, dropped"));
+            }
+            match rng.u32(0..6) {
+                0 => c.undo(),
+                1 => c.redo(),
+                _ => {}
+            }
+            // Blurs take long to draw again each time.
+            if c.annotations.len() > 5 {
+                c = Canvas::new(rect, screenful(rect));
+            }
+        }
+    }
+
+    #[test]
+    fn dragged_shapes_look_as_if_redrawn_whole() {
+        draw_at_random(1, Rect { x: -700, y: 300, w: 900, h: 600 }, 52);
+        draw_at_random(2, Rect { x: 50, y: -20, w: 260, h: 140 }, 52);
+    }
+
+    #[test]
+    fn dragged_shapes_look_right_across_tiles() {
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        draw_at_random(3, Rect { x: 0, y: 0, w: 8400, h: 200 }, 26);
+    }
+
+    #[test]
+    fn big_outlines_only_redraw_their_lines() {
+        let rect = Rect { x: 0, y: 0, w: 1900, h: 1000 };
+        let mut c = Canvas::new(rect, RgbaImage::from_pixel(1900, 1000, image::Rgba([200, 200, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        for tool in [
+            Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur, Tool::Pixelate, Tool::Clip, Tool::Text,
+        ] {
+            c.begin(Annotation::new(tool, Style::default(), (20.0, 20.0)).unwrap());
+            c.drag_to((1800.0, 900.0), false);
+            show_checked(&mut c, &mut screen, "started");
+            c.drag_to((1820.0, 910.0), false);
+            let (sent, areas) = show_checked(&mut c, &mut screen, "dragged");
+            assert!(sent < 1900 * 1000 / 3, "{tool:?}: {sent} pixels sent");
+            assert!(areas <= 32, "{tool:?}: sent in {areas} areas");
+            c.cancel_active();
+            show_checked(&mut c, &mut screen, "let go");
+        }
+    }
+
+    #[test]
+    fn typing_shows_all_that_changed() {
+        let mut c = canvas();
+        let rect = Rect { x: 1000, y: 500, w: 900, h: 500 };
+        c.set_region(rect, RgbaImage::from_pixel(900, 500, image::Rgba([90, 120, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        // Typed into a box dragged out, then selected, moved and cut down.
+        c.begin(Annotation::new(Tool::Text, Style::default(), (1040.0, 520.0)).unwrap());
+        c.drag_to((1700.0, 900.0), false);
+        show_checked(&mut c, &mut screen, "dragged out");
+        assert!(c.begin_typing());
+        show_checked(&mut c, &mut screen, "empty");
+        for word in ["some ", "words\n", "wrapping over and over the edge of the box ", "\n\nend"] {
+            c.type_text(word);
+            show_checked(&mut c, &mut screen, "typed");
+        }
+        for to in [CaretMove::Up, CaretMove::WordLeft, CaretMove::TextStart, CaretMove::End] {
+            c.move_caret(to, true);
+            show_checked(&mut c, &mut screen, "selected");
+        }
+        c.shift_active((-60.0, 40.0));
+        show_checked(&mut c, &mut screen, "moved");
+        c.delete_selection();
+        c.backspace();
+        show_checked(&mut c, &mut screen, "deleted");
+        c.select_all();
+        c.type_text("x");
+        show_checked(&mut c, &mut screen, "typed over");
+        c.commit();
+        show_checked(&mut c, &mut screen, "done");
+    }
+
     #[test]
     fn arrows_drag_with_their_own_tool_and_keep_their_curve() {
         let mut c = canvas();
