@@ -24,7 +24,8 @@ pub enum Source {
     Microphone(String),
 }
 
-/// Recording time that both video and audio follow: wall time minus pauses.
+/// Recording time, which the sound follows and the recording bar shows: wall
+/// time minus pauses.
 #[derive(Default)]
 pub struct Clock {
     start: Option<Instant>,
@@ -33,9 +34,16 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// Starts the clock now, if it isn't running yet.
+    /// Starts the clock now, if it isn't running yet. Only pauses from now
+    /// on count: any so far were before the recording.
     pub fn start(&mut self) {
-        self.start.get_or_insert_with(Instant::now);
+        if self.start.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        self.start = Some(now);
+        self.paused_for = Duration::ZERO;
+        self.paused_at = self.paused_at.map(|_| now);
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -487,6 +495,27 @@ mod tests {
         // However long that took, the 30 ms pause is left out.
         let since_start = now.elapsed() + ms(80);
         assert!(total >= ms(50) && total + ms(30) <= since_start, "{total:?}");
+    }
+
+    /// Pausing works while the encoder is still starting, before there's
+    /// any recording time to leave out.
+    #[test]
+    fn clock_ignores_pauses_from_before_it_starts() {
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        // Still paused when it starts, and resumed after.
+        let mut c = Clock { paused_at: Some(long_ago), ..Clock::default() };
+        c.start();
+        assert_eq!(c.elapsed(), Duration::ZERO);
+        c.set_paused(false);
+        thread::sleep(Duration::from_millis(20));
+        assert!(c.elapsed() >= Duration::from_millis(20), "{:?}", c.elapsed());
+
+        // Paused and resumed before it starts.
+        let mut c = Clock { paused_at: Some(long_ago), ..Clock::default() };
+        c.set_paused(false);
+        c.start();
+        thread::sleep(Duration::from_millis(20));
+        assert!(c.elapsed() >= Duration::from_millis(20), "{:?}", c.elapsed());
     }
 
     /// Checks that a source that sends nothing for 250 ms comes out as that
