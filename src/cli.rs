@@ -351,16 +351,18 @@ impl Sender<'_> {
         if self.key.uses_counter() && item.ctx.counter == 0 {
             item.ctx.counter = output::next_counter();
         }
-        let object = self.key.render_key(&item.ctx, &item.ext);
+        let mut object = self.key.render_key(&item.ctx, &item.ext);
         // Files named by the second got names of their own when each took a
         // while to upload. Now they're quicker than that, so they wait for it.
         if self.key.ticks()
             && matches!(self.target, Target::S3(_))
             && self.given.contains(&object)
-            && item.since.elapsed() < NEXT_TICK
         {
             item.ctx.time = chrono::Local::now();
-            return None;
+            object = self.key.render_key(&item.ctx, &item.ext);
+            if self.given.contains(&object) && item.since.elapsed() < NEXT_TICK {
+                return None;
+            }
         }
         self.given.insert(object.clone());
         Some(object)
@@ -715,6 +717,28 @@ mod tests {
             let (printed, _) = uploads(&address, UploadKind::S3, key, false, &files);
             assert!(printed.iter().all(Result::is_ok), "{printed:?}");
         }
+    }
+
+    /// However long a busy computer takes to ask again, it's named by the
+    /// time it is then.
+    #[test]
+    fn a_file_that_waited_is_named_by_the_time_now() {
+        let upload = Upload { endpoint: "http://127.0.0.1:1".into(), bucket: "b".into(), ..Upload::default() };
+        let mut item = bytes_item(Vec::new(), "txt", naming::Context::new(chrono::Local::now()));
+        item.ctx.time -= chrono::Duration::seconds(5);
+        item.since = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let key = "%h-%mi-%s".parse::<naming::Template>().unwrap();
+        let taken = key.render_key(&item.ctx, "txt");
+        let mut sender = Sender {
+            settings: &Settings::default(),
+            target: upload.target(String::new()),
+            upload: Arc::new(upload),
+            key: &key,
+            name: None,
+            force: false,
+            given: HashSet::from([taken.clone()]),
+        };
+        assert_ne!(sender.object_key(&mut item).unwrap(), taken);
     }
 
     #[test]
