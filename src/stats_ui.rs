@@ -9,7 +9,8 @@ use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText,
 use crate::stats::{Captures, Stats, Tally, WEEKDAYS};
 use crate::theme;
 
-/// Gap between stacked segments and between tiles.
+/// Gap between the split bar's segments, and at each end of the
+/// part-of-day rules.
 const GAP: f32 = 2.0;
 
 /// Screenshots, recordings and other files, in categorical order, stepped
@@ -1041,7 +1042,7 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// 950, 1.5k, 12k, 3.2M: for axis labels.
+/// 950, 1.5k, 12k, 3.2M.
 fn compact(n: u64) -> String {
     let (v, unit) = match n {
         0..1_000 => return n.to_string(),

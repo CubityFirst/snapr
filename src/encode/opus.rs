@@ -1,5 +1,5 @@
 //! Opus sound for WebM recordings, encoded in Rust (`opus-rs`, a port of
-//! libopus), as neither Windows nor macOS has an Opus encoder.
+//! libopus), as Windows has no Opus encoder.
 
 use opus_rs::{Application, OpusEncoder};
 

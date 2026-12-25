@@ -1,5 +1,5 @@
-//! The General, Hotkeys and Paths & naming tabs of the Settings page, and
-//! the form state they share with the Destinations tab.
+//! The Settings page's tabs, except Destinations (see `destinations_ui`),
+//! and the form state they share with it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ pub struct Form {
     pub(crate) expanded: Option<String>,
     /// The page for adding a destination, while it's open.
     pub(crate) picker: Option<crate::destination_picker::Picker>,
-    /// Connected microphones, listed when the General tab first shows.
+    /// Connected microphones, listed when the Recording tab first shows.
     microphones: Option<Vec<String>>,
     /// The draft and secret keys as last seen, and when they last changed.
     seen: (Settings, HashMap<String, String>, Instant),
@@ -1838,7 +1838,6 @@ pub(crate) fn row(
     found(ui, key, rect.shrink2(vec2(10.0, 6.0)));
 }
 
-/// Why the setting in the row above can't be used, if it can't.
 /// Key combinations drawn as keys, e.g. [Ctrl] + [J], with "or" between
 /// combinations.
 fn keycaps(ui: &mut egui::Ui, combinations: &[Vec<String>]) -> egui::Response {
@@ -1865,6 +1864,7 @@ fn keycaps(ui: &mut egui::Ui, combinations: &[Vec<String>]) -> egui::Response {
     .response
 }
 
+/// Why the setting in the row above can't be used, if it can't.
 fn error_row(ui: &mut egui::Ui, key: &str, err: Option<&str>) {
     if let Some(e) = err {
         row(ui, key, RichText::new(e).color(ERROR), None, true, |_| {});

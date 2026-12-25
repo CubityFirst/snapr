@@ -102,9 +102,9 @@ git push origin main v0.2.0
 ```
 
 The *Release* workflow (`.github/workflows/release.yml`) builds Windows
-x86-64, macOS (Apple silicon only) and Linux x86-64, and publishes them
-as a GitHub release named after the tag, with a `SHA256SUMS` file and
-notes made from the commits since the last release
+(x86-64 and ARM64), macOS (Apple silicon only) and Linux (x86-64, with a
+`.deb`), and publishes them as a GitHub release named after the tag, with a
+`SHA256SUMS` file and notes made from the commits since the last release
 (`scripts/release-notes.sh`). The macOS build is packed as `snapr.app`
 (`scripts/macos-bundle.sh`), published as a `.dmg` to install from and a
 zip the updater swaps the whole app for. It's signed with a self-signed

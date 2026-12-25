@@ -1167,7 +1167,7 @@ impl Session {
                 }
                 self.grab = Grab::Type;
             }
-            // Still typing: the release of the click that placed it.
+            // Still typing: the click was on the toolbar.
             Grab::Type => self.grab = Grab::Type,
             Grab::None => {}
         }

@@ -478,8 +478,6 @@ fn keys<'a>(
     .collect()
 }
 
-/// The hotkey as the XDG shortcuts spec writes it, e.g. `CTRL+SHIFT+s`.
-/// `None` for keys it has no name for: the desktop then asks for one.
 /// Why Hyprland can't bind `hotkey`, if it can't: its key has no keysym
 /// snapr knows.
 pub fn check(hotkey: Hotkey) -> Result<(), String> {
@@ -489,6 +487,8 @@ pub fn check(hotkey: Hotkey) -> Result<(), String> {
     }
 }
 
+/// The hotkey as the XDG shortcuts spec writes it, e.g. `CTRL+SHIFT+s`.
+/// `None` for keys it has no name for: the desktop then asks for one.
 fn trigger(hotkey: Hotkey) -> Option<String> {
     let mut trigger = String::new();
     for (m, name) in [

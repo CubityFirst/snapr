@@ -1,5 +1,5 @@
-//! Feedback sounds, synthesized at startup (so there are no audio assets to
-//! license) and played through each platform's built-in API.
+//! Feedback sounds, synthesized when first played (so there are no audio
+//! assets to license) and played through each platform's built-in API.
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;

@@ -514,7 +514,7 @@ pub enum ToolAction {
     CaptureEverything,
     /// Upload what's on the clipboard: copied files, an image or text.
     UploadClipboard,
-    /// Draw over the live screen until the hotkey is let go of.
+    /// Draw over the live screen (see `DrawHotkey`).
     DrawOnScreen,
 }
 

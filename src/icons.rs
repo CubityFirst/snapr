@@ -42,8 +42,7 @@ macro_rules! svg {
 }
 
 // The icon bar's, on a 24-point square with 1.8-point strokes, painted
-// 8 points inside its 40-point buttons. Edges the old drawing code put on
-// whole pixels are on whole points here, so they stay crisp at 100%.
+// 8 points inside its 40-point buttons.
 
 /// snapr's viewfinder (assets/icon.svg) redrawn on the 24-point grid: on
 /// its own 32-unit one its edges would fall between pixels at 24 points.

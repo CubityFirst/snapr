@@ -852,7 +852,6 @@ fn not_shared(window: &Window) {
     }
 }
 
-/// Decodes a screenshot small enough for the preview.
 /// The preview for any saved or uploaded file; `None` for files without a
 /// picture (they get an icon). `ffmpeg` decodes videos on Linux.
 pub fn load_preview(path: &std::path::Path, ffmpeg: &str) -> Option<egui::ColorImage> {

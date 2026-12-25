@@ -1005,7 +1005,6 @@ fn launch(command: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Shows a file selected in the system file manager.
 /// Opens a web link in the default browser.
 pub fn open_url(url: &str) {
     let result = if cfg!(windows) {
@@ -1021,6 +1020,7 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Shows a file selected in the system file manager.
 pub fn show_in_folder(path: &Path) {
     let result = if cfg!(windows) {
         launch(std::process::Command::new("explorer").arg(format!("/select,{}", path.display())))

@@ -559,7 +559,7 @@ impl Annotation {
     }
 
     /// Extends the annotation to `p` while dragging. With `constrain` (Shift),
-    /// lines snap to 45Â° and boxes/ellipses become squares/circles.
+    /// lines snap to 45° and boxes/ellipses become squares/circles.
     pub fn drag_to(&mut self, p: Point, constrain: bool) {
         match &mut self.shape {
             Shape::Highlighter(pts) if self.style.highlighter == HighlighterShape::Straight => {
@@ -1492,7 +1492,8 @@ fn step_path(c: Point, r: f32, tip: Option<Point>) -> Option<Path> {
     pb.finish()
 }
 
-/// The font for step numbers: egui's bundled Ubuntu.
+/// The bundled font, egui's Ubuntu: for step numbers, and for text without
+/// an installed font.
 static FONT: LazyLock<Option<ttf_parser::Face<'static>>> =
     LazyLock::new(|| ttf_parser::Face::parse(epaint_default_fonts::UBUNTU_LIGHT, 0).ok());
 
@@ -1534,7 +1535,6 @@ impl ttf_parser::OutlineBuilder for GlyphPath<'_> {
     }
 }
 
-/// Draws `n` centred on `c`, sized to fit a circle of radius `r`.
 /// Writes `n` centred on `c`, its digits `height` pixels tall, or less to
 /// fit inside a circle of radius `r`.
 fn draw_number(pm: &mut Pixmap, n: u32, c: Point, r: f32, height: f32, paint: &Paint) {
@@ -2375,7 +2375,7 @@ struct Edit {
 enum EditKind {
     /// Moving a line's or an arrow's node (which one), or a step's point.
     Bend(usize),
-    /// Moving a clip, held at `grab` from its top-left corner.
+    /// Moving it, held at `grab` from its top-left corner.
     Move { grab: Point },
 }
 
@@ -2862,9 +2862,8 @@ impl Canvas {
         self.movable_index_at(p, tool).is_some()
     }
 
-    /// Picks up the topmost annotation under `p` that `tool` can move (a
-    /// clip, an area, or a pen stroke), to move it by dragging. Returns
-    /// whether there was one.
+    /// Picks up the topmost annotation under `p` that `tool` can move, to
+    /// move it by dragging. Returns whether there was one.
     pub fn begin_move(&mut self, p: Point, tool: Tool) -> bool {
         let Some(i) = self.movable_index_at(p, tool) else {
             return false;
@@ -3320,7 +3319,6 @@ impl Canvas {
         }
     }
 
-    /// The finished screenshot.
     /// The text being typed and where the caret is in it.
     #[cfg(test)]
     pub fn typed_and_caret(&self) -> Option<(String, usize)> {
