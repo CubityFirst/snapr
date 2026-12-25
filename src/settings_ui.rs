@@ -943,10 +943,7 @@ impl Form {
         if let Err(e) = crate::hotkey::check(spec) {
             return Some(e);
         }
-        let key = match parse_hotkey(spec) {
-            Ok(k) => k,
-            Err(e) => return Some(e),
-        };
+        let key = parse_hotkey(spec).ok()?;
         let same = |s: &str| !s.trim().is_empty() && parse_hotkey(s).is_ok_and(|k| k == key);
         if same(&self.draft.hotkey) {
             Some("same as the capture hotkey".into())
@@ -1882,7 +1879,6 @@ fn tray_icon_choice(ui: &mut egui::Ui, picked: &mut TrayIconStyle, style: TrayIc
     let (rect, mut response) = ui.allocate_exact_size(vec2(88.0, 66.0), Sense::click());
     if response.clicked() && *picked != style {
         *picked = style;
-        response.mark_changed();
     }
     let on = *picked == style;
     response.widget_info(|| {

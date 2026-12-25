@@ -763,9 +763,7 @@ mod platform {
         }
 
         fn register(&self, hotkey: Hotkey) -> Result<(), String> {
-            if let Some(old) = self.current.take() {
-                let _ = self.hook.unregister(old);
-            }
+            self.unregister();
             let callback = self.callback.clone();
             self.hook
                 .register(hotkey, move || callback())

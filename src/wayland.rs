@@ -83,7 +83,7 @@ pub fn active_window() -> Option<Focused> {
     let focused = state
         .windows
         .iter()
-        .find(|w| w.done && w.current.activated)
+        .find(|w| w.current.activated)
         .map(|w| {
             let named = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
             Focused {
@@ -116,7 +116,6 @@ struct Toplevel {
     /// changes in batches, each ended by `done`).
     current: Details,
     pending: Details,
-    done: bool,
 }
 
 #[derive(Default, Clone)]
@@ -154,7 +153,6 @@ impl Dispatch<toplevel_manager::ZwlrForeignToplevelManagerV1, ()> for Toplevels 
                 handle: toplevel,
                 current: Details::default(),
                 pending: Details::default(),
-                done: false,
             });
         }
     }
@@ -202,7 +200,6 @@ impl Dispatch<handle::ZwlrForeignToplevelHandleV1, ()> for Toplevels {
             }
             handle::Event::Done => {
                 window.current = window.pending.clone();
-                window.done = true;
             }
             handle::Event::Closed => {
                 state.windows.remove(i).handle.destroy();

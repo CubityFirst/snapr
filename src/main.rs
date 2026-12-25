@@ -106,7 +106,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::annotate::{Style, Tool};
+use crate::annotate::Style;
 use crate::gallery::Gallery;
 use crate::hotkey::GlobalHotkey;
 use crate::main_window::{Action, MainWindow, Page};
@@ -472,10 +472,7 @@ impl App {
         }
         // A `snapr --record` is recording (or picking a region to): stop it
         // rather than start another (see `recording_lock`).
-        if !self.once
-            && self.recording_lock.is_none()
-            && matches!(recording_lock::claim(), recording_lock::Claim::Busy)
-        {
+        if self.recording_lock.is_none() && matches!(recording_lock::claim(), recording_lock::Claim::Busy) {
             if let Err(e) = recording_lock::request_stop() {
                 eprintln!("{e}");
             }
@@ -739,8 +736,7 @@ impl App {
             held.open()
         };
         let s = &self.settings;
-        // Every capture starts by selecting a region; a nested capture keeps
-        // the colour and size of the one below.
+        // A nested capture keeps the colour and size of the one below.
         let style = self.sessions.last().map_or(self.style, |s| s.style);
         let magnifier = self.sessions.last().map_or(self.magnifier, |s| s.magnifier);
         // Our own windows a click can take, like any other app's.
@@ -760,7 +756,6 @@ impl App {
             s.overlay_fps,
             s.crosshair_info,
             magnifier,
-            Tool::Select,
             style,
             &snap_to,
             // A pointer in the frozen screen would get in the way of the tools.
@@ -824,9 +819,6 @@ impl App {
     }
 
     fn end_capture(&mut self, event_loop: &ActiveEventLoop, index: usize, outcome: Outcome) {
-        if index >= self.sessions.len() {
-            return;
-        }
         // What leaves nothing of snapr's that needs the focus; the others
         // open a window (results, a pin).
         #[cfg(target_os = "macos")]
@@ -1334,7 +1326,7 @@ impl App {
                 self.chime_on_copy = true;
                 self.output.copy_file(p);
             }
-            Action::DeleteRemote(p, remote) => self.delete_remote(event_loop, p, remote),
+            Action::DeleteRemote(p, remote) => self.delete_remote(p, remote),
             Action::UploadFiles(paths) => self.upload_files(event_loop, paths),
             Action::Combine(paths, dir) => {
                 let proxy = Mutex::new(self.proxy.clone());
@@ -1443,12 +1435,7 @@ impl App {
     }
 
     /// Deletes an uploaded copy of a screenshot from its bucket.
-    fn delete_remote(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        path: PathBuf,
-        remote: history::Remote,
-    ) {
+    fn delete_remote(&mut self, path: PathBuf, remote: history::Remote) {
         let Some(upload) = self
             .settings
             .uploads
@@ -1458,7 +1445,7 @@ impl App {
         else {
             let msg = "Couldn't delete remotely: that upload destination was removed from Settings"
                 .into();
-            return self.gallery_notice(event_loop, msg, true);
+            return self.gallery_notice(msg, true);
         };
         let proxy = Mutex::new(self.proxy.clone());
         std::thread::spawn(move || {
@@ -1477,7 +1464,7 @@ impl App {
     }
 
     /// Shows a message on the Recent page.
-    fn gallery_notice(&mut self, _event_loop: &ActiveEventLoop, msg: String, is_error: bool) {
+    fn gallery_notice(&mut self, msg: String, is_error: bool) {
         eprintln!("{msg}");
         self.play(if is_error { Sound::Error } else { Sound::Done });
         if let Some(w) = &mut self.main_window {
@@ -1998,7 +1985,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Err(e) => (format!("Couldn't delete from {name}: {e}"), true),
                 };
-                self.gallery_notice(event_loop, msg, is_error);
+                self.gallery_notice(msg, is_error);
             }
             UserEvent::ToastReady(path, image, failed) => {
                 self.show_toast(event_loop, path, image, failed)
@@ -2042,7 +2029,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut ctx = naming::Context::new(chrono::Local::now());
                 ctx.title = Some("combined".into());
                 self.output.submit(image, ctx, true);
-                self.gallery_notice(event_loop, format!("Combined {count} images"), false);
+                self.gallery_notice(format!("Combined {count} images"), false);
             }
             UserEvent::PinLoaded(_, Ok(image)) => {
                 let monitor = self.main_window.as_ref().and_then(|w| w.window.current_monitor());
@@ -2054,7 +2041,7 @@ impl ApplicationHandler<UserEvent> for App {
                 true,
             ),
             UserEvent::Combined(_, Err(e)) => {
-                self.gallery_notice(event_loop, format!("Couldn't combine: {e}"), true)
+                self.gallery_notice(format!("Couldn't combine: {e}"), true)
             }
             UserEvent::QrScanned(texts, preview) => {
                 self.count(|s| s.qr_codes += texts.len() as u64);

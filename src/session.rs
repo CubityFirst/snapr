@@ -227,7 +227,6 @@ impl Session {
         overlay_fps: u32,
         crosshair_info: CrosshairInfo,
         magnifier: u32,
-        tool: Tool,
         style: Style,
         snap_to: &[&winit::window::Window],
         cursor: bool,
@@ -304,7 +303,8 @@ impl Session {
             windows,
             canvas: None,
             layer: None,
-            tool,
+            // Every capture starts by selecting a region.
+            tool: Tool::Select,
             style,
             redact_image: None,
             redact_hint: crate::redact_picture::NOT_CHOSEN,
@@ -478,7 +478,6 @@ impl Session {
             // Dim while choosing a region; draw, or pick a colour, on an
             // undimmed screen.
             dim_all: region_tool && !picking,
-            decorate: selection.is_some(),
             show_toolbar: !dragging && self.toolbar_host() == Some(id),
             tool_keys: self.tool_keys.clone(),
             tool: self.tool,
@@ -744,7 +743,7 @@ impl Session {
         };
         let typing_in_field = overlay.egui_event(event);
         match event {
-            WindowEvent::RedrawRequested => return self.redraw(gpu, id),
+            WindowEvent::RedrawRequested => self.redraw(gpu, id),
             WindowEvent::Resized(_) => overlay.request_redraw(),
             WindowEvent::ModifiersChanged(m) => {
                 // Shift changes the shape of the region being dragged.
@@ -827,7 +826,7 @@ impl Session {
     /// be redrawn. Windows paints one window at a time, and only once no input
     /// is waiting: while the mouse moves, the overlay it's captured by gets
     /// every turn, and one it's dragged onto would hardly ever update.
-    fn redraw(&mut self, gpu: &Gpu, id: WindowId) -> Outcome {
+    fn redraw(&mut self, gpu: &Gpu, id: WindowId) {
         self.sync_layer(gpu);
         let waiting: Vec<WindowId> = self
             .overlays
@@ -836,31 +835,23 @@ impl Session {
             .map(|(other, _)| *other)
             .collect();
         for id in std::iter::once(id).chain(waiting) {
-            match self.render(gpu, id) {
-                Outcome::Continue => {}
-                done => return done,
-            }
+            self.render(gpu, id);
         }
-        Outcome::Continue
     }
 
-    fn render(&mut self, gpu: &Gpu, id: WindowId) -> Outcome {
+    fn render(&mut self, gpu: &Gpu, id: WindowId) {
         let frame = self.frame_for(id);
         let Some(overlay) = self.overlays.get_mut(&id) else {
-            return Outcome::Continue;
+            return;
         };
         overlay.due = None;
         let actions = overlay.render(gpu, &frame);
         for action in actions {
-            match self.apply(action) {
-                Outcome::Continue => {}
-                done => return done,
-            }
+            self.apply(action);
         }
-        Outcome::Continue
     }
 
-    fn apply(&mut self, action: Action) -> Outcome {
+    fn apply(&mut self, action: Action) {
         let before = self.snap();
         match action {
             Action::Tool(t) => {
@@ -895,7 +886,6 @@ impl Session {
             c.restyle_typing(self.style);
         }
         self.invalidate(before, true);
-        Outcome::Continue
     }
 
     /// The frozen pixels around `p` for the magnifier. Off-screen pixels
@@ -1335,16 +1325,16 @@ impl Session {
                 match c.as_str() {
                     "C" => return self.finish_monitor(false),
                     "S" => return self.finish_monitor(true),
-                    "Z" if self.modifiers.shift_key() => return self.apply(Action::Redo),
-                    "Z" => return self.apply(Action::Undo),
-                    "Y" => return self.apply(Action::Redo),
+                    "Z" if self.modifiers.shift_key() => self.apply(Action::Redo),
+                    "Z" => self.apply(Action::Undo),
+                    "Y" => self.apply(Action::Redo),
                     _ => {}
                 }
             }
             // The tools' keys, set in Settings.
             _ if self.annotate && crate::keys::plain(self.modifiers) => {
                 if let Some(t) = crate::keys::pressed(event).and_then(|code| self.tool_keys.tool_for(code)) {
-                    return self.apply(Action::Tool(t));
+                    self.apply(Action::Tool(t));
                 }
             }
             _ => {}
@@ -1453,7 +1443,7 @@ mod tests {
     fn a_redaction_image_that_arrives_late_changes_nothing_covered() {
         let picture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/late-redaction.png");
         RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&picture).unwrap();
-        let picture = RedactImage::load(&picture, false).unwrap();
+        let picture = RedactImage::load(&picture).unwrap();
         let screen = RgbaImage::from_pixel(100, 100, image::Rgba([10, 200, 30, 255]));
         let mut s = session(Canvas::new(Rect { x: 0, y: 0, w: 100, h: 100 }, screen), Tool::Image);
         // As a press does, with an overlay there.

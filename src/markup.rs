@@ -158,9 +158,8 @@ impl Mark {
                 let mut pb = PathBuilder::new();
                 pb.move_to(a.0, a.1);
                 pb.line_to(b.0, b.1);
-                match pb.finish() {
-                    Some(path) => pm.stroke_path(&path, &paint, &stroke, t, None),
-                    None => dot(pm, a),
+                if let Some(path) = pb.finish() {
+                    pm.stroke_path(&path, &paint, &stroke, t, None);
                 }
             }
             Tool::Arrow => {
@@ -564,7 +563,6 @@ impl Board {
 /// A clear, borderless window over `monitor`, on top of everything, still
 /// hidden.
 fn open_window(event_loop: &ActiveEventLoop, monitor: &MonitorHandle) -> Result<Arc<Window>, String> {
-    #[allow(unused_mut)]
     let mut attrs = crate::app_id::window_attributes()
         .with_title("snapr markup")
         .with_decorations(false)
@@ -1018,15 +1016,6 @@ impl Markup {
         marks.iter().fold(None, |a, m| union(a, m.bounds()))
     }
 
-    /// Replaces the marks, keeping the old ones to undo to.
-    fn replace_marks(&mut self, marks: Vec<Mark>) {
-        let area = union(Self::area(&self.marks), Self::area(&marks));
-        self.mark_dirty(area);
-        let before = std::mem::replace(&mut self.marks, marks);
-        self.undo.push(before);
-        self.redo.clear();
-    }
-
     fn undo(&mut self) {
         self.cancel();
         if let Some(before) = self.undo.pop() {
@@ -1047,7 +1036,9 @@ impl Markup {
     fn clear(&mut self) {
         self.cancel();
         if !self.marks.is_empty() {
-            self.replace_marks(Vec::new());
+            self.mark_dirty(Self::area(&self.marks));
+            self.undo.push(std::mem::take(&mut self.marks));
+            self.redo.clear();
         }
     }
 
@@ -1097,11 +1088,8 @@ impl Markup {
 
     fn commit(&mut self) {
         let Some(m) = self.active.take() else { return };
-        let mut marks = self.marks.clone();
-        marks.push(m);
-        // Only what the new mark covers changed.
-        let before = std::mem::replace(&mut self.marks, marks);
-        self.undo.push(before);
+        self.undo.push(self.marks.clone());
+        self.marks.push(m);
         self.redo.clear();
         self.redraw_bar();
     }
@@ -1120,11 +1108,6 @@ impl Markup {
         self.width_shown_until = Some(Instant::now() + WIDTH_SHOWN);
         self.redraw_bar();
         self.redraw_cursor();
-    }
-
-    /// Whether `code` is the held hotkey's key.
-    fn is_hold_key(&self, code: PhysicalKey) -> bool {
-        is_key(self.hold, code)
     }
 
     pub fn window_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> Outcome {
@@ -1230,13 +1213,13 @@ impl Markup {
                     // Where the key can be watched wherever the focus is,
                     // `poll` does; elsewhere only its release here tells.
                     let watched = self.hold.and_then(crate::hotkey::key_down).is_some();
-                    if !watched && self.is_hold_key(event.physical_key) {
+                    if !watched && is_key(self.hold, event.physical_key) {
                         return Outcome::Close;
                     }
                     return Outcome::Continue;
                 }
                 // The hotkey's key repeats while it's held.
-                if event.repeat || self.is_hold_key(event.physical_key) || is_key(self.pressed, event.physical_key) {
+                if event.repeat || is_key(self.hold, event.physical_key) || is_key(self.pressed, event.physical_key) {
                     return Outcome::Continue;
                 }
                 return self.key(event);

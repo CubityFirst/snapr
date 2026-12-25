@@ -120,7 +120,7 @@ unsafe fn decode_pictures(
         let mut threads = 1;
         let most = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
         let mut made = Instant::now();
-        while let Some((time, sample, _)) = read(&reader, VIDEO)? {
+        while let Some((time, sample)) = read(&reader, VIDEO)? {
             let Some(sample) = sample else {
                 continue;
             };
@@ -195,7 +195,7 @@ unsafe fn decode_sound(
         float.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, channels as u32 * 4 * rate)?;
         reader.SetCurrentMediaType(AUDIO, None, &float)?;
         seek(reader, from)?;
-        while let Some((time, sample, _)) = read(reader, AUDIO)? {
+        while let Some((time, sample)) = read(reader, AUDIO)? {
             let Some(sample) = sample else {
                 continue;
             };
@@ -250,15 +250,14 @@ unsafe fn seek(reader: &IMFSourceReader, to: f64) -> MfResult<()> {
     }
 }
 
-/// The next sample of `stream` with its time in seconds and the reader's
-/// flags; `None` at the end. The sample can be missing (a gap).
-unsafe fn read(reader: &IMFSourceReader, stream: u32) -> MfResult<Option<(f64, Option<IMFSample>, u32)>> {
+/// The next sample of `stream` with its time in seconds; `None` at the end. The sample can be missing (a gap).
+unsafe fn read(reader: &IMFSourceReader, stream: u32) -> MfResult<Option<(f64, Option<IMFSample>)>> {
     let (mut flags, mut time, mut sample) = (0u32, 0i64, None);
     unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))? };
     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
         return Ok(None);
     }
-    Ok(Some((time as f64 / TICKS, sample, flags)))
+    Ok(Some((time as f64 / TICKS, sample)))
 }
 
 /// Where the picture is in a `len`-byte frame from the reader: its format,

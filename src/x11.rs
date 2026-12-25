@@ -175,7 +175,6 @@ impl Screen {
         rect: capture::Rect,
         background: u32,
         events: EventMask,
-        kind: &[u8],
     ) -> Result<Owned, String> {
         let conn = &self.conn;
         let id = conn.generate_id().map_err(|e| e.to_string())?;
@@ -203,7 +202,7 @@ impl Screen {
         };
         if let (Some(property), Some(kind)) = (
             atom(conn, b"_NET_WM_WINDOW_TYPE"),
-            atom(conn, kind),
+            atom(conn, b"_NET_WM_WINDOW_TYPE_NOTIFICATION"),
         ) {
             let _ = conn.change_property32(
                 PropMode::REPLACE,
@@ -249,14 +248,12 @@ impl Drop for Owned {
 impl X11Window {
     /// A window at `rect` on `screen` (which it takes, as its input is read
     /// from the connection), shown at once, filled with `background` until
-    /// it's first drawn. `kind` is its `_NET_WM_WINDOW_TYPE_…`. Its input
-    /// goes to `send`.
+    /// it's first drawn. Its input goes to `send`.
     pub fn open(
         screen: Screen,
         gpu: &Gpu,
         rect: capture::Rect,
         background: u32,
-        kind: &[u8],
         send: impl Fn(X11Event) + Send + 'static,
     ) -> Result<Self, String> {
         let events = EventMask::BUTTON_PRESS
@@ -266,7 +263,7 @@ impl X11Window {
             | EventMask::LEAVE_WINDOW
             | EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY;
-        let window = screen.create_window(rect, background, events, kind)?;
+        let window = screen.create_window(rect, background, events)?;
         let (conn, id) = (&screen.conn, window.id);
 
         let display = XcbDisplayHandle::new(
@@ -445,12 +442,7 @@ impl Dashes {
         off: u32,
         dash: u32,
     ) -> Result<Self, String> {
-        let window = screen.create_window(
-            rect,
-            off,
-            EventMask::NO_EVENT,
-            b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
-        )?;
+        let window = screen.create_window(rect, off, EventMask::NO_EVENT)?;
         let conn = &screen.conn;
         // An empty input shape: clicks go to whatever's under it.
         conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window.id, 0, 0, &[])

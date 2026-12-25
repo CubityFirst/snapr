@@ -172,13 +172,13 @@ pub struct RedactImage {
 }
 
 impl RedactImage {
-    pub fn load(path: &std::path::Path, stretch: bool) -> Result<Self, String> {
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let img = image::open(path)
             .map_err(|e| format!("couldn't open {}: {e}", path.display()))?
             .into_rgba8();
         Ok(Self {
             pixmap: Arc::new(premultiplied_pixmap(&img).ok_or("the image is empty")?),
-            stretch,
+            stretch: false,
         })
     }
 
@@ -3243,9 +3243,6 @@ impl Canvas {
             return;
         }
         let Some(a) = self.take_clip(a) else { return };
-        if a.is_empty() {
-            return;
-        }
         a.draw(&mut self.committed, (self.rect.x, self.rect.y));
         if let Some(area) = self.local(a.bounds()) {
             copy_rect(&self.committed, &mut self.frame, area);

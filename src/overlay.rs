@@ -25,8 +25,6 @@ pub struct Frame {
     pub layer: Option<Rect>,
     /// Dim everything when there's no selection (while choosing a region).
     pub dim_all: bool,
-    /// Show the selection's size label.
-    pub decorate: bool,
     pub show_toolbar: bool,
     /// The keys that pick the tools, named in the toolbar's tooltips.
     pub tool_keys: Arc<crate::settings::ToolKeys>,
@@ -268,7 +266,6 @@ impl Overlay {
         monitor: &MonitorHandle,
         size: PhysicalSize<u32>,
     ) -> Result<Arc<Window>, Box<dyn std::error::Error>> {
-        #[allow(unused_mut)]
         let mut attrs = crate::app_id::window_attributes()
             .with_title("snapr")
             .with_decorations(false)
@@ -445,7 +442,7 @@ impl Overlay {
         // Decorate only the monitor holding the selection's top-left corner.
         let selection = frame
             .selection
-            .filter(|s| frame.decorate && win.contains((s.x as f64, s.y as f64)))
+            .filter(|s| win.contains((s.x as f64, s.y as f64)))
             .map(|s| {
                 let min = egui::pos2((s.x - win.x) as f32 / ppp, (s.y - win.y) as f32 / ppp);
                 (
@@ -794,7 +791,6 @@ mod close_timing {
             selection: None,
             layer: None,
             dim_all: false,
-            decorate: false,
             show_toolbar: false,
             tool_keys: Arc::default(),
             tool: Tool::Select,

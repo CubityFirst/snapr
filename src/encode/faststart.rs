@@ -124,10 +124,7 @@ fn rewrite(path: &Path) -> io::Result<()> {
     // index's size, less the room that goes.
     let moved = boxes[mdat_at].start..moov.start;
     shift_offsets(&mut index, &|offset| {
-        if !moved.contains(&offset) {
-            return Some(offset);
-        }
-        (offset - room).checked_add(moov.len)
+        if moved.contains(&offset) { offset - room + moov.len } else { offset }
     })?;
 
     let temp = path.with_extension("faststart.tmp");
@@ -209,7 +206,7 @@ fn top_level(file: &mut File) -> io::Result<Vec<Mp4Box>> {
 
 /// Applies `map` to every chunk offset in the boxes in `data`, looking into
 /// the containers that lead to the sample tables.
-fn shift_offsets(data: &mut [u8], map: &dyn Fn(u64) -> Option<u64>) -> io::Result<()> {
+fn shift_offsets(data: &mut [u8], map: &dyn Fn(u64) -> u64) -> io::Result<()> {
     let mut pos = 0;
     while pos + 8 <= data.len() {
         let (len, header) = box_size(&data[pos..])?;
@@ -233,14 +230,11 @@ fn shift_offsets(data: &mut [u8], map: &dyn Fn(u64) -> Option<u64>) -> io::Resul
                 for entry in entries.chunks_exact_mut(width) {
                     if width == 4 {
                         let old = u32::from_be_bytes(entry.try_into().unwrap()) as u64;
-                        let new = map(old)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .ok_or_else(|| invalid("offsets too large"))?;
+                        let new = u32::try_from(map(old)).map_err(|_| invalid("offsets too large"))?;
                         entry.copy_from_slice(&new.to_be_bytes());
                     } else {
                         let old = u64::from_be_bytes(entry.try_into().unwrap());
-                        let new = map(old).ok_or_else(|| invalid("offsets too large"))?;
-                        entry.copy_from_slice(&new.to_be_bytes());
+                        entry.copy_from_slice(&map(old).to_be_bytes());
                     }
                 }
             }
@@ -348,7 +342,7 @@ mod tests {
                 let found = std::cell::RefCell::new(Vec::new());
                 shift_offsets(&mut file[at..at + len as usize].to_vec(), &|o| {
                     found.borrow_mut().push(file[o as usize..o as usize + 4].try_into().unwrap());
-                    Some(o)
+                    o
                 })
                 .unwrap();
                 data = Some(found.into_inner());
