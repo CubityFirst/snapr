@@ -101,6 +101,12 @@ impl Encoder for MfWebm {
         self.write_video(packets)
     }
 
+    fn skip(&mut self, frames: u64) -> bool {
+        // Every WebM frame is stored with its time.
+        self.frames += frames;
+        true
+    }
+
     fn audio(&mut self, samples: &[f32]) -> Result<(), String> {
         let Some(opus) = &mut self.opus else {
             return Ok(());

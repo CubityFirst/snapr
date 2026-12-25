@@ -244,6 +244,12 @@ impl Encoder for AssetWriter {
         })
     }
 
+    fn skip(&mut self, frames: u64) -> bool {
+        // The asset writer has each frame last until the next one's time.
+        self.frames += frames as i64;
+        true
+    }
+
     fn audio(&mut self, samples: &[f32]) -> Result<(), String> {
         let Some(audio) = &mut self.audio else {
             return Ok(());

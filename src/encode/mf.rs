@@ -144,6 +144,12 @@ impl Encoder for MediaFoundation {
         Ok(())
     }
 
+    fn skip(&mut self, frames: u64) -> bool {
+        // The MP4's index has each frame last until the next one's time.
+        self.frames += frames;
+        true
+    }
+
     fn audio(&mut self, samples: &[f32]) -> Result<(), String> {
         let (Some(stream), Some(format)) = (self.writer()?.audio_stream, self.audio) else {
             return Ok(());
