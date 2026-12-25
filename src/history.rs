@@ -102,6 +102,9 @@ fn format(e: &Entry) -> String {
 fn write(entries: &[Entry]) {
     let Some(path) = file() else { return };
     let start = entries.len().saturating_sub(MAX_ENTRIES);
+    for old in &entries[..start] {
+        crate::thumbnail_cache::forget(&old.path);
+    }
     let text: String = entries[start..].iter().map(format).collect();
     if let Err(e) = crate::atomic::write(&path, text) {
         eprintln!("couldn't save history: {e}");
@@ -172,11 +175,13 @@ pub fn remove(path: &Path) {
     let mut entries = read();
     entries.retain(|e| e.path != path);
     write(&entries);
+    crate::thumbnail_cache::forget(path);
 }
 
 /// Forgets every entry. The screenshots themselves are left alone.
 pub fn clear() {
     write(&[]);
+    crate::thumbnail_cache::forget_all();
 }
 
 /// Screenshots and recordings in the save folder (and up to three levels of sub-folders), newest

@@ -1,7 +1,7 @@
 //! The Recent page: a large preview of the selected screenshot, recording or
 //! upload and a grid of thumbnails. Previews are made on a background thread
-//! (see `thumbnail`); files without a picture get a file icon. Videos play
-//! in the large preview (see `player`).
+//! (see `thumbnail_loader`); files without a picture get a file icon. Videos
+//! play in the large preview (see `player`).
 //!
 //! Images can be combined: Ctrl-click several (or Shift-click to pick a run
 //! of them) and right-click one, or drag one
@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime};
 
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Vec2, vec2};
@@ -23,12 +22,11 @@ use crate::history::{self, Entry, Remote};
 use crate::main_window;
 use crate::player::Player;
 use crate::thumbnail::{self, Kind};
+use crate::thumbnail_cache::Cache;
+use crate::thumbnail_loader::{Key, LARGE, Loader};
 
 use crate::theme::{self, ACCENT};
 const CARD: Vec2 = vec2(176.0, 112.0);
-/// Largest preview size to decode, in pixels.
-const LARGE: (u32, u32) = (1920, 1200);
-const SMALL: (u32, u32) = (352, 224);
 /// How many screenshots the page lists.
 const MAX_ITEMS: usize = 200;
 /// The page's padding around everything but the large preview, which runs
@@ -70,8 +68,6 @@ enum Thumb {
     Failed,
 }
 
-type Loaded = (PathBuf, bool, Option<(egui::ColorImage, [u32; 2])>);
-
 pub struct Gallery {
     /// The whole history, newest first; the page lists the first `MAX_ITEMS`.
     items: Vec<Entry>,
@@ -87,10 +83,10 @@ pub struct Gallery {
     picked: Vec<PathBuf>,
     /// The card being dragged onto another to combine them.
     dragging: Option<PathBuf>,
-    /// Keyed by path and whether it's the large preview.
-    thumbs: HashMap<(PathBuf, bool), Thumb>,
-    requests: Sender<(PathBuf, bool)>,
-    results: Receiver<Loaded>,
+    thumbs: HashMap<Key, Thumb>,
+    /// Those on screen in this frame that haven't loaded.
+    waiting: Vec<Key>,
+    loader: Loader,
     /// "Clear recent" was picked from a context menu this frame.
     clear_requested: bool,
     /// Result of the last remote delete; `true` = error.
@@ -122,23 +118,11 @@ impl Gallery {
         if items.is_empty() && history::is_new() {
             checker.scan(folder, MAX_ITEMS);
         }
-        let (requests, rx) = mpsc::channel::<(PathBuf, bool)>();
-        let (tx, results) = mpsc::channel();
-        let player_ffmpeg = ffmpeg.clone();
-        std::thread::Builder::new()
-            .name("thumbnails".into())
-            .spawn(move || {
-                for (path, large) in rx {
-                    let (w, h) = if large { LARGE } else { SMALL };
-                    let image = thumbnail::picture(&path, &ffmpeg)
-                        .map(|img| thumbnail::to_egui(img, (w, h)));
-                    if tx.send((path, large, image)).is_err() {
-                        break;
-                    }
-                    wake();
-                }
-            })
-            .expect("spawn thumbnail thread");
+        let loader = Loader::new(Cache::open(), ffmpeg.clone(), wake);
+        // While scanning, the list isn't known yet.
+        if !checker.scanning() {
+            loader.tidy(paths(&items));
+        }
         Self {
             items,
             files: HashMap::new(),
@@ -149,11 +133,11 @@ impl Gallery {
             picked: Vec::new(),
             dragging: None,
             thumbs: HashMap::new(),
-            requests,
-            results,
+            waiting: Vec::new(),
+            loader,
             clear_requested: false,
             notice: None,
-            ffmpeg: player_ffmpeg,
+            ffmpeg,
             player: None,
             scrub: None,
             show_preview: !preview_hidden_file().is_some_and(|f| f.exists()),
@@ -254,6 +238,7 @@ impl Gallery {
                 self.files.insert(path.clone(), file);
                 self.items.push(Entry::new(path));
             }
+            self.loader.tidy(paths(&self.items));
         }
         if std::mem::take(&mut self.any_gone) {
             let files = &self.files;
@@ -262,6 +247,7 @@ impl Gallery {
             self.thumbs.retain(|(p, _), _| !gone(p));
             self.picked.retain(|p| !gone(p));
             self.selected.take_if(|p| gone(p));
+            self.loader.tidy(paths(&self.items));
         }
     }
 
@@ -293,12 +279,15 @@ impl Gallery {
 
     /// Empties the list (and the history file) without touching the files.
     fn clear(&mut self) {
+        // First, or one not begun yet could be kept after the rest are gone.
+        self.loader.ask(&[]);
         history::clear();
         self.checker.forget_earlier();
         self.checker.stop_scan();
         self.items.clear();
         self.files.clear();
         self.thumbs.clear();
+        self.waiting.clear();
         self.selected = None;
         self.picked.clear();
         self.dragging = None;
@@ -319,15 +308,25 @@ impl Gallery {
             if large {
                 self.thumbs.retain(|(p, l), _| !*l || p == path);
             }
-            let _ = self.requests.send(key.clone());
             self.thumbs.insert(key.clone(), Thumb::Loading);
+        }
+        if matches!(self.thumbs[&key], Thumb::Loading) && !self.waiting.contains(&key) {
+            self.waiting.push(key.clone());
         }
         &self.thumbs[&key]
     }
 
+    /// Asks for what's on screen, and forgets what has scrolled away since it
+    /// was asked for: it's asked for again if it comes back.
+    fn load_waiting(&mut self) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let loading = self.loader.ask(&waiting);
+        self.thumbs
+            .retain(|k, t| !matches!(t, Thumb::Loading) || waiting.contains(k) || loading.contains(k));
+    }
+
     fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok((path, large, image)) = self.results.try_recv() {
-            let key = (path, large);
+        for (key, image) in self.loader.done() {
             // Dropped while it loaded (removed, cleared, fell off the list,
             // or another large preview was asked for): don't keep it.
             if !matches!(self.thumbs.get(&key), Some(Thumb::Loading)) {
@@ -365,6 +364,7 @@ impl Gallery {
                 self.header(ui);
                 self.empty_state(ui, hotkey, actions);
             });
+            self.load_waiting();
             return;
         };
         if self.player.as_ref().is_some_and(|p| p.path != selected) {
@@ -409,6 +409,7 @@ impl Gallery {
         if std::mem::take(&mut self.clear_requested) {
             self.clear();
         }
+        self.load_waiting();
         // Let go of the file before it's opened elsewhere or deleted.
         if let Some(p) = &self.player
             && actions
@@ -1192,6 +1193,10 @@ impl Gallery {
     }
 }
 
+fn paths(items: &[Entry]) -> Vec<PathBuf> {
+    items.iter().map(|e| e.path.clone()).collect()
+}
+
 /// Exists while the large preview is hidden.
 fn preview_hidden_file() -> Option<PathBuf> {
     Some(crate::settings::Settings::config_dir()?.join("recent-preview-hidden"))
@@ -1653,10 +1658,6 @@ mod tests {
         }
     }
 
-    fn paths(items: &[Entry]) -> Vec<PathBuf> {
-        items.iter().map(|e| e.path.clone()).collect()
-    }
-
     /// The page ends up with what it did when every file was checked before
     /// it opened: the newest `MAX_ITEMS` that are there.
     #[test]
@@ -1761,6 +1762,95 @@ mod tests {
         assert_eq!(paths(&g.items), expected);
     }
 
+    /// Scrolled past quickly, cards that haven't loaded are forgotten, and
+    /// asked for again when they're back on screen.
+    #[test]
+    fn cards_that_scrolled_away_are_forgotten() {
+        let mut g = test_gallery_in("recent-scrolled");
+        g.loader = Loader::default(); // loads nothing
+        g.stale = false;
+        g.items = (0..200).map(|i| Entry::new(format!("{i}.png").into())).collect();
+        g.files = g.items.iter().map(|e| (e.path.clone(), File::Saved)).collect();
+        let ctx = egui::Context::default();
+        run(&ctx, &mut gallery_ui(&mut g), vec![]);
+        let first: HashSet<_> = g.thumbs.keys().cloned().collect();
+        assert!(first.contains(&("0.png".into(), true)) && first.contains(&("0.png".into(), false)));
+        let scroll = |y| {
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, y),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            };
+            vec![vec![egui::Event::PointerMoved(pos2(300.0, 560.0)), wheel]; 60]
+        };
+        run(&ctx, &mut gallery_ui(&mut g), scroll(-400.0));
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![]; 60]);
+        assert!(g.thumbs.contains_key(&("199.png".into(), false)));
+        assert!(!g.thumbs.contains_key(&("5.png".into(), false)));
+        assert!(g.thumbs.len() <= first.len() + 5, "{}", g.thumbs.len());
+        run(&ctx, &mut gallery_ui(&mut g), scroll(400.0));
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![]; 60]);
+        assert_eq!(g.thumbs.keys().cloned().collect::<HashSet<_>>(), first);
+    }
+
+    /// Small pictures are kept until their file is deleted from Recent, falls
+    /// off the end of the history, is found to be gone, or the list is
+    /// cleared. Runs itself again with a config folder of its own.
+    #[test]
+    fn kept_pictures_go_with_their_entries() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("recent-kept");
+        if std::env::var_os("SNAPR_CONFIG_DIR").is_none_or(|d| d != dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let test = "gallery::tests::kept_pictures_go_with_their_entries";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env("SNAPR_CONFIG_DIR", &dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        let kept = || std::fs::read_dir(dir.join("thumbnails")).map_or(0, |d| d.count());
+        let shots: Vec<_> = (0..4).map(|i| dir.join(format!("shot{i}.png"))).collect();
+        for shot in &shots {
+            image::RgbaImage::new(1000, 800).save(shot).unwrap();
+            history::add(shot);
+        }
+        let ctx = egui::Context::default();
+        let ready = |g: &Gallery| g.thumbs.len() == g.items.len() + 1 && g.thumbs.values().all(|t| matches!(t, Thumb::Ready { .. }));
+        // A little after each is on screen.
+        let settle = |g: &mut Gallery, n: usize| run_until(&ctx, g, |g| g.items.len() == n && ready(g) && kept() == n);
+        let mut g = Gallery::new(&dir, String::new(), || {});
+        settle(&mut g, 4);
+
+        // Deleted from Recent, as `Action::Delete` does.
+        std::fs::remove_file(&shots[3]).unwrap();
+        history::remove(&shots[3]);
+        assert_eq!(kept(), 3);
+        g.remove(&shots[3]);
+        settle(&mut g, 3);
+
+        // Deleted in another app.
+        std::fs::remove_file(&shots[2]).unwrap();
+        g.refresh();
+        settle(&mut g, 2);
+
+        // Pushed off the end of the history.
+        let others: String = (0..499).map(|i| format!("{i}.png\n")).collect();
+        std::fs::write(dir.join("history.txt"), format!("{}\n{others}", shots[0].display())).unwrap();
+        history::add(Path::new("one more.png"));
+        assert_eq!(kept(), 1);
+
+        g.clear();
+        assert!(!dir.join("thumbnails").exists());
+        // And it stays empty, with nothing left loading.
+        run(&ctx, &mut gallery_ui(&mut g), vec![]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!dir.join("thumbnails").exists() && g.thumbs.is_empty());
+    }
+
     /// Ctrl-clicks cards, saving the last frame as `target/ctrl-click.png`.
     /// Set `CLICKS` to `x,y;x,y;...` (points, see `test_gallery`).
     #[test]
@@ -1846,6 +1936,79 @@ mod tests {
                 )
                 .show(root, |ui| g.ui(ui, crate::settings::DEFAULT_HOTKEY, &mut Vec::new()));
         });
+    }
+
+    /// How long until every picture on screen is there, with the images in
+    /// `BENCH_FOLDER` listed. `BENCH_SCENE`: `open`, `scroll` (to the end, in
+    /// a second), `max` (in a maximised window) or `click` (the last card on
+    /// screen in one, half a second in, until its large preview is there).
+    /// `BENCH_TIMES` over, the window opened again for each. It stops at
+    /// once, so the process's CPU time is what it took. Keeps thumbnails in
+    /// `SNAPR_CONFIG_DIR`, so it refuses to run without one:
+    /// `cargo test recent_thumbnails_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn recent_thumbnails_timing() {
+        use std::time::Instant;
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        var("SNAPR_CONFIG_DIR");
+        let (folder, scene) = (PathBuf::from(var("BENCH_FOLDER")), var("BENCH_SCENE"));
+        let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort();
+        let maximised = matches!(scene.as_str(), "max" | "click");
+        let size = if maximised { vec2(2500.0, 1360.0) } else { vec2(920.0, 660.0) };
+        let act_at = match scene.as_str() {
+            "scroll" => 60,
+            "click" => 30,
+            _ => 0,
+        };
+        for _ in 0..var("BENCH_TIMES").parse().unwrap() {
+            let ctx = egui::Context::default();
+            let mut g = Gallery::new(&folder, String::new(), || {});
+            g.checker.stop_scan();
+            g.items = files.iter().cloned().map(Entry::new).collect();
+            g.show_preview = true;
+            g.preview_share = PREVIEW_SHARE;
+            let mut started = Instant::now();
+            let mut clicked = None;
+            for frame in 0.. {
+                let t = Instant::now();
+                let mut events = vec![egui::Event::PointerMoved(pos2(size.x / 2.0, size.y - 60.0))];
+                if scene == "scroll" && frame <= act_at {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -120.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: Default::default(),
+                    });
+                }
+                if frame == act_at && act_at > 0 {
+                    started = t;
+                    if scene == "click" {
+                        clicked = files.iter().rev().find(|f| g.thumbs.contains_key(&((*f).clone(), false))).cloned();
+                        g.selected = clicked.clone();
+                    }
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, gallery_ui(&mut g)).textures_delta.clear();
+                let ready = |key: &(PathBuf, bool)| matches!(g.thumbs.get(key), Some(Thumb::Ready { .. }));
+                let all = match (&clicked, scene.as_str()) {
+                    (Some(f), _) => ready(&(f.clone(), true)),
+                    (None, "scroll") => files.iter().rev().take(4).all(|f| ready(&(f.clone(), false))),
+                    _ => g.files.len() == files.len() && g.thumbs.keys().all(ready),
+                };
+                if frame > act_at + 1 && all {
+                    break;
+                }
+                assert!(started.elapsed().as_secs() < 60, "still loading");
+                std::thread::sleep(Duration::from_micros(16_667).saturating_sub(t.elapsed()));
+            }
+            println!("{scene}, {} files: ready after {} ms", files.len(), started.elapsed().as_millis());
+        }
     }
 
     /// How long the page holds up the window: opening it, then `BENCH_SECS`
