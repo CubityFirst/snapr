@@ -402,7 +402,7 @@ pub(crate) fn components(s: &str) -> impl Iterator<Item = &str> {
     s.split(['/', '\\'])
         // Windows silently strips trailing dots and spaces.
         .map(|c| c.trim().trim_end_matches('.'))
-        .filter(|c| !c.is_empty() && *c != "..")
+        .filter(|c| !c.is_empty())
 }
 
 pub struct Naming {

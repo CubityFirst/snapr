@@ -300,13 +300,13 @@ impl Duplicator {
         }
     }
 
-    /// Takes in the screen if it changed within `timeout_ms`; `true` if it
+    /// Takes in the screen if it changed, without waiting; `true` if it
     /// did. When Windows takes the capture away, it's restarted, and the
     /// picture stays as it was until then.
-    pub fn poll(&mut self, timeout_ms: u32) -> Result<bool, String> {
+    pub fn poll(&mut self) -> Result<bool, String> {
         if self.capture.is_some() {
             // SAFETY: as in `duplicate`.
-            match unsafe { self.take(timeout_ms) } {
+            match unsafe { self.take(0) } {
                 Ok(changed) => return Ok(changed),
                 Err(e) => {
                     self.capture = None;

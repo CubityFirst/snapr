@@ -22,7 +22,6 @@ struct Crate {
     version: String,
     /// An SPDX expression, e.g. `MIT OR Apache-2.0`.
     license: Option<String>,
-    #[serde(default)]
     authors: Vec<String>,
     repository: Option<String>,
     /// The licence files it ships, as indexes into `Credits::texts`.

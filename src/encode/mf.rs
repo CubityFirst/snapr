@@ -276,14 +276,13 @@ impl Writer {
             if hdr.is_none() {
                 frames.SetUINT32(&MF_MT_DEFAULT_STRIDE, video.width)?;
             }
-            let bitrate_param = bitrate;
             let params = if vbr {
                 let p = attributes(2)?;
                 p.SetUINT32(
                     &CODECAPI_AVEncCommonRateControlMode,
                     eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
                 )?;
-                p.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_param)?;
+                p.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)?;
                 Some(p)
             } else {
                 None

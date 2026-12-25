@@ -933,11 +933,11 @@ impl Frames for HdrFrames {
     }
 
     fn update(&mut self) -> Result<bool, String> {
-        self.duplicator.poll(0)
+        self.duplicator.poll()
     }
 
     fn skip(&mut self) {
-        let _ = self.duplicator.poll(0);
+        let _ = self.duplicator.poll();
     }
 
     fn frame(&mut self, cursor: Option<((i32, i32), &cursor::Image)>) -> &[u8] {

@@ -296,9 +296,6 @@ fn visuals(mut v: egui::Visuals, p: &Palette) -> egui::Visuals {
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(10);
     v.extreme_bg_color = p.field;
-    v.text_edit_bg_color = Some(p.field);
-    v.faint_bg_color = p.surface;
-    v.code_bg_color = p.field;
     v.error_fg_color = p.danger;
     v.handle_shape = egui::style::HandleShape::Circle;
     v
@@ -324,12 +321,11 @@ pub fn switch(ui: &mut Ui, on: &mut bool, text: impl Into<WidgetText>) -> Respon
         text,
         |ui, rect, response, on| {
             let p = palette(ui);
-            let enabled = ui.is_enabled();
             let t = ui.ctx().animate_bool_responsive(response.id, on);
             let painter = ui.painter();
             let (fill, stroke) = if on {
                 (ACCENT, Stroke::NONE)
-            } else if response.hovered() && enabled {
+            } else if response.hovered() {
                 (p.control_hover, Stroke::new(1.0, p.stroke_hover))
             } else {
                 (p.control, Stroke::new(1.0, p.stroke))
@@ -370,23 +366,18 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) ->
         text,
         |ui, rect, response, checked| {
             let p = palette(ui);
-            let enabled = ui.is_enabled();
             let painter = ui.painter();
             let radius = CornerRadius::same(5);
             if checked {
                 painter.rect_filled(rect, radius, ACCENT);
                 crate::icons::CHECK.paint(painter, rect, ON_ACCENT);
             } else {
-                let (fill, stroke) = if response.hovered() && enabled {
-                    (p.control_hover, p.stroke_hover)
-                } else {
-                    (p.control, p.stroke_hover)
-                };
+                let fill = if response.hovered() { p.control_hover } else { p.control };
                 painter.rect(
                     rect,
                     radius,
                     fill,
-                    Stroke::new(1.0, stroke),
+                    Stroke::new(1.0, p.stroke_hover),
                     StrokeKind::Inside,
                 );
             }

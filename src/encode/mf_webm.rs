@@ -13,7 +13,7 @@ pub struct MfWebm {
     // Declared (and so dropped) before `_session`, which shuts MF down.
     vp9: Vp9,
     opus: Option<Opus>,
-    writer: Option<webm::Writer>,
+    writer: webm::Writer,
     video: VideoFormat,
     frames: u64,
     /// The latest frame.
@@ -50,12 +50,12 @@ impl MfWebm {
             height: video.height,
             fps: video.fps,
         };
-        let writer = webm::Writer::create(out, Some(&video_track), audio_track.as_ref())
+        let writer = webm::Writer::create(out, &video_track, audio_track.as_ref())
             .map_err(|e| format!("couldn't create {}: {e}", out.display()))?;
         Ok(Self {
             vp9,
             opus,
-            writer: Some(writer),
+            writer,
             video,
             frames: 0,
             nv12: vec![0; video.width as usize * video.height as usize * 3 / 2],
@@ -63,13 +63,9 @@ impl MfWebm {
         })
     }
 
-    fn writer(&mut self) -> &mut webm::Writer {
-        self.writer.as_mut().expect("open until finished")
-    }
-
     fn write_video(&mut self, packets: Vec<super::vp9::Packet>) -> Result<(), String> {
         for p in packets {
-            self.writer()
+            self.writer
                 .video(&p.data, p.time / (TICKS / 1000), p.key)
                 .map_err(|e| format!("couldn't write the video: {e}"))?;
         }
@@ -78,7 +74,7 @@ impl MfWebm {
 
     fn write_audio(&mut self, packets: Vec<opus::Packet>) -> Result<(), String> {
         for p in packets {
-            self.writer()
+            self.writer
                 .audio(&p.data, p.time_ms)
                 .map_err(|e| format!("couldn't write the sound: {e}"))?;
         }
@@ -124,8 +120,6 @@ impl Encoder for MfWebm {
         }
         let duration_ms = self.frames as f64 * 1000.0 / self.video.fps.max(1) as f64;
         self.writer
-            .take()
-            .expect("open until finished")
             .finish(duration_ms)
             .map_err(|e| format!("couldn't finish the video file: {e}"))?;
         Ok(None)

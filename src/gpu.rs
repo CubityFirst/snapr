@@ -419,18 +419,15 @@ impl Held {
         if matches!(self, Self::Opening(thread) if thread.is_finished()) {
             let _ = self.open();
         }
-        if !matches!(self, Self::Open(_)) {
+        let Self::Open(gpu) = self else {
             return;
-        }
-        let Self::Open(gpu) = std::mem::replace(self, Self::Released(None)) else {
-            unreachable!("checked above");
         };
-        *self = Self::Released(Some(Kept {
+        let kept = Kept {
             instance: gpu.instance.clone(),
             adapter: gpu.adapter.clone(),
             formats: gpu.pipelines.borrow().keys().copied().collect(),
-        }));
-        drop(gpu);
+        };
+        *self = Self::Released(Some(kept));
         compact_heap();
     }
 }

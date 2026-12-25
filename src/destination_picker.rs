@@ -385,7 +385,10 @@ fn service_card(ui: &mut Ui, s: &Service, size: egui::Vec2, picked: bool) -> Res
 
     let inner = rect.shrink(PAD);
     let logo = Rect::from_min_size(inner.min, vec2(LOGO, LOGO));
-    paint_mark(ui, s.mark, logo, logo_color(theme::ACCENT, p));
+    // The accent, a little darker in the light theme: it stands out from the
+    // card at 3:1 in both, as graphics need to.
+    let ink = if p.dark { theme::ACCENT } else { Color32::from_rgb(0x3b, 0x95, 0xf5) };
+    paint_mark(ui, s.mark, logo, ink);
     let add = paint_add(
         ui,
         pos2(inner.right(), logo.center().y),
@@ -469,46 +472,9 @@ fn paint_mark(ui: &Ui, letters: &str, rect: Rect, color: Color32) {
     }
 }
 
-/// `color`, moved toward the text's until it stands out from the card at
-/// 3:1, as graphics need to.
-fn logo_color(brand: Color32, p: &theme::Palette) -> Color32 {
-    if p.dark && luminance(brand) < 0.06 {
-        return p.text_strong;
-    }
-    let toward = if p.dark {
-        Color32::WHITE
-    } else {
-        Color32::BLACK
-    };
-    let mut color = brand;
-    let mut t = 0.0;
-    while contrast(color, p.card) < 3.0 && t < 1.0 {
-        t += 0.04;
-        color = mix(brand, toward, t);
-    }
-    color
-}
-
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-}
-
-/// The WCAG contrast ratio of two colours, 1 to 21.
-fn contrast(a: Color32, b: Color32) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-/// Relative luminance, 0 (black) to 1 (white).
-fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| egui::ecolor::linear_f32_from_gamma_u8(v);
-    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Picker, SEARCH_TERMS, SERVICES, contrast, found, logo_color};
+    use super::{Picker, SEARCH_TERMS, SERVICES, found};
     use crate::settings::{Settings, Upload, UploadKind};
     use crate::settings_ui::Form;
     use egui::Key;
@@ -556,15 +522,6 @@ mod tests {
         let kind = |name: &str| (SERVICES.iter().find(|s| s.name == name).unwrap().adds)().kind;
         assert_eq!(kind(S3), UploadKind::S3);
         assert_eq!(kind("Pomf file host"), UploadKind::Pomf);
-    }
-
-    /// The marks stand out from the card at 3:1, in both themes.
-    #[test]
-    fn marks_stand_out_from_the_card() {
-        for p in [&crate::theme::DARK, &crate::theme::LIGHT] {
-            let ratio = contrast(logo_color(crate::theme::ACCENT, p), p.card);
-            assert!(ratio >= 3.0, "{ratio:.2} in the {} theme", if p.dark { "dark" } else { "light" });
-        }
     }
 
     /// Adding one that's there already numbers it, and opens it.

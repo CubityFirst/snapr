@@ -109,7 +109,7 @@ fn look(path: &Path, have: Option<File>) -> Found {
     let file = file_check::look_for(path);
     match file {
         File::Found { .. } if have == Some(file) => Found::Same,
-        File::Found { .. } => match RedactImage::load(path, false) {
+        File::Found { .. } => match RedactImage::load(path) {
             Ok(image) => Found::Loaded(file, image),
             Err(e) => {
                 eprintln!("redaction image: {e}");
@@ -238,7 +238,7 @@ mod tests {
         // Back again.
         let real = file("back.png");
         picture(&real, 8, RED);
-        let image = RedactImage::load(&real, false).unwrap();
+        let image = RedactImage::load(&real).unwrap();
         p.looked(Looked { path, found: Found::Loaded(File::Gone, image) }, &s);
         assert_eq!(covered(&p, &s), RED);
     }

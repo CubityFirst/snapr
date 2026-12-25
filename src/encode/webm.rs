@@ -1,8 +1,6 @@
-//! A small WebM (Matroska) writer: one video and/or one audio track,
+//! A small WebM (Matroska) writer: one video and perhaps one audio track,
 //! clusters starting at video key frames, and an index (Cues) so players
 //! can seek. Timestamps are in milliseconds.
-
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -99,11 +97,9 @@ pub struct Writer {
     out: BufWriter<File>,
     /// Where the Segment's contents start (positions are relative to it).
     segment_start: u64,
-    seek_head_at: u64,
     duration_at: u64,
     info_at: u64,
     tracks_at: u64,
-    has_video: bool,
     has_audio: bool,
     /// The latest audio block's time.
     audio_ms: Option<u64>,
@@ -117,7 +113,7 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn create(path: &Path, video: Option<&VideoTrack>, audio: Option<&AudioTrack>) -> io::Result<Self> {
+    pub fn create(path: &Path, video: &VideoTrack, audio: Option<&AudioTrack>) -> io::Result<Self> {
         let mut out = BufWriter::new(File::create(path)?);
         let header = [
             uint(id::EBML_VERSION, 1),
@@ -135,7 +131,6 @@ impl Writer {
         out.write_all(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])?;
         let segment_start = out.stream_position()?;
 
-        let seek_head_at = out.stream_position()? - segment_start;
         out.write_all(&void(SEEK_HEAD_ROOM))?;
 
         let info_at = out.stream_position()? - segment_start;
@@ -157,34 +152,32 @@ impl Writer {
 
         let tracks_at = out.stream_position()? - segment_start;
         let mut entries = Vec::new();
-        if let Some(v) = video {
-            let colour = [
-                // BT.709, limited range: what snapr's encoders are given.
-                uint(id::MATRIX_COEFFICIENTS, 1),
-                uint(id::RANGE, 1),
-                uint(id::TRANSFER_CHARACTERISTICS, 1),
-                uint(id::PRIMARIES, 1),
+        let colour = [
+            // BT.709, limited range: what snapr's encoders are given.
+            uint(id::MATRIX_COEFFICIENTS, 1),
+            uint(id::RANGE, 1),
+            uint(id::TRANSFER_CHARACTERISTICS, 1),
+            uint(id::PRIMARIES, 1),
+        ]
+        .concat();
+        let settings = [
+            uint(id::PIXEL_WIDTH, video.width as u64),
+            uint(id::PIXEL_HEIGHT, video.height as u64),
+            element(id::COLOUR, &colour),
+        ]
+        .concat();
+        entries.push(element(
+            id::TRACK_ENTRY,
+            &[
+                uint(id::TRACK_NUMBER, VIDEO_TRACK),
+                uint(id::TRACK_UID, VIDEO_TRACK),
+                uint(id::TRACK_TYPE, 1),
+                string(id::CODEC_ID, video.codec),
+                uint(id::DEFAULT_DURATION, 1_000_000_000 / video.fps.max(1) as u64),
+                element(id::VIDEO, &settings),
             ]
-            .concat();
-            let settings = [
-                uint(id::PIXEL_WIDTH, v.width as u64),
-                uint(id::PIXEL_HEIGHT, v.height as u64),
-                element(id::COLOUR, &colour),
-            ]
-            .concat();
-            entries.push(element(
-                id::TRACK_ENTRY,
-                &[
-                    uint(id::TRACK_NUMBER, VIDEO_TRACK),
-                    uint(id::TRACK_UID, VIDEO_TRACK),
-                    uint(id::TRACK_TYPE, 1),
-                    string(id::CODEC_ID, v.codec),
-                    uint(id::DEFAULT_DURATION, 1_000_000_000 / v.fps.max(1) as u64),
-                    element(id::VIDEO, &settings),
-                ]
-                .concat(),
-            ));
-        }
+            .concat(),
+        ));
         if let Some(a) = audio {
             let settings = [
                 float(id::SAMPLING_FREQUENCY, a.sample_rate as f64),
@@ -210,11 +203,9 @@ impl Writer {
         Ok(Self {
             out,
             segment_start,
-            seek_head_at,
             duration_at,
             info_at,
             tracks_at,
-            has_video: video.is_some(),
             has_audio: audio.is_some(),
             audio_ms: None,
             cuts: VecDeque::new(),
@@ -234,8 +225,7 @@ impl Writer {
 
     pub fn audio(&mut self, data: &[u8], time_ms: u64) -> io::Result<()> {
         self.audio_ms = Some(time_ms);
-        // Audio frames all stand alone.
-        self.push(AUDIO_TRACK, data, time_ms, !self.has_video)?;
+        self.push(AUDIO_TRACK, data, time_ms, false)?;
         self.cut()
     }
 
@@ -258,7 +248,7 @@ impl Writer {
             key,
             data: data.to_vec(),
         });
-        // Without key frames to cut at (audio only, or very long gaps),
+        // Without key frames to cut at (very long gaps),
         // keep clusters within what a block's time offset can reach.
         let earliest = self.pending.iter().map(|b| b.time_ms).min().unwrap_or(time_ms);
         if time_ms.saturating_sub(earliest) > MAX_CLUSTER_SPAN_MS {
@@ -278,9 +268,8 @@ impl Writer {
         blocks.sort_by_key(|b| b.time_ms);
         let start = blocks[0].time_ms;
         let position = self.out.stream_position()? - self.segment_start;
-        if blocks.iter().any(|b| b.key && b.track == if self.has_video { VIDEO_TRACK } else { AUDIO_TRACK }) {
-            let first_key = blocks.iter().find(|b| b.key).map_or(start, |b| b.time_ms);
-            self.cues.push((first_key, position));
+        if let Some(first_key) = blocks.iter().find(|b| b.key) {
+            self.cues.push((first_key.time_ms, position));
         }
         let mut body = uint(id::TIMECODE, start);
         for b in &blocks {
@@ -301,8 +290,7 @@ impl Writer {
             .cues
             .iter()
             .flat_map(|&(time, position)| {
-                let track = if self.has_video { VIDEO_TRACK } else { AUDIO_TRACK };
-                let positions = [uint(id::CUE_TRACK, track), uint(id::CUE_CLUSTER_POSITION, position)].concat();
+                let positions = [uint(id::CUE_TRACK, VIDEO_TRACK), uint(id::CUE_CLUSTER_POSITION, position)].concat();
                 element(
                     id::CUE_POINT,
                     &[uint(id::CUE_TIME, time), element(id::CUE_TRACK_POSITIONS, &positions)].concat(),
@@ -325,11 +313,8 @@ impl Writer {
             entries.extend(seek(id::CUES, cues_at));
         }
         let mut head = element(id::SEEK_HEAD, &entries);
-        if head.len() + 2 > SEEK_HEAD_ROOM {
-            return Err(io::Error::other("index too large"));
-        }
         head.extend(void(SEEK_HEAD_ROOM - head.len()));
-        self.out.seek(SeekFrom::Start(self.segment_start + self.seek_head_at))?;
+        self.out.seek(SeekFrom::Start(self.segment_start))?;
         self.out.write_all(&head)?;
         self.out.seek(SeekFrom::Start(self.duration_at))?;
         self.out.write_all(&duration_ms.to_be_bytes())?;
@@ -373,15 +358,9 @@ fn string(id: u32, s: &str) -> Vec<u8> {
     element(id, s.as_bytes())
 }
 
-/// A Void element taking up exactly `len` bytes (at least 2).
+/// A Void element taking up exactly `len` bytes (at least 9).
 fn void(len: usize) -> Vec<u8> {
-    // One byte for the ID, then a one-byte size, or an 8-byte one for
-    // room this big.
-    if len < 10 {
-        let mut v = vec![id::VOID as u8, 0x80 | (len - 2) as u8];
-        v.resize(len, 0);
-        return v;
-    }
+    // One byte for the ID, then an 8-byte size.
     let mut v = vec![id::VOID as u8, 0x01];
     v.extend_from_slice(&((len - 9) as u64).to_be_bytes()[1..]);
     v.resize(len, 0);
@@ -401,8 +380,6 @@ mod tests {
         assert_eq!(size(300), [0x41, 0x2C]);
         assert_eq!(id_bytes(id::SEGMENT), [0x18, 0x53, 0x80, 0x67]);
         assert_eq!(id_bytes(id::TIMECODE), [0xE7]);
-        assert_eq!(void(2), [0xEC, 0x80]);
-        assert_eq!(void(5).len(), 5);
         assert_eq!(void(96).len(), 96);
         // An 8-byte size: the rest after the ID and size fields.
         assert_eq!(&void(20)[..9], &[0xEC, 0x01, 0, 0, 0, 0, 0, 0, 11]);
@@ -418,7 +395,7 @@ mod tests {
             height: 32,
             fps: 10,
         };
-        let mut w = Writer::create(&path, Some(&video), None).unwrap();
+        let mut w = Writer::create(&path, &video, None).unwrap();
         for n in 0..25u64 {
             w.video(&[n as u8; 4], n * 100, n % 10 == 0).unwrap();
         }

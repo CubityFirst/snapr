@@ -21,7 +21,6 @@ enum Step {
     /// Windows and Linux: snapr can't start itself on macOS yet.
     StartWithOs,
     /// Windows: a shortcut on the desktop?
-    #[cfg_attr(not(windows), allow(dead_code))]
     Desktop,
     Sounds,
     /// Windows, run from wherever it was downloaded: move it to the Programs
@@ -99,14 +98,15 @@ impl Setup {
                         }
                     });
                     ui.add_space(20.0);
-                    let ready = match step {
-                        Step::Folder => folder(ui, form),
+                    let mut ready = true;
+                    match step {
+                        Step::Folder => ready = folder(ui, form),
                         Step::StartWithOs => start_with_os(ui, form),
                         Step::Desktop => desktop(ui, form),
                         Step::Sounds => sounds(ui, form),
                         Step::Install => install(ui, &mut self.stay_put),
                         Step::Done => done(ui, form, actions),
-                    };
+                    }
                     ui.add_space(28.0);
                     ui.horizontal(|ui| {
                         if self.step > 0 && ui.button("Back").clicked() {
@@ -144,14 +144,11 @@ impl Setup {
 /// Where screenshots are saved. Returns whether a folder's been given.
 fn folder(ui: &mut egui::Ui, form: &mut Form) -> bool {
     heading(ui, "Where should screenshots go?");
-    ui.add(
-        Label::new(
-            RichText::new(
-                "Each one is saved as a file here, in a folder for the month. snapr makes the folder if it isn't there yet.",
-            )
-            .weak(),
+    ui.label(
+        RichText::new(
+            "Each one is saved as a file here, in a folder for the month. snapr makes the folder if it isn't there yet.",
         )
-        .wrap(),
+        .weak(),
     );
     ui.add_space(14.0);
     ui.horizontal(|ui| {
@@ -183,20 +180,14 @@ fn folder(ui: &mut egui::Ui, form: &mut Form) -> bool {
     !form.draft.folder.trim().is_empty()
 }
 
-fn start_with_os(ui: &mut egui::Ui, form: &mut Form) -> bool {
+fn start_with_os(ui: &mut egui::Ui, form: &mut Form) {
     let (heading_text, yes, no) = if cfg!(windows) {
         ("Start snapr with Windows?", "Yes, start with Windows", "You open it from the Start menu.")
     } else {
         ("Start snapr when you sign in?", "Yes, start when I sign in", "You open it from your apps.")
     };
     heading(ui, heading_text);
-    ui.add(
-        Label::new(
-            RichText::new("snapr waits in the tray for its hotkeys, so they only work while it's running.")
-                .weak(),
-        )
-        .wrap(),
-    );
+    ui.label(RichText::new("snapr waits in the tray for its hotkeys, so they only work while it's running.").weak());
     ui.add_space(14.0);
     let on = &mut form.draft.start_with_windows;
     yes_no(
@@ -205,19 +196,12 @@ fn start_with_os(ui: &mut egui::Ui, form: &mut Form) -> bool {
         (yes, "It's ready whenever you sign in."),
         ("No, I'll start it myself", no),
     );
-    true
 }
 
 /// Whether to put a shortcut to snapr on the desktop (Windows).
-fn desktop(ui: &mut egui::Ui, form: &mut Form) -> bool {
+fn desktop(ui: &mut egui::Ui, form: &mut Form) {
     heading(ui, "Add a shortcut to your desktop?");
-    ui.add(
-        Label::new(
-            RichText::new("Double-click it to open snapr's window, or to start snapr if it isn't running.")
-                .weak(),
-        )
-        .wrap(),
-    );
+    ui.label(RichText::new("Double-click it to open snapr's window, or to start snapr if it isn't running.").weak());
     ui.add_space(14.0);
     yes_no(
         ui,
@@ -225,19 +209,15 @@ fn desktop(ui: &mut egui::Ui, form: &mut Form) -> bool {
         ("Yes, add a shortcut", "snapr appears on your desktop."),
         ("No, keep my desktop clear", "It's still in the Start menu."),
     );
-    true
 }
 
-fn sounds(ui: &mut egui::Ui, form: &mut Form) -> bool {
+fn sounds(ui: &mut egui::Ui, form: &mut Form) {
     heading(ui, "Play sounds?");
-    ui.add(
-        Label::new(
-            RichText::new(
-                "A shutter when you take a screenshot, a chime when a link's copied, and a buzz when something goes wrong.",
-            )
-            .weak(),
+    ui.label(
+        RichText::new(
+            "A shutter when you take a screenshot, a chime when a link's copied, and a buzz when something goes wrong.",
         )
-        .wrap(),
+        .weak(),
     );
     ui.add_space(14.0);
     let draft = &mut form.draft;
@@ -266,23 +246,19 @@ fn sounds(ui: &mut egui::Ui, form: &mut Form) -> bool {
             }
         });
     }
-    true
 }
 
 /// Whether to move snapr to the Programs folder (Windows).
-fn install(ui: &mut egui::Ui, stay_put: &mut bool) -> bool {
+fn install(ui: &mut egui::Ui, stay_put: &mut bool) {
     heading(ui, "Install snapr in your Programs folder?");
     let dir = crate::update::exe().ok().and_then(|exe| exe.parent()).map(|dir| dir.display().to_string());
-    ui.add(
-        Label::new(
-            RichText::new(format!(
-                "It's running from {}. In your Programs folder it has a place of its own, and is \
-                 listed in Settings \u{203a} Apps to uninstall it. No administrator rights needed.",
-                dir.unwrap_or_default()
-            ))
-            .weak(),
-        )
-        .wrap(),
+    ui.label(
+        RichText::new(format!(
+            "It's running from {}. In your Programs folder it has a place of its own, and is \
+             listed in Settings \u{203a} Apps to uninstall it. No administrator rights needed.",
+            dir.unwrap_or_default()
+        ))
+        .weak(),
     );
     ui.add_space(14.0);
     let mut moving = !*stay_put;
@@ -293,11 +269,10 @@ fn install(ui: &mut egui::Ui, stay_put: &mut bool) -> bool {
         ("No, leave it here", "You can move it later in Settings."),
     );
     *stay_put = !moving;
-    true
 }
 
 /// The last page: how to take a screenshot, and anything that went wrong.
-fn done(ui: &mut egui::Ui, form: &mut Form, actions: &mut Vec<Action>) -> bool {
+fn done(ui: &mut egui::Ui, form: &mut Form, actions: &mut Vec<Action>) {
     heading(ui, "You're all set");
     let draft = &form.draft;
     let how = match (draft.hotkey.trim(), draft.record_hotkey.trim()) {
@@ -309,15 +284,12 @@ fn done(ui: &mut egui::Ui, form: &mut Form, actions: &mut Vec<Action>) -> bool {
     ui.add(Label::new(RichText::new(how + ".").size(15.0)).wrap());
     ui.add_space(8.0);
     let home = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
-    ui.add(
-        Label::new(
-            RichText::new(format!(
-                "snapr keeps running in the {home}; click its icon for everything else. \
-                 Anything here can be changed later in Settings."
-            ))
-            .weak(),
-        )
-        .wrap(),
+    ui.label(
+        RichText::new(format!(
+            "snapr keeps running in the {home}; click its icon for everything else. \
+             Anything here can be changed later in Settings."
+        ))
+        .weak(),
     );
     // E.g. a hotkey another program has, found on starting.
     if let Some((msg, true)) = &form.status {
@@ -326,7 +298,6 @@ fn done(ui: &mut egui::Ui, form: &mut Form, actions: &mut Vec<Action>) -> bool {
             ui.add(Label::new(RichText::new(msg).color(ERROR)).wrap());
         }
     }
-    true
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

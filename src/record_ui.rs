@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
 use egui_wgpu::wgpu;
 use egui_wgpu::winit::Painter;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -20,6 +20,7 @@ use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::capture;
 use crate::gpu::Gpu;
+use crate::icons;
 #[cfg(target_os = "linux")]
 use crate::toast::Pointer;
 #[cfg(target_os = "linux")]
@@ -141,14 +142,13 @@ impl RecordingUi {
             gpu,
             bar,
             background,
-            b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
             send,
         )?;
         let bar = Bar {
             window: BarWindow::X11 {
                 window,
                 events: Vec::new(),
-                cursor: Pos2::ZERO,
+                cursor: egui::Pos2::ZERO,
             },
             ctx,
             repaint_at: None,
@@ -504,12 +504,8 @@ impl Edge {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
             ..surface
                 .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
                 .ok_or("the recording border's surface is unsupported")?
@@ -624,7 +620,7 @@ enum BarWindow {
         window: x11::X11Window,
         /// Input since the last frame.
         events: Vec<egui::Event>,
-        cursor: Pos2,
+        cursor: egui::Pos2,
     },
 }
 
@@ -787,15 +783,15 @@ fn bar_contents(
                 p.text_strong,
             );
 
-            let buttons: [(Action, &str, Icon); 4] = [
-                (Action::Stop, "Stop", Icon::Stop),
+            let buttons: [(Action, &str, icons::Svg); 4] = [
+                (Action::Stop, "Stop", icons::RECORD_STOP),
                 (
                     Action::TogglePause,
                     if paused { "Resume" } else { "Pause" },
-                    if paused { Icon::Resume } else { Icon::Pause },
+                    if paused { icons::RECORD_RESUME } else { icons::RECORD_PAUSE },
                 ),
-                (Action::Restart, "Restart", Icon::Restart),
-                (Action::Abort, "Abort", Icon::Abort),
+                (Action::Restart, "Restart", icons::RECORD_RESTART),
+                (Action::Abort, "Abort", icons::RECORD_ABORT),
             ];
             let mut x = full.left() + 112.0;
             let width = (full.right() - x) / buttons.len() as f32;
@@ -814,7 +810,7 @@ fn bar_contents(
                 let content = 14.0 + 7.0 + galley.size().x;
                 let icon_at = pos2(rect.center().x - content / 2.0 + 7.0, rect.center().y);
                 let ink = if p.dark { ICON_DARK } else { ICON_LIGHT };
-                draw_icon(&painter, icon, icon_at, ink);
+                icon.paint_centred(&painter, icon_at, 14.0, ink);
                 painter.galley(
                     pos2(icon_at.x + 14.0, rect.center().y - galley.size().y / 2.0),
                     galley,
@@ -830,28 +826,6 @@ fn bar_contents(
             }
         });
     action
-}
-
-#[derive(Clone, Copy)]
-enum Icon {
-    Stop,
-    Pause,
-    Resume,
-    Restart,
-    Abort,
-}
-
-/// A 14-point icon centred on `c`.
-fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
-    use crate::icons;
-    let svg = match icon {
-        Icon::Stop => icons::RECORD_STOP,
-        Icon::Pause => icons::RECORD_PAUSE,
-        Icon::Resume => icons::RECORD_RESUME,
-        Icon::Restart => icons::RECORD_RESTART,
-        Icon::Abort => icons::RECORD_ABORT,
-    };
-    svg.paint_centred(painter, c, 14.0, color);
 }
 
 #[cfg(test)]

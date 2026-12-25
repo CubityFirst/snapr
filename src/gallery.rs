@@ -192,13 +192,6 @@ impl Gallery {
         }
     }
 
-    fn failed_at(&self, path: &Path) -> Option<&Entry> {
-        self.items
-            .iter()
-            .find(|e| e.path == path)
-            .filter(|e| !e.failed.is_empty())
-    }
-
     pub fn remove(&mut self, path: &Path) {
         self.items.retain(|e| e.path != path);
         self.thumbs.retain(|(p, _), _| p != path);
@@ -554,7 +547,7 @@ impl Gallery {
                 ui.horizontal(|ui| {
                     let font = egui::FontId::proportional(11.5);
                     ui.label(RichText::new(details(self.files.get(selected), full_size)).weak().font(font.clone()));
-                    if let Some(e) = self.failed_at(selected)
+                    if let Some(e) = self.items.iter().find(|e| e.path == *selected)
                         && let Some(f) = crate::failmark::Failure::new(&e.failed, e.link.is_some())
                     {
                         ui.add_space(2.0);

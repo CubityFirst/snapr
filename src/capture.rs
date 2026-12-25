@@ -275,11 +275,9 @@ fn xcap_window_rects(own: &[&winit::window::Window]) -> Vec<(u32, Rect)> {
     let Ok(windows) = xcap::Window::all() else {
         return Vec::new();
     };
-    let ordinary = ordinary_windows();
     let others = windows
         .into_iter()
         .filter(|w| !w.is_minimized().unwrap_or(true))
-        .filter(|w| ordinary.is_ordinary(w))
         // Untitled windows are mostly invisible helpers and overlays.
         .filter(|w| w.title().is_ok_and(|t| !t.trim().is_empty()))
         .filter_map(|w| {
@@ -288,19 +286,6 @@ fn xcap_window_rects(own: &[&winit::window::Window]) -> Vec<(u32, Rect)> {
                 y: w.y().ok()?,
                 w: w.width().ok()?,
                 h: w.height().ok()?,
-            };
-            // macOS gives frames in points. `capture_all` places each monitor
-            // at its point position times its scale, so a frame scales the
-            // same way.
-            #[cfg(target_os = "macos")]
-            let rect = {
-                let s = w.current_monitor().ok()?.scale_factor().ok()?;
-                Rect {
-                    x: (rect.x as f32 * s).round() as i32,
-                    y: (rect.y as f32 * s).round() as i32,
-                    w: (rect.w as f32 * s).round() as u32,
-                    h: (rect.h as f32 * s).round() as u32,
-                }
             };
             Some((w.id().ok()?, rect))
         });

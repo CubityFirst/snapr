@@ -140,7 +140,7 @@ pub fn icon_with_progress(size: u32, progress: Option<Progress>, color: [u8; 4])
     let digits = Digits::new(size, percent);
     let top = if progress.number {
         // Below the digits, with a gap.
-        digits.y0 + digits.height + line
+        digits.height + line
     } else {
         size - (size * 3).div_ceil(8)
     };
@@ -211,7 +211,6 @@ struct Digits {
     /// Icon pixels per font pixel.
     scale: u32,
     x0: u32,
-    y0: u32,
     height: u32,
 }
 
@@ -232,16 +231,15 @@ impl Digits {
             digits,
             scale,
             x0: size.saturating_sub(width) / 2,
-            y0: 0,
             height: 5 * scale,
         }
     }
 
     fn at(&self, x: u32, y: u32) -> bool {
-        let (Some(dx), Some(dy)) = (x.checked_sub(self.x0), y.checked_sub(self.y0)) else {
+        let Some(dx) = x.checked_sub(self.x0) else {
             return false;
         };
-        let (dx, dy) = (dx / self.scale, dy / self.scale);
+        let (dx, dy) = (dx / self.scale, y / self.scale);
         if dy >= 5 || dx % 4 == 3 {
             return false;
         }

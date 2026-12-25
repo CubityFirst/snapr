@@ -248,7 +248,7 @@ impl Toast {
         crate::theme::follow(ctx);
         let surface = crate::theme::palette_of(ctx.theme() == egui::Theme::Dark).surface;
         let background = u32::from_be_bytes([0, surface.r(), surface.g(), surface.b()]);
-        x11::X11Window::open(screen, gpu, rect, background, b"_NET_WM_WINDOW_TYPE_NOTIFICATION", send)
+        x11::X11Window::open(screen, gpu, rect, background, send)
     }
 
     fn open_winit(
@@ -740,13 +740,12 @@ impl Contents<'_> {
     /// What the middle and right buttons do; from the right in a
     /// right-to-left layout.
     fn hints(&self, ui: &mut egui::Ui) {
-        let copies = "copy";
         if !self.icons {
-            let text = format!("middle: {copies} \u{00b7} right: close");
+            let text = "middle: copy \u{00b7} right: close";
             ui.add(egui::Label::new(RichText::new(text).weak().size(11.0)).truncate());
             return;
         }
-        let mut hints = [(MouseButton::Middle, copies), (MouseButton::Right, "close")];
+        let mut hints = [(MouseButton::Middle, "copy"), (MouseButton::Right, "close")];
         let backwards = ui.layout().main_dir() == egui::Direction::RightToLeft;
         if backwards {
             hints.reverse();
