@@ -1345,6 +1345,18 @@ impl Form {
 
 /// Keys in snapr's own windows (see `crate::keys`), on the Hotkeys tab.
 impl Form {
+    /// Records a key for one of snapr's own windows.
+    #[cfg(test)]
+    pub fn start_recording_window_key(&mut self) {
+        self.window_key_recording = Some(WindowKey::Pin(0));
+    }
+
+    /// Leaves any key being recorded as it was.
+    pub fn stop_recording_keys(&mut self) {
+        self.recording = false;
+        self.window_key_recording = None;
+    }
+
     /// Whether a key for one of snapr's own windows is being recorded.
     pub fn recording_window_key(&self) -> bool {
         self.window_key_recording.is_some()
