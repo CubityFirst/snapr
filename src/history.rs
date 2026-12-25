@@ -20,8 +20,8 @@ pub struct Entry {
     pub path: PathBuf,
     /// Where it was uploaded, if it was.
     pub link: Option<String>,
-    /// The uploaded object, so it can be deleted again. Missing for uploads
-    /// recorded before this was kept.
+    /// The uploaded object, so it can be deleted again. `None` if it
+    /// wasn't uploaded, or its destination can't delete (Pomf).
     pub remote: Option<Remote>,
     /// The destinations its last uploads failed at, by name.
     pub failed: Vec<String>,

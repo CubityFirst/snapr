@@ -142,7 +142,7 @@ or *Display*, *Fullscreen*, or *Record region…*.
   hotkey couldn't be registered).
 
 Launching snapr again while it's running opens the running instance's window
-(Windows).
+(Windows and Linux).
 
 Touchscreens work in the capture overlay, pins and the corner preview: the
 first finger acts as the mouse.
@@ -185,12 +185,7 @@ don't offer *Delete remotely*.
 
 Secret access keys are kept in the system credential store (Windows Credential
 Manager, macOS Keychain, Secret Service on Linux), never in `config.toml`.
-Requests are signed with AWS Signature V4, checked against AWS's published
-examples. To try a real bucket from the command line, set
-`SNAPR_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`
-(optionally `_REGION`, default `auto`; `_PATH_STYLE=1` for R2/MinIO;
-`_SIGN_PAYLOAD=1`) and run
-`cargo test live_bucket -- --ignored`.
+Requests are signed with AWS Signature V4.
 
 ### Turning uploads off
 

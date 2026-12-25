@@ -198,8 +198,9 @@ pub fn desktop_asking() -> bool {
 }
 
 /// Whether `hotkey`'s key (not its modifiers) is held down right now,
-/// wherever the focus is. `None` where snapr can't ask (macOS, Wayland),
-/// where the key's release reaches the focused window instead.
+/// wherever the focus is. `None` where snapr can't ask: macOS, and Wayland
+/// until its shortcuts portal has reported a release. There the key's release
+/// reaches the focused window instead.
 pub fn key_down(hotkey: Hotkey) -> Option<bool> {
     #[cfg(any(windows, target_os = "linux"))]
     return platform::key_down(hotkey);

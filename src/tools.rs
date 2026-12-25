@@ -98,7 +98,7 @@ impl Tools {
         }
     }
 
-    /// A colour was picked from the screen (and its hex code copied).
+    /// A colour was picked from the screen.
     pub fn picked(&mut self, rgb: [u8; 3]) {
         self.tool = Tool::Color;
         self.colors.retain(|c| *c != rgb);
@@ -463,8 +463,6 @@ impl Tools {
     }
 }
 
-/// A picked colour's swatch, beside its name and the ways it's written,
-/// each with a button to copy it.
 /// What can be done to a pinned image, and how, with its keys as set in
 /// Settings (any left without a key aren't mentioned).
 fn pin_help(keys: &PinKeys) -> Vec<(&'static str, String)> {
@@ -503,6 +501,8 @@ fn pin_help(keys: &PinKeys) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A picked colour's swatch, beside its name and the ways it's written,
+/// each with a button to copy it.
 fn color_formats_ui(ui: &mut egui::Ui, rgb: [u8; 3], actions: &mut Vec<Action>) {
     let p = theme::palette(ui);
     ui.horizontal_top(|ui| {

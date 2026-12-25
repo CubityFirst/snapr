@@ -671,9 +671,6 @@ impl MainWindow {
         self.form.flush().map(Action::from)
     }
 
-    /// The arrow under the capture button, and its menu of other things to
-    /// capture: the last region, a window, a display, everything or a
-    /// recording.
     /// Above the folder button: checks for updates when clicked, spins while
     /// it does, and once it has found a newer snapr turns blue, with a menu
     /// to restart into the installed one or to the release snapr doesn't
@@ -687,6 +684,9 @@ impl MainWindow {
         }
     }
 
+    /// The arrow under the capture button, and its menu of other things to
+    /// capture: the last region, a window, a display, everything or a
+    /// recording.
     fn capture_menu_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let chevron = chevron_button(ui);
         if chevron.clicked() {
