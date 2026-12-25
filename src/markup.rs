@@ -4,9 +4,9 @@
 //! the top of the screen picks the tool, colour and thickness, much like the
 //! capture toolbar; scrolling anywhere makes the line thicker or thinner.
 //!
-//! Opened with its hotkey, it lasts as long as the hotkey's key is held:
-//! letting go clears the drawing away. Opened from the tray or the Tools
-//! page, Esc does.
+//! Opened with its hotkey, it lasts as long as the hotkey's key is held, or
+//! until it's pressed again (see `DrawHotkey`), and the drawing goes with it.
+//! Opened from the tray or the Tools page, Esc closes it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

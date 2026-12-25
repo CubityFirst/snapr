@@ -1221,7 +1221,7 @@ impl App {
         });
     }
 
-    /// Copies a picked colour's hex code and shows it on the Tools page.
+    /// Copies a picked colour, and shows it on the Tools page if that's on.
     fn color_picked(&mut self, event_loop: &ActiveEventLoop, rgb: [u8; 3]) {
         self.count(|s| s.colors_picked += 1);
         self.chime_on_copy = true;

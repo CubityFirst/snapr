@@ -1,5 +1,5 @@
-//! The Settings page's tabs, except Destinations (see `destinations_ui`),
-//! and the form state they share with it.
+//! The Settings page's tabs, except Destinations (see `destinations_ui`) and
+//! most of About (see `about`), and the form state they share.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
