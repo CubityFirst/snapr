@@ -4,16 +4,18 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
-use crate::history::Remote;
+use crate::history::{Change, Remote};
 use crate::naming::{Context, Naming, Template};
 use crate::settings::{Settings, Upload};
 use crate::upload::{self, Body, Progress, Target};
+use crate::upload_queue::{self, Queue, Queued};
 
 /// An upload destination, ready to use (secret key included).
+#[derive(Clone)]
 pub struct UploadTarget {
     pub upload: Upload,
     pub target: Target,
@@ -71,17 +73,22 @@ pub enum Event {
     },
 }
 
-/// An upload in progress.
+/// An upload in progress, or waiting for its turn.
 pub struct Transfer {
     /// The file's name.
     pub file: String,
     /// The destination's name.
     pub destination: String,
     pub progress: Progress,
-    pub started: Instant,
+    /// When it started; not set while it waits.
+    pub started: std::sync::OnceLock<Instant>,
+    /// For dropped files, how many bytes of them have been uploaded, not
+    /// counting those still in progress: a big drop goes a few at a time, so
+    /// what's left alone doesn't say how far it's got.
+    pub done_before: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
-/// The uploads in progress, oldest first.
+/// The uploads in progress and waiting, oldest first.
 pub type Transfers = Arc<Mutex<Vec<Arc<Transfer>>>>;
 
 /// How far the uploads in progress have got all together, from 0 to 100;
@@ -95,6 +102,11 @@ pub fn percent_done(transfers: &[Arc<Transfer>]) -> Option<u8> {
         let sent = x.progress.sent.load(Ordering::Relaxed).min(total);
         (s + sent, t + total)
     });
+    let done = transfers
+        .iter()
+        .find_map(|t| t.done_before.as_ref())
+        .map_or(0, |d| d.load(Ordering::Relaxed));
+    let (sent, total) = (sent + done, total + done);
     Some((sent * 100).checked_div(total).unwrap_or(0) as u8)
 }
 
@@ -118,8 +130,9 @@ enum Job {
     Configure(Box<Config>),
     /// Copy an existing screenshot file to the clipboard.
     CopyFile(PathBuf),
-    /// Upload an existing file (dropped on the window) as it is.
-    UploadFile(PathBuf, Context),
+    /// Upload existing files as they are: at once, or if they were dropped
+    /// on the window, a few at a time.
+    UploadFiles(Vec<(PathBuf, Context)>, Start),
     CopyImage(RgbaImage),
     CopyText(String),
     /// Upload this, with this extension, without saving it; its link is
@@ -139,10 +152,24 @@ enum Job {
     Flush(Sender<()>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Now,
+    Queued,
+}
+
 pub type Notify = Box<dyn Fn(Event) + Send>;
+/// Keeps changes in Recent, all with one write.
+pub type Record = Box<dyn Fn(Vec<Change>) + Send>;
+
+/// The longest a change waits to be written to Recent with others that come in
+/// meanwhile.
+const SHARE_WRITE: Duration = Duration::from_millis(100);
 
 /// Saves, copies and uploads screenshots on a background thread, so the
-/// overlay closes immediately; uploads get threads of their own. This thread
+/// overlay closes immediately; uploads get threads of their own. What it
+/// saves and uploads goes in Recent from here too, so the window isn't held up
+/// by it, and links that come once snapr is quitting are kept. This thread
 /// also owns the clipboard handle, which on Linux must stay alive for the
 /// contents to remain pasteable.
 pub struct Output {
@@ -151,7 +178,7 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn spawn(config: Config, notify: Notify) -> Self {
+    pub fn spawn(config: Config, record: Record, notify: Notify) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         let uploads_tx = tx.clone();
         let transfers = Transfers::default();
@@ -168,7 +195,51 @@ impl Output {
             // Each file's uploads, to pick the link it gets.
             let mut batches: HashMap<u64, Batch> = HashMap::new();
             let mut next_batch = 0u64;
-            for job in rx {
+            let mut queue = Queue::default();
+            let mut drops = 0u64;
+            // What's still to go in Recent, since when, and what to report
+            // once it's there.
+            let mut unsaved: Vec<Change> = Vec::new();
+            let mut unsaved_since = Instant::now();
+            let mut outbox: Vec<Event> = Vec::new();
+            loop {
+                queue.run(Instant::now());
+                let next = rx.try_recv();
+                // Uploads that finished together share a write, as do files
+                // sent one at a time from File Explorer. Anything else comes
+                // after it, so nothing waits long to be kept.
+                let share = matches!(next, Ok(Job::Uploaded { .. } | Job::UploadFiles(..)))
+                    && unsaved_since.elapsed() < SHARE_WRITE;
+                if !share {
+                    if !unsaved.is_empty() {
+                        record(std::mem::take(&mut unsaved));
+                    }
+                    outbox.drain(..).for_each(&notify);
+                    // Only now, as snapr quits when it hears.
+                    if in_flight == 0 {
+                        for w in waiting.drain(..) {
+                            let _ = w.send(());
+                        }
+                    }
+                }
+                let job = match next {
+                    Ok(job) => job,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) if queue.is_waiting() => {
+                        match rx.recv_timeout(upload_queue::CHECK_EVERY) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
+                if outbox.is_empty() {
+                    unsaved_since = Instant::now();
+                }
                 match job {
                     Job::Save(img, mut ctx, how) => {
                         if how == Save::Upload && config.uploads.is_empty() {
@@ -194,6 +265,7 @@ impl Output {
                             let encoded = png_bytes();
                             match save(&config.naming.path_for(&ctx), encoded) {
                                 Ok(p) => {
+                                    record(vec![Change::Added(vec![p.clone()])]);
                                     notify(Event::Saved {
                                         path: p.clone(),
                                         uploading,
@@ -218,6 +290,7 @@ impl Output {
                                     "couldn't encode the screenshot for uploading".into(),
                                 ));
                                 if let Some(path) = path {
+                                    unsaved.push(Change::Failed(path.clone(), everywhere(&config)));
                                     notify(Event::UploadsFinished {
                                         path,
                                         failed: everywhere(&config),
@@ -236,18 +309,19 @@ impl Output {
                             batches.insert(next_batch, batch);
                             in_flight += upload_all(
                                 &config.uploads,
-                                &mut ctx,
+                                ctx,
                                 Body::Bytes(Arc::new(png)),
                                 "png",
                                 UNSAVED,
                                 path,
                                 (next_batch, &uploads_tx),
                                 &in_progress,
+                                None,
                             );
                             notify(Event::UploadsStarted);
                         }
                     }
-                    Job::UploadBytes(bytes, ext, mut ctx) => {
+                    Job::UploadBytes(bytes, ext, ctx) => {
                         if config.uploads.is_empty() {
                             notify(Event::Failed(NO_DESTINATIONS.into()));
                             continue;
@@ -263,65 +337,76 @@ impl Output {
                         );
                         in_flight += upload_all(
                             &config.uploads,
-                            &mut ctx,
+                            ctx,
                             Body::Bytes(Arc::new(bytes)),
                             ext,
                             &title,
                             None,
                             (next_batch, &uploads_tx),
                             &in_progress,
+                            None,
                         );
                         notify(Event::UploadsStarted);
                     }
-                    Job::UploadFile(file, mut ctx) => {
-                        // Failing before any upload starts finishes the
-                        // file's uploads, unless an earlier one is still
-                        // running: then that one finishes them, and reports
-                        // this failure too.
-                        let mut fail_early = |failed: Vec<String>| {
-                            if pending.contains_key(&file) {
-                                for name in failed {
-                                    failures.failed(&file, name);
+                    Job::UploadFiles(files, start) => {
+                        drops += 1;
+                        if start == Start::Queued {
+                            unsaved.push(Change::Added(files.iter().map(|(p, _)| p.clone()).collect()));
+                        }
+                        for (file, ctx) in files {
+                            // Failing before any upload starts finishes the
+                            // file's uploads, unless an earlier one is still
+                            // running: then that one finishes them, and reports
+                            // this failure too.
+                            let mut fail_early = |why: String, failed: Vec<String>| {
+                                outbox.push(Event::Failed(why));
+                                if pending.contains_key(&file) {
+                                    for name in failed {
+                                        failures.failed(&file, name);
+                                    }
+                                } else {
+                                    unsaved.push(Change::Failed(file.clone(), failed.clone()));
+                                    outbox.push(Event::UploadsFinished {
+                                        path: file.clone(),
+                                        failed,
+                                    });
                                 }
-                            } else {
-                                notify(Event::UploadsFinished {
-                                    path: file.clone(),
-                                    failed,
-                                });
+                            };
+                            if config.uploads.is_empty() {
+                                fail_early(NO_DESTINATIONS.into(), Vec::new());
+                                continue;
                             }
-                        };
-                        if config.uploads.is_empty() {
-                            notify(Event::Failed(NO_DESTINATIONS.into()));
-                            fail_early(Vec::new());
-                            continue;
+                            // Read as it's sent, so big recordings aren't
+                            // loaded whole.
+                            let body = Body::File(file.clone());
+                            let len = match body.len() {
+                                Ok(len) => len,
+                                Err(e) => {
+                                    fail_early(format!("upload failed: {e}"), everywhere(&config));
+                                    continue;
+                                }
+                            };
+                            *pending.entry(file.clone()).or_default() += config.uploads.len();
+                            let ext = file
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            next_batch += 1;
+                            batches.insert(next_batch, Batch::new(&config));
+                            in_flight += upload_all(
+                                &config.uploads,
+                                ctx,
+                                body,
+                                &ext,
+                                UNSAVED,
+                                Some(file),
+                                (next_batch, &uploads_tx),
+                                &in_progress,
+                                (start == Start::Queued).then_some((&mut queue, drops, len)),
+                            );
                         }
-                        // Read as it's sent, so big recordings aren't
-                        // loaded whole.
-                        let body = Body::File(file.clone());
-                        if let Err(e) = body.len() {
-                            notify(Event::Failed(format!("upload failed: {e}")));
-                            fail_early(everywhere(&config));
-                            continue;
-                        }
-                        *pending.entry(file.clone()).or_default() += config.uploads.len();
-                        let ext = file
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        next_batch += 1;
-                        batches.insert(next_batch, Batch::new(&config));
-                        in_flight += upload_all(
-                            &config.uploads,
-                            &mut ctx,
-                            body,
-                            &ext,
-                            UNSAVED,
-                            Some(file),
-                            (next_batch, &uploads_tx),
-                            &in_progress,
-                        );
-                        notify(Event::UploadsStarted);
+                        outbox.push(Event::UploadsStarted);
                     }
                     Job::Uploaded {
                         path,
@@ -332,6 +417,7 @@ impl Output {
                         result,
                     } => {
                         in_flight -= 1;
+                        queue.ended(&id, batch, result.is_ok(), Instant::now());
                         let b = batches.entry(batch).or_insert_with(|| Batch::new(&config));
                         b.left = b.left.saturating_sub(1);
                         let copy_link = b.copy_link;
@@ -342,7 +428,7 @@ impl Output {
                                 if let Some(p) = &path {
                                     failures.worked(p, &name);
                                 }
-                                notify(Event::Uploaded {
+                                outbox.push(Event::Uploaded {
                                     name: name.clone(),
                                     url: url.clone(),
                                 });
@@ -350,9 +436,9 @@ impl Output {
                             }
                             Err(e) => {
                                 if e == upload::CANCELLED {
-                                    notify(Event::Cancelled(name));
+                                    outbox.push(Event::Cancelled(name));
                                 } else {
-                                    notify(Event::Failed(format!("upload to {name} failed: {e}")));
+                                    outbox.push(Event::Failed(format!("upload to {name} failed: {e}")));
                                     if let Some(p) = &path {
                                         failures.failed(p, name);
                                     }
@@ -364,11 +450,14 @@ impl Output {
                             batches.remove(&batch);
                         }
                         if let Some((name, url, remote)) = link {
+                            if let Some(p) = &path {
+                                unsaved.push(Change::Linked(p.clone(), Some(url.clone()), remote.clone()));
+                            }
                             let copied = copy_link
                                 && copy_text(&mut clipboard, &url)
-                                    .map_err(|e| notify(Event::Failed(e)))
+                                    .map_err(|e| outbox.push(Event::Failed(e)))
                                     .is_ok();
-                            notify(Event::Linked {
+                            outbox.push(Event::Linked {
                                 path: path.clone(),
                                 name,
                                 url,
@@ -383,12 +472,8 @@ impl Output {
                             if *left == 0 {
                                 pending.remove(&p);
                                 let failed = failures.take(&p);
-                                notify(Event::UploadsFinished { path: p, failed });
-                            }
-                        }
-                        if in_flight == 0 {
-                            for w in waiting.drain(..) {
-                                let _ = w.send(());
+                                unsaved.push(Change::Failed(p.clone(), failed.clone()));
+                                outbox.push(Event::UploadsFinished { path: p, failed });
                             }
                         }
                     }
@@ -422,13 +507,7 @@ impl Output {
                             Err(e) => Event::Failed(e),
                         });
                     }
-                    Job::Flush(done) => {
-                        if in_flight == 0 {
-                            let _ = done.send(());
-                        } else {
-                            waiting.push(done);
-                        }
-                    }
+                    Job::Flush(done) => waiting.push(done),
                 }
             }
         });
@@ -463,7 +542,13 @@ impl Output {
     }
 
     pub fn upload_file(&self, path: PathBuf, ctx: Context) {
-        let _ = self.tx.send(Job::UploadFile(path, ctx));
+        let _ = self.tx.send(Job::UploadFiles(vec![(path, ctx)], Start::Now));
+    }
+
+    /// Adds files dropped together to Recent, and uploads them a few at a
+    /// time.
+    pub fn upload_dropped(&self, files: Vec<(PathBuf, Context)>) {
+        let _ = self.tx.send(Job::UploadFiles(files, Start::Queued));
     }
 
     pub fn copy_image(&self, img: RgbaImage) {
@@ -521,63 +606,94 @@ fn everywhere(config: &Config) -> Vec<String> {
 }
 
 /// Uploads `body` to each destination on threads of its own, listed in
-/// `transfers` while they run (as `path`'s file name, or else `unsaved`),
-/// reporting back with `Job::Uploaded`. Returns how many uploads were
-/// started.
+/// `transfers` until they're done (as `path`'s file name, or else `unsaved`),
+/// reporting back with `Job::Uploaded`. With a `queue`, they start in their
+/// turn, as part of the drop with that number, `body` being that many bytes.
+/// Returns how many uploads there are.
 #[allow(clippy::too_many_arguments)]
 fn upload_all(
     uploads: &[UploadTarget],
-    ctx: &mut Context,
+    ctx: Context,
     body: Body,
     ext: &str,
     unsaved: &str,
     path: Option<PathBuf>,
     (batch, tx): (u64, &Sender<Job>),
     transfers: &Transfers,
+    mut queue: Option<(&mut Queue, u64, u64)>,
 ) -> usize {
     let file = match &path {
         Some(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         None => format!("{unsaved}.{ext}"),
     };
-    let content_type = content_type(ext);
+    // Shared, as every destination gets the same `%i`.
+    let ctx = Arc::new(Mutex::new(ctx));
     for u in uploads {
-        if u.key.uses_counter() && ctx.counter == 0 {
-            ctx.counter = next_counter();
-        }
-        let key = u.key.render_key(ctx, ext);
-        let (target, upload, body, tx, path) = (
-            u.target.clone(),
-            u.upload.clone(),
+        let transfer = Arc::new(Transfer {
+            file: file.clone(),
+            destination: u.upload.name.clone(),
+            progress: Progress::default(),
+            started: Default::default(),
+            done_before: queue.as_mut().map(|(q, ..)| q.done()),
+        });
+        transfers.lock().unwrap().push(transfer.clone());
+        let (to, ctx, body, ext, tx, path) = (
+            u.clone(),
+            ctx.clone(),
             body.clone(),
+            ext.to_owned(),
             tx.clone(),
             path.clone(),
         );
-        let transfer = Arc::new(Transfer {
-            file: file.clone(),
-            destination: upload.name.clone(),
-            progress: Progress::default(),
-            started: Instant::now(),
-        });
-        transfers.lock().unwrap().push(transfer.clone());
-        let transfers = transfers.clone();
-        thread::spawn(move || {
-            let result = upload.put(&target, &key, &body, content_type, true, &transfer.progress);
-            transfers
-                .lock()
-                .unwrap()
-                .retain(|t| !Arc::ptr_eq(t, &transfer));
-            let _ = tx.send(Job::Uploaded {
-                path,
-                remote: upload.deletable().then(|| Remote {
-                    upload_id: upload.id.clone(),
-                    key,
-                }),
-                name: upload.name,
-                id: upload.id,
-                batch,
-                result,
+        let (this, listed, transfers) = (transfer.clone(), transfer.clone(), transfers.clone());
+        let start = move || {
+            let send = move |to: UploadTarget, key: String, result: Result<String, String>| {
+                if let (Ok(_), Some(done)) = (&result, &listed.done_before) {
+                    done.fetch_add(listed.progress.total.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                transfers.lock().unwrap().retain(|t| !Arc::ptr_eq(t, &listed));
+                let _ = tx.send(Job::Uploaded {
+                    path,
+                    remote: to.upload.deletable().then(|| Remote {
+                        upload_id: to.upload.id.clone(),
+                        key,
+                    }),
+                    name: to.upload.name,
+                    id: to.upload.id,
+                    batch,
+                    result,
+                });
+            };
+            if this.progress.cancelled() {
+                return send(to, String::new(), Err(upload::CANCELLED.into()));
+            }
+            let key = {
+                let mut ctx = ctx.lock().unwrap();
+                if to.key.uses_counter() && ctx.counter == 0 {
+                    ctx.counter = next_counter();
+                }
+                to.key.render_key(&ctx, &ext)
+            };
+            let _ = this.started.set(Instant::now());
+            thread::spawn(move || {
+                let result = to.upload.put(&to.target, &key, &body, content_type(&ext), true, &this.progress);
+                send(to, key, result);
             });
-        });
+        };
+        match &mut queue {
+            Some((queue, dropped, len)) => {
+                // So the tray's percentage counts it while it waits.
+                transfer.progress.total.store(*len, Ordering::Relaxed);
+                let upload = Queued {
+                    batch,
+                    dropped: *dropped,
+                    transfer,
+                    start: Box::new(start),
+                };
+                queue.push(&u.upload.id, upload);
+            }
+            None => start(),
+        }
     }
     uploads.len()
 }
@@ -1035,7 +1151,8 @@ mod tests {
                 file: "x.png".into(),
                 destination: "d".into(),
                 progress: Progress::default(),
-                started: Instant::now(),
+                started: Default::default(),
+                done_before: None,
             };
             t.progress.sent.store(sent, Ordering::Relaxed);
             t.progress.total.store(total, Ordering::Relaxed);
