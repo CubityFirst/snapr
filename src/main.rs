@@ -25,6 +25,7 @@ mod encode;
 #[cfg(windows)]
 mod explorer_menu;
 mod failmark;
+mod file_check;
 mod focus;
 mod fonts;
 mod gallery;
@@ -627,8 +628,9 @@ impl App {
     /// Shows the main window again if a capture started from it hid it.
     fn show_main_window_again(&mut self) {
         if std::mem::take(&mut self.restore_main_window)
-            && let Some(w) = &self.main_window
+            && let Some(w) = &mut self.main_window
         {
+            w.gallery.refresh();
             w.window.set_visible(true);
         }
     }
