@@ -20,6 +20,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, Window, WindowLevel};
 
+use crate::egui_window;
 use crate::gpu::Gpu;
 use crate::icons;
 use crate::settings::PinKeys;
@@ -207,23 +208,9 @@ impl Pin {
         // Not egui's Ctrl +/-/0 zoom: the pin's buttons are placed by the
         // monitor's scale, and its own +/- zoom the picture.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let config = egui_wgpu::WgpuConfiguration {
-            wgpu_setup: gpu.egui_setup(),
-            ..Default::default()
-        };
-        let mut painter =
-            pollster::block_on(Painter::new(ctx.clone(), config, false, Default::default()));
-        pollster::block_on(painter.set_window(egui::ViewportId::ROOT, Some(window.clone())))
+        let (painter, state) = egui_window::set_up(&window, ctx.clone(), gpu)
             .map_err(|e| format!("couldn't pin the image: {e}"))?;
         let max_side = painter.max_texture_side().unwrap_or(8192);
-        let state = egui_winit::State::new(
-            ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            Some(max_side),
-        );
         let texture = ctx.load_texture("pin", texture_image(&image, max_side), TEXTURE);
         let mut pin = Self {
             window,
@@ -538,16 +525,9 @@ impl Pin {
     /// Sets the drawing surface up for a new window size (slow-ish, so only
     /// when it changed). Returns whether it did.
     fn fit_surface(&mut self, size: PhysicalSize<u32>) -> bool {
-        if size == self.surface {
+        if size == self.surface || !egui_window::resize(&mut self.painter, size) {
             return false;
         }
-        let (Some(w), Some(h)) = (
-            std::num::NonZeroU32::new(size.width),
-            std::num::NonZeroU32::new(size.height),
-        ) else {
-            return false;
-        };
-        self.painter.on_window_resized(egui::ViewportId::ROOT, w, h);
         self.surface = size;
         true
     }
@@ -685,20 +665,8 @@ impl Pin {
             buttons = draw(ui, texture, pointer, zoom, on_top, notice);
         });
         self.buttons = buttons;
-        self.state
-            .handle_platform_output(&self.window, std::mem::take(&mut output.platform_output));
-        let primitives =
-            ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
-        self.painter.paint_and_update_textures(
-            egui::ViewportId::ROOT,
-            output.pixels_per_point,
-            crate::theme::backdrop(&ctx),
-            &primitives,
-            &mut output.textures_delta,
-            Vec::new(),
-            &self.window,
-        );
-        output.textures_delta.clear();
+        let clear = crate::theme::backdrop(&ctx);
+        egui_window::paint(&self.window, &mut self.painter, &mut self.state, clear, &mut output);
     }
 }
 

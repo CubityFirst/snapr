@@ -21,6 +21,7 @@ use winit::event::{ElementState, MouseButton, Touch, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
 
+use crate::egui_window;
 use crate::gpu::Gpu;
 use crate::settings::ToastSize;
 use crate::touch::Finger;
@@ -280,22 +281,8 @@ impl Toast {
             window.set_outer_position(pos);
         }
 
-        let config = egui_wgpu::WgpuConfiguration {
-            wgpu_setup: gpu.egui_setup(),
-            ..Default::default()
-        };
-        let mut painter =
-            pollster::block_on(Painter::new(ctx.clone(), config, false, Default::default()));
-        pollster::block_on(painter.set_window(egui::ViewportId::ROOT, Some(window.clone())))
+        let (painter, state) = egui_window::set_up(&window, ctx.clone(), gpu)
             .map_err(|e| format!("couldn't set up the preview: {e}"))?;
-        let state = egui_winit::State::new(
-            ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            painter.max_texture_side(),
-        );
         Ok(Backend::Winit {
             window,
             state,
@@ -354,13 +341,8 @@ impl Toast {
         else {
             return None;
         };
-        if let WindowEvent::Resized(size) = event
-            && let (Some(w), Some(h)) = (
-                std::num::NonZeroU32::new(size.width),
-                std::num::NonZeroU32::new(size.height),
-            )
-        {
-            painter.on_window_resized(egui::ViewportId::ROOT, w, h);
+        if let WindowEvent::Resized(size) = event {
+            egui_window::resize(painter, *size);
         }
         if state.on_window_event(window, event).repaint {
             window.request_redraw();
@@ -574,19 +556,7 @@ impl Toast {
             #[cfg(target_os = "linux")]
             Backend::X11(w) => return w.paint(&ctx, output),
         };
-        state.handle_platform_output(window, std::mem::take(&mut output.platform_output));
-        let primitives =
-            ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
-        painter.paint_and_update_textures(
-            egui::ViewportId::ROOT,
-            output.pixels_per_point,
-            crate::theme::backdrop(&ctx),
-            &primitives,
-            &mut output.textures_delta,
-            Vec::new(),
-            window,
-        );
-        output.textures_delta.clear();
+        egui_window::paint(window, painter, state, crate::theme::backdrop(&ctx), &mut output);
     }
 }
 

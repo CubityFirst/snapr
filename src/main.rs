@@ -21,6 +21,7 @@ mod destination_picker;
 mod destinations_ui;
 #[cfg(windows)]
 mod dxgi;
+mod egui_window;
 mod encode;
 #[cfg(windows)]
 mod explorer_menu;
