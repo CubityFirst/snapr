@@ -784,14 +784,15 @@ mod tests {
             assert!((seeked.unwrap() - 0.5).abs() < 0.04);
 
             // Behind by half a second: only what's over by then is left out.
-            let mut times = Vec::new();
+            let mut caught_up = Vec::new();
             play(&path, "", info, 0.0, (1600, 1000), &|t| t < 0.51, &mut |p| {
-                times.push(p.time);
+                caught_up.push(p.time);
                 true
             })
             .unwrap();
-            println!("  behind: {} pictures", times.len());
-            assert_eq!(times.iter().filter(|t| **t > 0.49).count(), 15);
+            println!("  behind: {} pictures", caught_up.len());
+            times.retain(|t| *t > 0.49);
+            assert!(caught_up.ends_with(&times), "{caught_up:?}");
 
             for (rate, channels, from) in [(48_000, 2, 0.0), (44_100, 1, 0.0), (48_000, 2, 0.5)] {
                 let mut samples = 0;
