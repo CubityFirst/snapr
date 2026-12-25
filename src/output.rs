@@ -483,6 +483,7 @@ impl Output {
         let (done_tx, done_rx) = mpsc::channel();
         if self.tx.send(Job::Flush(done_tx)).is_ok() {
             let _ = done_rx.recv();
+            upload::wait_for_clean_up();
         }
     }
 }
