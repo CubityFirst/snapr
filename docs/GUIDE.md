@@ -67,7 +67,12 @@ or *Display*, *Fullscreen*, or *Record region…*.
   one out into another app. With several Ctrl- or Shift-clicked, *Copy link*
   copies all of their links, one per line. Files dropped on the window are
   uploaded. Saved screenshots are remembered in `history.txt` next to the
-  settings.
+  settings. So that the grid shows at once, snapr keeps a small picture of
+  each (352 × 224 at most) in `snapr/thumbnails` in your cache folder
+  (`%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS, `~/.cache` on
+  Linux), 64 MB of them at most. A picture goes when its file is deleted from
+  Recent or leaves the list, or when the page finds the file is gone; *Clear
+  recent* deletes them all.
 - **Upload the clipboard** (in the tray's *Tools* menu, or give it a hotkey
   under *Settings → Hotkeys → Tool hotkeys*) uploads what's on the clipboard
   to the ticked destinations: files copied in a file manager as they are, an
@@ -207,7 +212,8 @@ Settings are stored in `<config dir>/snapr/config.toml`
 `~/.config/snapr` on Linux). Set `SNAPR_CONFIG_DIR` to use another folder, e.g.
 for a portable copy or a second, independent instance; its upload keys are
 kept apart from the usual copy's in the credential store too, so they're
-entered again there. Such a copy also leaves the usual one's start-at-sign-in
+entered again there, and Recent's small pictures are in that folder's
+`thumbnails`. Such a copy also leaves the usual one's start-at-sign-in
 entry, shortcuts, *Upload with Snapr* menu item and Settings > Apps listing
 alone when it starts; turning one of those on in its settings points that one
 at it. Files are saved by
@@ -391,7 +397,8 @@ that capture the output wait anyway).
   Either way it lists itself in *Settings › Apps*, pointed at its file again
   each time it starts. *Uninstall* there (or `snapr --uninstall`) quits it,
   takes it out of the Start menu, the desktop and startup, asks whether to delete its
-  settings, recent captures and saved upload keys, and deletes the program
+  settings, recent captures and saved upload keys, and deletes Recent's small
+  pictures and the program
   (and its Programs folder); your screenshots stay where they are.
 - **macOS**: open `snapr-macos-aarch64.dmg` and drag snapr to Applications.
   It isn't notarised, so the first time macOS won't open it: choose *Open

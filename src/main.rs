@@ -76,6 +76,8 @@ mod stats;
 mod stats_ui;
 mod theme;
 mod thumbnail;
+mod thumbnail_cache;
+mod thumbnail_loader;
 mod toast;
 mod toolbar;
 mod touch;
