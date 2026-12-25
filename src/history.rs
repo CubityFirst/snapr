@@ -68,14 +68,29 @@ fn file() -> Option<PathBuf> {
     Some(Settings::config_dir()?.join("history.txt"))
 }
 
-fn read() -> Vec<Entry> {
-    let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else {
-        return Vec::new();
+/// The list, or `None` if it's there but can't be read: it mustn't then be
+/// written, as that would leave only what's new.
+fn read() -> Option<Vec<Entry>> {
+    file().map_or_else(|| Some(Vec::new()), |path| read_from(&path))
+}
+
+fn read_from(path: &Path) -> Option<Vec<Entry>> {
+    let text = match crate::atomic::read(path) {
+        Ok(text) => text.unwrap_or_default(),
+        // One odd line doesn't cost the rest.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bytes = std::fs::read(path).ok()?;
+            // These bytes, as another thread may be writing it anew.
+            let kept = crate::atomic::keep(path, Some(&bytes));
+            eprintln!("history isn't all UTF-8 (kept as it was: {kept:?})");
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(e) => {
+            eprintln!("couldn't read history, so it's left as it is: {e}");
+            return None;
+        }
     };
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(parse)
-        .collect()
+    Some(text.lines().filter(|l| !l.trim().is_empty()).map(parse).collect())
 }
 
 fn parse(line: &str) -> Entry {
@@ -121,13 +136,18 @@ fn format(e: &Entry) -> String {
 }
 
 fn write(entries: &[Entry]) {
-    let Some(path) = file() else { return };
+    if let Some(path) = file() {
+        write_to(&path, entries);
+    }
+}
+
+fn write_to(path: &Path, entries: &[Entry]) {
     let start = entries.len().saturating_sub(MAX_ENTRIES);
     for old in &entries[..start] {
         crate::thumbnail_cache::forget(&old.path);
     }
     let text: String = entries[start..].iter().map(format).collect();
-    if let Err(e) = crate::atomic::write(&path, text) {
+    if let Err(e) = crate::atomic::write(path, text) {
         eprintln!("couldn't save history: {e}");
     }
 }
@@ -136,7 +156,7 @@ fn write(entries: &[Entry]) {
 /// file comes among them, if it's been added: each goes where it would be if
 /// they had been uploaded one after another, whichever was done first.
 pub fn add_in_place(new: Vec<Entry>, place: &dyn Fn(&Path) -> Option<usize>) {
-    let mut entries = read();
+    let Some(mut entries) = read() else { return };
     insert(&mut entries, new, place);
     write(&entries);
 }
@@ -161,6 +181,7 @@ pub fn is_new() -> bool {
 pub fn load() -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
     read()
+        .unwrap_or_default()
         .into_iter()
         .rev()
         .filter(|e| seen.insert(e.path.clone()))
@@ -189,13 +210,19 @@ pub fn set_link(path: &Path, link: Option<&str>, remote: Option<Remote>) {
 /// Makes changes, in order, with one write (or none, if nothing's changed).
 pub fn save(changes: Vec<Change>) {
     let _lock = lock();
-    let mut entries = read();
+    if let Some(path) = file() {
+        save_to(&path, changes);
+    }
+}
+
+fn save_to(path: &Path, changes: Vec<Change>) {
+    let Some(mut entries) = read_from(path) else { return };
     let mut changed = false;
     for change in changes {
         changed |= apply(&mut entries, change);
     }
     if changed {
-        write(&entries);
+        write_to(path, &entries);
     }
 }
 
@@ -231,9 +258,10 @@ fn apply(entries: &mut Vec<Entry>, change: Change) -> bool {
 
 pub fn remove(path: &Path) {
     let _lock = lock();
-    let mut entries = read();
-    entries.retain(|e| e.path != path);
-    write(&entries);
+    if let Some(mut entries) = read() {
+        entries.retain(|e| e.path != path);
+        write(&entries);
+    }
     crate::thumbnail_cache::forget(path);
 }
 
@@ -281,6 +309,27 @@ pub fn scan(folder: &Path, limit: usize, wanted: &dyn Fn() -> bool) -> Vec<(Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list that can't be read, or not all of it, isn't replaced by just
+    /// what's new.
+    #[test]
+    fn history_that_cant_be_read_isnt_lost() {
+        let dir = std::env::temp_dir().join(format!("snapr-history-{}", fastrand::u64(..)));
+        let path = dir.join("history.txt");
+        let add = |name: &str| save_to(&path, vec![Change::Added(vec![name.into()])]);
+        let paths = || read_from(&path).unwrap().into_iter().map(|e| e.path).collect::<Vec<_>>();
+        let old = b"one.png\nf\xfcr.png\ttwo\nthree.png\n";
+        crate::atomic::write(&path, old).unwrap();
+        add("four.png");
+        assert_eq!(paths(), ["one.png", "f\u{fffd}r.png", "three.png", "four.png"].map(PathBuf::from));
+        assert_eq!(std::fs::read(dir.join("history.txt.broken")).unwrap(), old);
+
+        crate::atomic::while_unreadable(&path, || add("five.png"));
+        assert_eq!(paths().len(), 4);
+        add("six.png");
+        assert_eq!(paths().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn files_uploaded_side_by_side_are_kept_in_the_order_given() {

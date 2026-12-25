@@ -123,11 +123,17 @@ impl Remembered {
 
     /// The saved settings, or the defaults.
     pub fn load() -> Self {
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+        let Some(path) = file() else {
             return Self::default();
         };
-        toml::from_str(&text).unwrap_or_else(|e| {
-            eprintln!("couldn't read the tools' settings: {e}");
+        let text = match crate::atomic::read(&path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => return Self::default(),
+            Err(e) => Err(e.to_string()),
+        };
+        text.and_then(|t| toml::from_str(&t).map_err(|e| e.to_string())).unwrap_or_else(|e| {
+            // Kept, as they'd be saved over with the defaults.
+            eprintln!("couldn't read the tools' settings{}: {e}", crate::atomic::kept(&path));
             Self::default()
         })
     }

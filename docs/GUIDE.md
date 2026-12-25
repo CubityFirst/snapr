@@ -224,7 +224,10 @@ alone when it starts; turning one of those on in its settings points that one
 at it. Files are saved by
 writing a new copy and swapping it in, so a crash mid-save leaves the old one
 intact. If `config.toml` can't be read, snapr starts with the defaults and
-keeps the unreadable file as `config.toml.broken`.
+keeps the unreadable file as `config.toml.broken` (or `config.toml.2.broken`
+and so on, so as not to replace an earlier one); while it can't be copied
+either (say, another program has it locked), changes aren't saved over it.
+The same goes for `history.txt`, `stats.toml` and `tools.toml` beside it.
 
 To move them to another computer, use *Export…* beside *Move to another
 computer* on the General tab and *Import…* there on the other one. The file holds the settings and the
