@@ -9,10 +9,11 @@ snapr-<hash>.exe and .pdb behind, and builds pointed at a side folder
 (CARGO_TARGET_DIR=target/xyz, --target cross-checks) stay after they're done.
 
 This keeps the newest few snapr builds per profile and removes:
-  - older snapr-<hash> binaries and debug symbols in debug/ and release/
+  - older snapr-<hash> binaries and debug symbols in debug/, local/ and
+    release/
   - incremental caches not written for -StaleDays days
-  - side folders in target/ (anything but debug/ and release/) not written
-    for -StaleDays days
+  - side folders in target/ (anything but those three) not written for
+    -StaleDays days
 
 Files in use by a running build or program are skipped. Everything removed
 is rebuilt by cargo when needed.
@@ -78,7 +79,7 @@ function Get-LastWrite($dir) {
     ($times | Sort-Object -Descending)[0]
 }
 
-foreach ($kind in 'debug', 'release') {
+foreach ($kind in 'debug', 'local', 'release') {
     $deps = Join-Path $target "$kind\deps"
     if (Test-Path $deps) {
         # snapr-<hash>.exe, .pdb, .d: one group per build.
@@ -99,7 +100,7 @@ foreach ($kind in 'debug', 'release') {
 }
 
 Get-ChildItem -LiteralPath $target -Directory |
-    Where-Object { $_.Name -notin 'debug', 'release' -and (Get-LastWrite $_) -lt $cutoff } |
+    Where-Object { $_.Name -notin 'debug', 'local', 'release' -and (Get-LastWrite $_) -lt $cutoff } |
     ForEach-Object { Remove-Stale "$($_.Name)\ (side build folder)" @($_) }
 
 $verb = if ($DryRun) { 'would free' } else { 'freed' }

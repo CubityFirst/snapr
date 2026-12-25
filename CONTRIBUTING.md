@@ -3,6 +3,22 @@
 Thanks for helping. Bug reports, ideas and pull requests are all welcome on
 GitHub.
 
+## Building and testing
+
+| To | Run |
+|---|---|
+| check a change | `cargo clippy --all-targets -- -D warnings`, then `cargo test` |
+| use snapr as you change it | `cargo run --profile local` |
+| build what a release ships | `cargo build --release` |
+
+`local` is optimised, but leaves out the release's link-time optimisation and
+rebuilds only what changed, so a small edit takes seconds rather than
+minutes. Keep `--release` for a build's size or its final timings.
+
+Use the current stable Rust, as CI does (`rustup update stable`), rather than
+a second toolchain through `cargo +version`: each one compiles all of snapr's
+dependencies again.
+
 ## Commit messages
 
 snapr uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
