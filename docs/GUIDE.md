@@ -38,7 +38,7 @@ region; the screenshot includes your annotations.
 | Highlighter | `H` | marker, drawn freehand, straight (Shift snaps to 45°) or as a filled box (Shift makes a square), with realistic ink (light areas take the colour, dark ones stay dark) or a see-through tint, chosen in its settings; drag a stroke or box to move it. It has a colour of its own (yellow at first): choosing one while it's the tool doesn't change the other tools' |
 | Blur | `B` | blurs the dragged area |
 | Pixelate | `X` | pixelates the dragged area; its settings pick the block size and whether blocks are the average of what's behind or *Secure* (those averages shuffled between the blocks, with a little noise) |
-| Image redaction | `I` | covers the dragged area with an image chosen in Settings (stretched to fit, or cropped to keep its proportions); black boxes if none is set |
+| Image redaction | `I` | covers the dragged area with an image chosen in Settings (stretched to fit, or cropped to keep its proportions); black boxes if none is set, or while it can't be loaded |
 | Smart eraser | `D` | drag a box filled with the colour under where you start (hold Ctrl to move it) |
 | Clip | `C` | drag over part of the screen to copy it, then drag the copy to move it; with a drop shadow unless it's turned off in its settings |
 

@@ -418,7 +418,10 @@ impl MainWindow {
                 }
             }
             // Files may have been changed or deleted in another app.
-            WindowEvent::Focused(true) => self.gallery.refresh(),
+            WindowEvent::Focused(true) => {
+                self.gallery.refresh();
+                self.form.refresh();
+            }
             // Windows puts the title bar back in the system's theme when
             // that changes, even with another one picked.
             WindowEvent::ThemeChanged(_) => self.title_bar = None,
