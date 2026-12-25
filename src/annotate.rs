@@ -10,8 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use image::RgbaImage;
 use tiny_skia::{
-    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint,
-    Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap,
+    PixmapPaint, Stroke, StrokeDash, Transform,
 };
 
 use crate::capture::Rect;
@@ -998,9 +998,6 @@ impl Annotation {
     fn active_areas(&self) -> Vec<Rect> {
         let mut areas = Vec::new();
         let pad = self.stroke_width() / 2.0 + 2.0;
-        let corners = |a: &Point, b: &Point| {
-            tiny_skia::Rect::from_ltrb(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
-        };
         match &self.shape {
             Shape::Line(..) | Shape::Arrow(..) => {
                 let (lines, heads) = self.ring_shape().unwrap_or_default();
@@ -1010,20 +1007,19 @@ impl Annotation {
                     add_area(&mut areas, area_around([(b.left(), b.top()), (b.right(), b.bottom())], 2.0));
                 }
             }
-            Shape::Ellipse(a, b) => {
-                if let Some(path) = corners(a, b).and_then(PathBuilder::from_oval) {
-                    add_areas_along(&mut areas, &path, pad);
-                }
-            }
             Shape::Rect(a, b)
+            | Shape::Ellipse(a, b)
             | Shape::Blur(a, b)
             | Shape::Pixelate(a, b)
             | Shape::ClipSelect(a, b)
             | Shape::TextSelect(a, b) => {
-                // The dashed outlines are thinner than any box's.
-                if let Some(path) = corners(a, b).map(PathBuilder::from_rect) {
-                    add_areas_along(&mut areas, &path, pad);
-                }
+                let r = tiny_skia::Rect::from_ltrb(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                let path = r.and_then(|r| match self.shape {
+                    Shape::Ellipse(..) => PathBuilder::from_oval(r),
+                    // The dashed outlines are no thicker than a box's.
+                    _ => Some(PathBuilder::from_rect(r)),
+                });
+                path.iter().for_each(|p| add_areas_along(&mut areas, p, pad));
             }
             _ => {}
         }
@@ -4094,11 +4090,14 @@ mod tests {
             if !held {
                 c.begin(Annotation::new(tool, style, from).unwrap().with_image(picture.clone()));
             }
+            // Only the end of a freehand stroke is redrawn, which has tests of
+            // its own. Here the mouse just doesn't leap about in one.
+            let freehand = !held && c.freehand().is_some();
             let mut p = from;
             for i in 0..rng.usize(1..9) {
                 match rng.u32(0..4) {
                     // Over to the other side of where it started, say.
-                    0 => p = anywhere(&mut rng, rect),
+                    0 if !freehand => p = anywhere(&mut rng, rect),
                     // Onto the next monitor.
                     1 if i == 3 && rect.w < 2000 && rng.bool() => {
                         rect = Rect { x: rect.x - 90, w: rect.w + 90, ..rect };
@@ -4728,6 +4727,26 @@ mod bench {
             blur(&mut pm, r, Size::Large.blur_radius());
         }
         println!("blur 1500x800: {:?} each", start.elapsed() / 10);
+    }
+
+    /// Times a mouse move dragging out something big on a 4K screen.
+    #[test]
+    #[ignore]
+    fn outline_timing() {
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+        for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur, Tool::Eraser] {
+            c.begin(Annotation::new(tool, Style::default(), (80.0, 40.0)).unwrap());
+            c.drag_to((3600.0, 2000.0), false);
+            c.take_dirty();
+            let mut sent = 0;
+            let start = std::time::Instant::now();
+            for i in 1..=20 {
+                c.drag_to((3600.0 + i as f32 * 5.0, 2000.0 + i as f32 * 3.0), false);
+                sent = c.take_dirty().unwrap().0.into_iter().map(pixels).sum();
+            }
+            println!("{tool:?}: {:?} a move, {} KB sent", start.elapsed() / 20, sent * 4 / 1000);
+            c.cancel_active();
+        }
     }
 
     /// Times a mouse move at the end of long pen strokes on a 4K screen.
