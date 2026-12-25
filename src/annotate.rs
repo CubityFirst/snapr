@@ -4258,6 +4258,191 @@ mod tests {
         draw_at_random(2, Rect { x: 50, y: -20, w: 260, h: 140 }, 52);
     }
 
+    /// A made-up annotation of any kind as it's kept, over a corner of `rect`
+    /// or most of it, or a little off it.
+    fn anything(rng: &mut fastrand::Rng, rect: Rect, picture: &RedactImage) -> Option<Annotation> {
+        let at = |rng: &mut fastrand::Rng, by: f32| {
+            let mut along = |at: i32, len: u32| at as f32 + (rng.f32() * (1.0 + 2.0 * by) - by) * len as f32;
+            let p = (along(rect.x, rect.w), along(rect.y, rect.h));
+            if rng.bool() { (p.0.round(), p.1.round()) } else { p }
+        };
+        // Half of them blurs and other ways to hide things.
+        let tools = [Tool::Blur, Tool::Pixelate, Tool::Pixelate, Tool::Image, Tool::Eraser, Tool::Clip];
+        let tool = if rng.bool() { tools[rng.usize(0..tools.len())] } else { Tool::ALL[rng.usize(1..Tool::ALL.len())] };
+        let fonts = crate::fonts::installed().map_or(0, <[_]>::len) as u16;
+        let step = StepOptions { size: rng.u16(STEP_SIZES), number: rng.u16(8..60), border: rng.bool() };
+        let style = Style {
+            color: COLORS[rng.usize(0..COLORS.len())],
+            size: Size::ALL[rng.usize(0..3)],
+            bends: rng.u8(BENDS),
+            clip_shadow: rng.bool(),
+            arrow: ArrowOptions { double: rng.bool(), head_at_start: rng.bool() },
+            pixelate: PixelateOptions { block: PIXEL_BLOCKS[rng.usize(0..4)], secure: rng.bool() },
+            step,
+            text: TextOptions {
+                font: (fonts > 0 && rng.bool()).then(|| rng.u16(0..fonts)),
+                size: rng.u16(TEXT_SIZES),
+                outline: rng.u8(0..4) > 0,
+            },
+            highlighter: [HighlighterShape::Freehand, HighlighterShape::Straight, HighlighterShape::Box][rng.usize(0..3)],
+            highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][rng.usize(0..2)],
+            ..Style::default()
+        };
+        let from = at(rng, 0.1);
+        let picture = RedactImage { stretch: rng.bool(), ..picture.clone() };
+        let mut a = Annotation::new(tool, style, from)?.with_image(rng.bool().then_some(picture));
+        if a.freehand().is_some() {
+            let pts = wander(rng, 40, rect.w as f32, rect.h as f32);
+            pts.iter().for_each(|p| a.drag_to((p.0 + rect.x as f32, p.1 + rect.y as f32), false));
+        } else {
+            a.drag_to(if rng.bool() { (from.0 + rng.f32() * 90.0, from.1 + rng.f32() * 60.0) } else { at(rng, 0.1) }, false);
+        }
+        if rng.bool() {
+            let node = a.bend_nodes(tool).len();
+            (0..node).for_each(|i| a.bend_to(i, at(rng, 0.1)));
+        }
+        Some(a)
+    }
+
+    fn made_up_picture() -> RedactImage {
+        // See-through in places.
+        let img = RgbaImage::from_fn(30, 20, |x, y| image::Rgba([(x * 8) as u8, (y * 12) as u8, 90, (x * y) as u8]));
+        RedactImage { pixmap: Arc::new(premultiplied_pixmap(&img).unwrap()), stretch: false }
+    }
+
+    /// Adds, moves, bends, deletes, undoes and redoes all sorts over each
+    /// other, checking after each that the picture is what drawing it all
+    /// again gives, and that all that changed was sent. Returns how many
+    /// times something was changed other than by adding to it.
+    fn edit_at_random(seed: u64, mut rect: Rect, edits: usize) -> usize {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let screenful = |r: Rect| RgbaImage::from_fn(r.w, r.h, |x, y| image::Rgba([(x * 37) as u8, (y * 53) as u8, (x * y) as u8, 255]));
+        let picture = made_up_picture();
+        let mut c = Canvas::new(rect, screenful(rect));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        let mut changed = 0;
+        for edit in 0..edits {
+            let p = (rect.x as f32 + rng.f32() * rect.w as f32, rect.y as f32 + rng.f32() * rect.h as f32);
+            let what = if c.annotations.len() < 3 { 0 } else { rng.u32(0..12) };
+            let doing = format!("seed {seed}, edit {edit}, {what}");
+            changed += (what > 2) as usize;
+            match what {
+                0..=2 => {
+                    let Some(a) = anything(&mut rng, rect, &picture) else { continue };
+                    c.begin(a);
+                    if c.begin_typing() {
+                        c.type_text(["Wfgj", "one two three four", "Qy\nj"][rng.usize(0..3)]);
+                    }
+                    c.commit();
+                }
+                // Undone all the way back, now and then, and forth again.
+                3 | 4 => (0..if rng.u32(0..8) == 0 { 30 } else { 1 }).for_each(|_| c.undo()),
+                5 | 6 => (0..if rng.u32(0..8) == 0 { 30 } else { 1 }).for_each(|_| c.redo()),
+                7 => drop(c.delete_at(p)),
+                8..=10 => {
+                    let (tool, i) = (Tool::ALL[rng.usize(1..Tool::ALL.len())], rng.usize(0..c.annotations.len()));
+                    // By one of its nodes, or a place on it.
+                    let nodes = c.annotations[i].bend_nodes(tool);
+                    let held = match nodes.first() {
+                        Some(&node) => c.begin_bend(node, 3.0, tool),
+                        None => {
+                            let tool = c.annotations[i].mover().unwrap_or(tool);
+                            let on = c.annotations[i].movable_rect(tool);
+                            on.is_some_and(|r| c.begin_move((r.x as f32 + 1.0, r.y as f32 + 1.0), tool))
+                        }
+                    };
+                    if !held {
+                        continue;
+                    }
+                    show_checked(&mut c, &mut screen, &format!("{doing}: picked up"));
+                    c.drag_to(p, false);
+                    if rng.bool() {
+                        show_checked(&mut c, &mut screen, &format!("{doing}: dragged"));
+                    }
+                    if rng.u32(0..4) == 0 { c.cancel_active() } else { c.commit() }
+                }
+                _ if rng.u32(0..6) == 0 => {
+                    rect = Rect { x: rect.x - 13, y: rect.y + 7, w: rect.w + rng.u32(0..9), ..rect };
+                    c.set_region(rect, screenful(rect));
+                }
+                _ => {}
+            }
+            show_checked(&mut c, &mut screen, &doing);
+        }
+        changed
+    }
+
+    #[test]
+    fn edits_and_undo_look_as_if_all_redrawn() {
+        // Side by side, as each takes a while.
+        std::thread::scope(|scope| {
+            for seed in 0..6 {
+                scope.spawn(move || {
+                    let changed = edit_at_random(seed, Rect { x: -200, y: 40, w: 320, h: 210 }, 100);
+                    assert!(changed > 30, "{changed}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn edits_and_undo_look_right_on_a_bigger_canvas() {
+        // Room for blurs to be redone in part, and for areas far apart.
+        edit_at_random(100, Rect { x: 30, y: -10, w: 1100, h: 700 }, 60);
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        edit_at_random(101, Rect { x: 0, y: 0, w: 8300, h: 90 }, 60);
+    }
+
+    #[test]
+    fn everything_draws_within_its_areas() {
+        crate::fonts::find(""); // waits for the fonts to be found
+        let mut rng = fastrand::Rng::with_seed(3);
+        let rect = Rect { x: -40, y: 25, w: 420, h: 330 };
+        let before = to_pixmap(RgbaImage::from_fn(420, 330, |x, y| image::Rgba([(x * 37) as u8, (y * 53) as u8, 99, 255])));
+        let picture = made_up_picture();
+        for i in 0..400 {
+            let Some(mut a) = anything(&mut rng, rect, &picture) else { continue };
+            if let Shape::TextSelect(p, q) = a.shape {
+                a.shape = text_in_box(a.style.text, p, q);
+                if let Shape::Text(_, text, _) = &mut a.shape {
+                    text.push_str("Wj\ngfQ");
+                }
+            }
+            let mut pm = before.clone();
+            a.draw(&mut pm, (rect.x, rect.y));
+            for r in a.drawn_areas() {
+                if let Some(r) = (Rect { x: r.x - rect.x, y: r.y - rect.y, ..r }).intersect(&Rect { x: 0, y: 0, ..rect }) {
+                    copy_rect(&before, &mut pm, r);
+                }
+            }
+            assert!(pm == before, "{i}: {:?} {:?} drew outside its areas", a.shape, a.style);
+        }
+    }
+
+    #[test]
+    fn undoing_something_small_only_redraws_there() {
+        let rect = Rect { x: 0, y: 0, w: 1900, h: 1000 };
+        let mut c = Canvas::new(rect, RgbaImage::from_pixel(1900, 1000, image::Rgba([200, 200, 200, 255])));
+        let mut screen = Pixmap::new(1, 1).unwrap();
+        // Under a blur of the whole screen, and a small box over that.
+        for (tool, to) in [(Tool::Rect, (300.0, 200.0)), (Tool::Blur, (1900.0, 1000.0)), (Tool::Rect, (300.0, 200.0))] {
+            draw(&mut c, tool, if tool == Tool::Blur { (0.0, 0.0) } else { (200.0, 100.0) }, to);
+            show_checked(&mut c, &mut screen, "drawn");
+        }
+        let mut small = |c: &mut Canvas, doing| {
+            let (sent, _) = show_checked(c, &mut screen, doing);
+            assert!(sent > 0 && sent < 300 * 250, "{doing}: {sent} pixels sent");
+        };
+        c.undo();
+        small(&mut c, "undone");
+        c.redo();
+        small(&mut c, "redone");
+        assert!(c.delete_at((200.0, 150.0)));
+        small(&mut c, "deleted");
+        c.undo();
+        small(&mut c, "put back");
+    }
+
     #[test]
     fn dragged_shapes_look_right_across_tiles() {
         // tiny-skia draws canvases over 8191 pixels wide in pieces.
@@ -4865,6 +5050,32 @@ mod bench {
             }
             println!("{tool:?}: {:?} a move, {} KB sent", start.elapsed() / 20, sent * 4 / 1000);
             c.cancel_active();
+        }
+    }
+
+    /// Times undoing one box among others on a 4K screen, with and without a
+    /// blur of the whole screen under it.
+    #[test]
+    #[ignore]
+    fn undo_timing() {
+        for (boxes, blurs) in [(1, 0), (50, 0), (50, 1)] {
+            let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+            let mut add = |tool, from: Point, to: Point| {
+                c.begin(Annotation::new(tool, Style::default(), from).unwrap());
+                c.drag_to(to, false);
+                c.commit();
+            };
+            (0..blurs).for_each(|_| add(Tool::Blur, (0.0, 0.0), (3840.0, 2160.0)));
+            for i in 0..boxes {
+                let at = ((i * 431 % 3400) as f32, (i * 277 % 1900) as f32);
+                add(Tool::Rect, at, (at.0 + 300.0, at.1 + 200.0));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                c.undo();
+                c.redo();
+            }
+            println!("{boxes} boxes, {blurs} blurs: {:?} an undo or redo", start.elapsed() / 20);
         }
     }
 
