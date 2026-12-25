@@ -827,17 +827,21 @@ pub fn load_preview(path: &std::path::Path, ffmpeg: &str) -> Option<egui::ColorI
     crate::thumbnail::picture(path, ffmpeg).map(preview_of)
 }
 
-/// Shrinks an image to preview size.
+/// Shrinks an image to preview size, if it's larger.
 pub fn preview_of(img: impl Into<image::DynamicImage>) -> egui::ColorImage {
-    let img = img.into().thumbnail(DECODE_SIZE.0, DECODE_SIZE.1);
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+    crate::thumbnail::to_egui(img.into(), DECODE_SIZE).0
 }
 
 #[cfg(test)]
 mod tests {
     use crate::settings::ToastSize;
+
+    #[test]
+    fn only_large_pictures_are_resized() {
+        let size = |w, h| super::preview_of(image::RgbaImage::new(w, h)).size;
+        assert_eq!(size(50, 30), [50, 30]);
+        assert_eq!(size(1280, 720), [640, 360]);
+    }
 
     /// Renders a preview of a 16:9 screenshot to `target/toast-preview.png`:
     /// `cargo test toast_preview -- --ignored`.

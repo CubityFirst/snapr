@@ -106,8 +106,13 @@ pub fn percent_done(transfers: &[Arc<Transfer>]) -> Option<u8> {
         .iter()
         .find_map(|t| t.done_before.as_ref())
         .map_or(0, |d| d.load(Ordering::Relaxed));
-    let (sent, total) = (sent + done, total + done);
-    Some((sent * 100).checked_div(total).unwrap_or(0) as u8)
+    Some(percent(sent + done, total + done))
+}
+
+/// How much of `total` has been `sent`, from 0 to 100. Rounded down, so it
+/// only says 100 once it's all gone.
+pub fn percent(sent: u64, total: u64) -> u8 {
+    (sent.min(total) * 100).checked_div(total).unwrap_or(0) as u8
 }
 
 /// What's done with an image handed to `Output` to keep.
@@ -1250,6 +1255,7 @@ mod tests {
         assert_eq!(percent_done(&[transfer(50, 200)]), Some(25));
         assert_eq!(percent_done(&[transfer(100, 100), transfer(0, 300)]), Some(25));
         assert_eq!(percent_done(&[transfer(500, 100)]), Some(100));
+        assert_eq!(percent_done(&[transfer(999, 1000)]), Some(99));
     }
 
     #[test]
