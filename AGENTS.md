@@ -3,6 +3,9 @@
 [CONTRIBUTING.md](CONTRIBUTING.md) has the commands and the commit format.
 Builds here often share the machine with others, so:
 
+- Run at most three agents at once, subagents included, and give each more to
+  do rather than starting more. With seven or more commands running together,
+  simple ones like `git log` and `grep` took 14-19 seconds, not 3.
 - To try a change in the app, build with `--profile local`, not `--release`.
 - Use plain `cargo`, not `cargo +version`: another toolchain compiles every
   dependency again.
