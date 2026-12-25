@@ -90,6 +90,7 @@ mod tray;
 mod trim;
 mod update;
 mod upload;
+mod upload_queue;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -676,6 +677,8 @@ impl App {
             self.output.copy_file(path.clone());
         }
         let uploading = !policy::uploads_disabled() && self.settings.uploads.iter().any(|u| u.enabled);
+        // Before its link can come, which adding it again would lose.
+        history::add(&path);
         if uploading {
             self.output.upload_file(path.clone(), ctx);
         }
@@ -693,7 +696,6 @@ impl App {
             w.form.last_capture = self.last_capture.clone();
             w.window.request_redraw();
         }
-        history::add(&path);
         if let Some(w) = &mut self.main_window {
             w.gallery.add(path.clone());
         }
@@ -1352,11 +1354,13 @@ impl App {
     }
 
     /// Uploads files dropped on the main window to the enabled destinations.
-    /// PNGs are added to Recent so their links show up there.
+    /// They're added to Recent (by the output thread, all with one write) so
+    /// their links show up there.
     fn upload_files(&mut self, event_loop: &ActiveEventLoop, paths: Vec<PathBuf>) {
         if policy::uploads_disabled() {
             return self.report_on(event_loop, policy::UPLOADS_OFF.into(), true, Page::Destinations);
         }
+        let mut files = Vec::new();
         for path in paths {
             if !path.is_file() {
                 self.report_on(
@@ -1372,10 +1376,6 @@ impl App {
             if let Ok((w, h)) = image::image_dimensions(&path) {
                 (ctx.width, ctx.height) = (w, h);
             }
-            history::add(&path);
-            if let Some(w) = &mut self.main_window {
-                w.gallery.add(path.clone());
-            }
             // Its link from an earlier upload isn't this one's: if this one
             // fails everywhere, its preview mustn't offer that link.
             if self.last_upload.as_ref().is_some_and(|(p, _)| *p == path) {
@@ -1390,8 +1390,15 @@ impl App {
                 w.form.status = self.status.clone();
                 w.window.request_redraw();
             }
-            self.output.upload_file(path, ctx);
+            files.push((path, ctx));
         }
+        if files.is_empty() {
+            return;
+        }
+        if let Some(w) = &mut self.main_window {
+            w.gallery.add_all(files.iter().map(|(p, _)| p.clone()).collect());
+        }
+        self.output.upload_dropped(files);
     }
 
     /// Uploads what's on the clipboard to the enabled destinations: copied
@@ -1895,7 +1902,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Output(output::Event::Saved { path, uploading }) => {
                 println!("saved {}", path.display());
-                history::add(&path);
                 self.status = None;
                 self.last_capture = Some(path.clone());
                 if self.settings.show_toast && !self.once {
@@ -1927,7 +1933,6 @@ impl ApplicationHandler<UserEvent> for App {
                 copied,
             }) => {
                 if let Some(path) = &path {
-                    history::set_link(path, Some(&url), remote.clone());
                     self.last_upload = Some((path.clone(), url.clone()));
                     if let Some(t) = self.toast.as_mut().filter(|t| t.path == *path) {
                         t.set_link(url.clone());
@@ -1944,7 +1949,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Output(output::Event::UploadsFinished { path, failed }) => {
-                history::set_failed(&path, &failed);
                 if let Some(w) = &mut self.main_window {
                     w.gallery.set_failed(&path, failed.clone());
                     w.window.request_redraw();
@@ -2768,6 +2772,8 @@ fn main() {
     let output_proxy = Mutex::new(proxy.clone());
     let output = Output::spawn(
         config,
+        // `--once` quits before it's heard about any of it.
+        if once { Box::new(|_| {}) } else { Box::new(history::save) },
         Box::new(move |event| {
             let _ = output_proxy
                 .lock()

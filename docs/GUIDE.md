@@ -170,6 +170,11 @@ reorder them. Right-click an uploaded screenshot there and choose *Delete remote
 remove the uploaded copy (the local file is kept); *Clear recent* empties the
 list without deleting any files.
 
+Files dropped on the window, or sent with *Upload with Snapr*, go a few at a
+time to each destination. Until its turn comes a file has to stay where it
+is. The uploads panel lists those waiting, to cancel one by one or all at
+once. Screenshots taken meanwhile don't wait for them.
+
 Picking **Pomf file host** there adds a [Pomf](https://github.com/pomf/pomf)-compatible
 file host instead (version 1 of its API: pomf.lain.la, uguu.se, qu.ax, ...).
 Give it the host's upload address, e.g. `https://pomf.lain.la/upload.php`;

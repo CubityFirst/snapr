@@ -5,7 +5,9 @@
 //! that failed (by name), with any of the others left empty if there's no
 //! link.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::file_check::File;
 use crate::settings::Settings;
@@ -41,6 +43,25 @@ impl Entry {
 pub struct Remote {
     pub upload_id: String,
     pub key: String,
+}
+
+/// Something to change in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// Files were saved or dropped, the last one newest.
+    Added(Vec<PathBuf>),
+    /// Where a screenshot was uploaded, or with `None`s that it no longer is.
+    Linked(PathBuf, Option<String>, Option<Remote>),
+    /// Which destinations a file's uploads failed at (none, if they all
+    /// worked).
+    Failed(PathBuf, Vec<String>),
+}
+
+/// Held while the list is changed, as the window and the output thread both
+/// do.
+fn lock() -> MutexGuard<'static, ()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    CHANGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn file() -> Option<PathBuf> {
@@ -147,49 +168,69 @@ pub fn load() -> Vec<Entry> {
 }
 
 pub fn add(path: &Path) {
-    let mut entries = read();
-    entries.retain(|e| e.path != path);
-    entries.push(Entry::new(path.to_owned()));
-    write(&entries);
+    save(vec![Change::Added(vec![path.to_owned()])]);
+}
+
+/// Leaves what adding them one by one would: each once, where it's last.
+fn push_all(entries: &mut Vec<Entry>, paths: &[PathBuf]) {
+    let mut new = HashSet::new();
+    let mut added: Vec<_> = paths.iter().rev().filter(|p| new.insert(p.as_path())).collect();
+    added.reverse();
+    entries.retain(|e| !new.contains(e.path.as_path()));
+    entries.extend(added.into_iter().cloned().map(Entry::new));
 }
 
 /// Records where a screenshot was uploaded, or with `None`s that it no
 /// longer is.
 pub fn set_link(path: &Path, link: Option<&str>, remote: Option<Remote>) {
-    let mut entries = read();
-    let entry = match entries.iter().rposition(|e| e.path == path) {
-        Some(i) => &mut entries[i],
-        None if link.is_none() => return,
-        None => {
-            entries.push(Entry::new(path.to_owned()));
-            entries.last_mut().expect("just pushed")
-        }
-    };
-    entry.link = link.map(str::to_string);
-    entry.remote = remote;
-    write(&entries);
+    save(vec![Change::Linked(path.to_owned(), link.map(str::to_string), remote)]);
 }
 
-/// Records which destinations a file's uploads failed at (none, if they all
-/// worked).
-pub fn set_failed(path: &Path, failed: &[String]) {
+/// Makes changes, in order, with one write (or none, if nothing's changed).
+pub fn save(changes: Vec<Change>) {
+    let _lock = lock();
     let mut entries = read();
-    let entry = match entries.iter().rposition(|e| e.path == path) {
-        Some(i) => &mut entries[i],
-        None if failed.is_empty() => return,
+    let mut changed = false;
+    for change in changes {
+        changed |= apply(&mut entries, change);
+    }
+    if changed {
+        write(&entries);
+    }
+}
+
+/// Returns whether it changed anything.
+fn apply(entries: &mut Vec<Entry>, change: Change) -> bool {
+    let (path, nothing) = match &change {
+        Change::Added(paths) => {
+            push_all(entries, paths);
+            return true;
+        }
+        Change::Linked(path, link, _) => (path, link.is_none()),
+        Change::Failed(path, failed) => (path, failed.is_empty()),
+    };
+    // Those past the limit go when it's written, so they don't count.
+    let start = entries.len().saturating_sub(MAX_ENTRIES);
+    let i = match entries[start..].iter().rposition(|e| e.path == *path) {
+        Some(i) => start + i,
+        None if nothing => return false,
         None => {
-            entries.push(Entry::new(path.to_owned()));
-            entries.last_mut().expect("just pushed")
+            entries.push(Entry::new(path.clone()));
+            entries.len() - 1
         }
     };
-    if entry.failed == failed {
-        return;
+    let entry = &mut entries[i];
+    match change {
+        Change::Linked(_, link, remote) => (entry.link, entry.remote) = (link, remote),
+        Change::Failed(_, failed) if entry.failed == failed => return false,
+        Change::Failed(_, failed) => entry.failed = failed,
+        Change::Added(_) => unreachable!("done above"),
     }
-    entry.failed = failed.to_vec();
-    write(&entries);
+    true
 }
 
 pub fn remove(path: &Path) {
+    let _lock = lock();
     let mut entries = read();
     entries.retain(|e| e.path != path);
     write(&entries);
@@ -198,6 +239,7 @@ pub fn remove(path: &Path) {
 
 /// Forgets every entry. The screenshots themselves are left alone.
 pub fn clear() {
+    let _lock = lock();
     write(&[]);
     crate::thumbnail_cache::forget_all();
 }
@@ -307,6 +349,70 @@ mod tests {
             },
         ] {
             assert_eq!(parse(format(&e).trim_end_matches('\n')), e);
+        }
+    }
+
+    /// What each change did when it was written on its own.
+    fn one_by_one(entries: &mut Vec<Entry>, change: &Change) {
+        match change.clone() {
+            Change::Added(paths) => {
+                for path in paths {
+                    entries.retain(|e| e.path != path);
+                    entries.push(Entry::new(path));
+                    limit(entries);
+                }
+            }
+            Change::Linked(path, link, remote) => match entries.iter_mut().rfind(|e| e.path == path) {
+                Some(e) => (e.link, e.remote) = (link, remote),
+                None if link.is_none() => {}
+                None => entries.push(Entry { link, remote, ..Entry::new(path) }),
+            },
+            Change::Failed(path, failed) => match entries.iter_mut().rfind(|e| e.path == path) {
+                Some(e) => e.failed = failed,
+                None if failed.is_empty() => {}
+                None => entries.push(Entry { failed, ..Entry::new(path) }),
+            },
+        }
+        limit(entries);
+    }
+
+    fn limit(entries: &mut Vec<Entry>) {
+        entries.drain(..entries.len().saturating_sub(MAX_ENTRIES));
+    }
+
+    #[test]
+    fn one_write_leaves_the_same_list_as_one_each() {
+        let mut rng = fastrand::Rng::with_seed(7);
+        for before in [0, 10, MAX_ENTRIES - 3, MAX_ENTRIES] {
+            for size in [1, 40, 700] {
+                let mut each: Vec<_> = (0..before).map(|i| Entry::new(format!("old {i}").into())).collect();
+                let mut together = each.clone();
+                for _ in 0..2 {
+                    let changes: Vec<_> = (0..size)
+                        .map(|_| {
+                            let kind = if rng.bool() { "old" } else { "new" };
+                            let path = PathBuf::from(format!("{kind} {}", rng.usize(..600)));
+                            match rng.u8(..3) {
+                                0 => Change::Added(vec![path]),
+                                1 => Change::Linked(path, rng.bool().then(|| format!("https://{}", rng.u8(..))), None),
+                                _ => Change::Failed(path, vec!["R2".into(); rng.usize(..2)]),
+                            }
+                        })
+                        .collect();
+                    for c in changes {
+                        one_by_one(&mut each, &c);
+                        apply(&mut together, c);
+                    }
+                    limit(&mut together);
+                    assert_eq!(together, each);
+                    // Files dropped together, some of them twice.
+                    let drop: Vec<_> = (0..size).map(|_| PathBuf::from(format!("old {}", rng.usize(..600)))).collect();
+                    one_by_one(&mut each, &Change::Added(drop.clone()));
+                    apply(&mut together, Change::Added(drop));
+                    limit(&mut together);
+                    assert_eq!(together, each);
+                }
+            }
         }
     }
 

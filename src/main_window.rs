@@ -134,7 +134,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, unit: SpeedUnit) {
     } else {
         0.0
     };
-    let elapsed = t.started.elapsed().as_secs_f64();
+    let elapsed = t.started.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
     // Average speed; steadier than the last moment's, which jumps around
     // as parts start and finish.
     let rate = if elapsed > 1.0 { sent as f64 / elapsed } else { 0.0 };
@@ -176,6 +176,60 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, unit: SpeedUnit) {
         }
     });
     ui.add_space(2.0);
+}
+
+/// The uploads: those under way, then those waiting for their turn, which a
+/// big drop can have hundreds of, so they scroll.
+fn uploads_ui(ui: &mut egui::Ui, transfers: &[Arc<Transfer>], unit: SpeedUnit) {
+    use std::sync::atomic::Ordering;
+    let (running, waiting): (Vec<_>, Vec<_>) = transfers.iter().partition(|t| t.started.get().is_some());
+    if !waiting.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} uploading \u{00b7} {} waiting", running.len(), waiting.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel all").clicked() {
+                    for t in transfers {
+                        t.progress.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+    }
+    let height = (ui.ctx().content_rect().height() * 0.4).max(120.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        // The panel is as high as this asks for, so it mustn't make do with
+        // what the panel had.
+        .min_scrolled_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            // By upload rather than by place, as they move up while one of
+            // their buttons is pressed.
+            for t in running {
+                ui.push_id(Arc::as_ptr(t), |ui| transfer_row(ui, t, unit));
+            }
+            for t in waiting {
+                let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                let (row, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
+                let row = egui::UiBuilder::new()
+                    .id_salt(Arc::as_ptr(t))
+                    .max_rect(row)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center));
+                ui.scope_builder(row, |ui| {
+                    let cancelling = t.progress.cancel.load(Ordering::Relaxed);
+                    if ui.add_enabled(!cancelling, egui::Button::new("Cancel")).clicked() {
+                        t.progress.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let text = format!("{} to {} \u{00b7} waiting", t.file, t.destination);
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                });
+            }
+        });
 }
 
 /// A byte count in B, KB, MB or GB.
@@ -501,11 +555,7 @@ impl MainWindow {
                     egui::Frame::side_top_panel(ui.style())
                         .inner_margin(egui::Margin::symmetric(20, 10)),
                 )
-                .show(ui, |ui| {
-                    for t in &transfers {
-                        transfer_row(ui, t, self.speed_unit);
-                    }
-                });
+                .show(ui, |ui| uploads_ui(ui, &transfers, self.speed_unit));
             // Keep the numbers moving.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -1253,21 +1303,27 @@ mod tests {
     #[ignore]
     fn uploads_preview() {
         use std::sync::atomic::Ordering;
-        let transfer = |file: &str, dest: &str, sent: u64, total: u64, secs: u64| {
+        let transfer = |file: &str, dest: &str, sent: u64, total: u64, secs: Option<u64>| {
             let t = Transfer {
                 file: file.into(),
                 destination: dest.into(),
                 progress: Default::default(),
-                started: Instant::now() - Duration::from_secs(secs),
+                started: Default::default(),
+                done_before: None,
             };
+            if let Some(secs) = secs {
+                t.started.set(Instant::now() - Duration::from_secs(secs)).unwrap();
+            }
             t.progress.sent.store(sent, Ordering::Relaxed);
             t.progress.total.store(total, Ordering::Relaxed);
-            t
+            Arc::new(t)
         };
         const GB: u64 = 1024 * 1024 * 1024;
         let list = [
-            transfer("Recording 2026-10-05 14.02.mp4", "R2", 2 * GB + GB / 2, 6 * GB, 200),
-            transfer("Screenshot 2026-10-05 14.10.png", "S3 backup", 0, 900_000, 0),
+            transfer("Recording 2026-10-05 14.02.mp4", "R2", 2 * GB + GB / 2, 6 * GB, Some(200)),
+            transfer("Screenshot 2026-10-05 14.10.png", "S3 backup", 0, 900_000, Some(0)),
+            transfer("Dropped 3.png", "R2", 0, 900_000, None),
+            transfer("Dropped 4.png", "R2", 0, 900_000, None),
         ];
         crate::preview::render("uploads-preview", [820, 520], 1.0, |root| {
             crate::theme::apply(root.ctx());
@@ -1277,11 +1333,7 @@ mod tests {
                     egui::Frame::side_top_panel(root.style())
                         .inner_margin(egui::Margin::symmetric(20, 10)),
                 )
-                .show(root, |ui| {
-                    for (t, unit) in list.iter().zip([SpeedUnit::Bytes, SpeedUnit::Bits]) {
-                        transfer_row(ui, t, unit);
-                    }
-                });
+                .show(root, |ui| uploads_ui(ui, &list, SpeedUnit::Bytes));
             egui::CentralPanel::default().show(root, |ui| {
                 ui.heading("Recent");
             });

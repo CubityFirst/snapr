@@ -166,6 +166,16 @@ impl Gallery {
         self.picked.clear();
     }
 
+    /// Files were dropped, the last of them newest.
+    pub fn add_all(&mut self, mut paths: Vec<PathBuf>) {
+        let Some(last) = paths.pop() else { return };
+        // `add` looks at every thumbnail; the last one does so for them all.
+        let thumbs = std::mem::take(&mut self.thumbs);
+        paths.into_iter().for_each(|p| self.add(p));
+        self.thumbs = thumbs;
+        self.add(last);
+    }
+
     /// A screenshot was uploaded, or (with `None`s) deleted remotely.
     pub fn set_link(&mut self, path: &Path, link: Option<String>, remote: Option<Remote>) {
         if let Some(e) = self.items.iter_mut().find(|e| e.path == path) {
