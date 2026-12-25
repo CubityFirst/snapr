@@ -181,6 +181,115 @@ impl RedactImage {
             stretch,
         })
     }
+
+    /// How much bigger to draw it, across and down, to cover `rect`, and
+    /// where its top-left corner goes.
+    fn placed(&self, rect: tiny_skia::Rect) -> (Point, Point) {
+        let (iw, ih) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let (sx, sy) = if self.stretch {
+            (rect.width() / iw, rect.height() / ih)
+        } else {
+            // Big enough to cover it, centred, cropping the overhang.
+            let s = (rect.width() / iw).max(rect.height() / ih);
+            (s, s)
+        };
+        let at = (
+            rect.x() + (rect.width() - iw * sx) / 2.0,
+            rect.y() + (rect.height() - ih * sy) / 2.0,
+        );
+        ((sx, sy), at)
+    }
+}
+
+/// The area from `a` to `b` out to whole pixels, so no soft edge lets
+/// anything under it show through.
+fn whole_pixels(a: Point, b: Point) -> Option<tiny_skia::Rect> {
+    tiny_skia::Rect::from_ltrb(
+        a.0.min(b.0).floor(),
+        a.1.min(b.1).floor(),
+        a.0.max(b.0).ceil(),
+        a.1.max(b.1).ceil(),
+    )
+}
+
+/// Covers `rect` (whole pixels) with `img`, or black without one, for while
+/// it's dragged: the same pixels as when it's dropped, all opaque, and the
+/// picture in the same place, only blended from the nearest 2x2 pixels rather
+/// than 4x4. Done by hand, as tiny-skia takes about ten times as long to do
+/// even that, at every mouse move.
+fn cover_quickly(pm: &mut Pixmap, rect: tiny_skia::Rect, img: Option<&RedactImage>) {
+    let area = Rect {
+        x: rect.x() as i32,
+        y: rect.y() as i32,
+        w: rect.width() as u32,
+        h: rect.height() as u32,
+    };
+    let canvas = Rect { x: 0, y: 0, w: pm.width(), h: pm.height() };
+    let Some(r) = area.intersect(&canvas) else {
+        return;
+    };
+    let (stride, x0, len) = (pm.width() as usize * 4, r.x as usize * 4, r.w as usize * 4);
+    let rows = pm.data_mut().chunks_exact_mut(stride).skip(r.y as usize).take(r.h as usize);
+    let rows = rows.map(|row| &mut row[x0..x0 + len]);
+    let Some(img) = img else {
+        rows.for_each(|row| row.as_chunks_mut().0.fill([0, 0, 0, 255]));
+        return;
+    };
+
+    let ((sx, sy), at) = img.placed(rect);
+    let iw = img.pixmap.width() as usize;
+    let pixels = img.pixmap.data().as_chunks::<4>().0;
+    let columns: Vec<_> = (r.x..r.right()).map(|x| between(x, at.0, sx, img.pixmap.width())).collect();
+    // Row `y` of the picture, as wide as it's drawn. Its colours are
+    // premultiplied, so made opaque they're what they'd be over black.
+    let widen = |y: u32, out: &mut [u8]| {
+        let line = &pixels[y as usize * iw..][..iw];
+        for (d, &(i, j, f)) in out.as_chunks_mut().0.iter_mut().zip(&columns) {
+            *d = blend_pixels(line[i as usize], line[j as usize], f);
+            d[3] = 255;
+        }
+    };
+    // The two rows last widened, and which they are: drawn bigger, the same
+    // ones do for several rows in a row.
+    let (mut above, mut below) = ((u32::MAX, vec![0; len]), (u32::MAX, vec![0; len]));
+    for (y, row) in (r.y..).zip(rows) {
+        let (i, j, f) = between(y, at.1, sy, img.pixmap.height());
+        if below.0 == i {
+            std::mem::swap(&mut above, &mut below);
+        }
+        for (have, want) in [(&mut above, i), (&mut below, j)] {
+            if have.0 != want {
+                widen(want, &mut have.1);
+                have.0 = want;
+            }
+        }
+        for ((d, &a), &b) in row.iter_mut().zip(&above.1).zip(&below.1) {
+            *d = blend(a, b, f);
+        }
+    }
+}
+
+/// Which two of a picture's `n` pixels the middle of pixel `v` falls between,
+/// and how far it is to the second in 256ths, with the picture starting at
+/// `at` and drawn `scale` times as big. Past its ends, its last pixel goes on.
+fn between(v: i32, at: f32, scale: f32, n: u32) -> (u32, u32, u16) {
+    let p = ((v as f32 + 0.5 - at) / scale - 0.5).clamp(0.0, (n - 1) as f32);
+    let i = p as u32;
+    (i, (i + 1).min(n - 1), ((p - i as f32) * 256.0) as u16)
+}
+
+/// `f` 256ths of the way from `a` to `b`.
+fn blend(a: u8, b: u8, f: u16) -> u8 {
+    ((a as u16 * (256 - f) + b as u16 * f) >> 8) as u8
+}
+
+/// [`blend`] for a whole pixel, two channels at a time.
+fn blend_pixels(a: [u8; 4], b: [u8; 4], f: u16) -> [u8; 4] {
+    const EVERY_OTHER: u32 = 0x00ff_00ff;
+    let (a, b, f) = (u32::from_ne_bytes(a), u32::from_ne_bytes(b), f as u32);
+    let mix = |a: u32, b: u32| (a & EVERY_OTHER) * (256 - f) + (b & EVERY_OTHER) * f;
+    let (even, odd) = (mix(a, b) >> 8, mix(a >> 8, b >> 8));
+    ((even & EVERY_OTHER) | (odd & !EVERY_OTHER)).to_ne_bytes()
 }
 
 /// Premultiplies an image (which may be partly transparent) into a pixmap.
@@ -861,12 +970,16 @@ impl Annotation {
     }
 
     /// Draws it while it's being dragged out or moved. Blurred and pixelated
-    /// areas show just their outline until they're dropped.
+    /// areas show just their outline until they're dropped, and a picture is
+    /// drawn less smoothly.
     fn draw_active(&self, pm: &mut Pixmap, origin: (i32, i32)) {
+        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
         match &self.shape {
-            Shape::Blur(a, b) | Shape::Pixelate(a, b) => {
-                let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
-                dashed_outline(pm, local(a), local(b));
+            Shape::Blur(a, b) | Shape::Pixelate(a, b) => dashed_outline(pm, local(a), local(b)),
+            Shape::Image(a, b, img) => {
+                if let Some(rect) = whole_pixels(local(a), local(b)) {
+                    cover_quickly(pm, rect, img.as_ref());
+                }
             }
             _ => self.draw(pm, origin),
         }
@@ -1134,14 +1247,7 @@ impl Annotation {
                 dashed_outline(pm, local(a), local(b))
             }
             Shape::Image(a, b, img) => {
-                let (a, b) = (local(a), local(b));
-                // Whole pixels, so no soft edge lets anything show through.
-                let Some(rect) = tiny_skia::Rect::from_ltrb(
-                    a.0.min(b.0).floor(),
-                    a.1.min(b.1).floor(),
-                    a.0.max(b.0).ceil(),
-                    a.1.max(b.1).ceil(),
-                ) else {
+                let Some(rect) = whole_pixels(local(a), local(b)) else {
                     return;
                 };
                 // Black first, so a picture with transparent parts hides
@@ -1150,18 +1256,7 @@ impl Annotation {
                 fill.set_color_rgba8(0, 0, 0, 255);
                 pm.fill_rect(rect, &fill, id, None);
                 let Some(img) = img else { return };
-                let (iw, ih) = (img.pixmap.width() as f32, img.pixmap.height() as f32);
-                let (sx, sy) = if img.stretch {
-                    (rect.width() / iw, rect.height() / ih)
-                } else {
-                    // Big enough to cover it, centred, cropping the overhang.
-                    let s = (rect.width() / iw).max(rect.height() / ih);
-                    (s, s)
-                };
-                let at = (
-                    rect.x() + (rect.width() - iw * sx) / 2.0,
-                    rect.y() + (rect.height() - ih * sy) / 2.0,
-                );
+                let ((sx, sy), at) = img.placed(rect);
                 fill.shader = tiny_skia::Pattern::new(
                     img.pixmap.as_ref().as_ref(),
                     tiny_skia::SpreadMode::Pad,
@@ -1172,14 +1267,7 @@ impl Annotation {
                 pm.fill_rect(rect, &fill, id, None);
             }
             Shape::Erase(a, b, [r, g, b_, alpha]) => {
-                let (a, b) = (local(a), local(b));
-                // Whole pixels, so no soft edge lets the text show through.
-                let Some(rect) = tiny_skia::Rect::from_ltrb(
-                    a.0.min(b.0).floor(),
-                    a.1.min(b.1).floor(),
-                    a.0.max(b.0).ceil(),
-                    a.1.max(b.1).ceil(),
-                ) else {
+                let Some(rect) = whole_pixels(local(a), local(b)) else {
                     return;
                 };
                 let color = tiny_skia::PremultipliedColorU8::from_rgba(*r, *g, *b_, *alpha).map_or(
@@ -3960,6 +4048,171 @@ mod tests {
         assert_eq!(redact(Some(img)).get_pixel(20, 20).0, [0, 0, 0, 255]);
     }
 
+    /// Pictures of all sorts to cover areas with, both ways of fitting them.
+    fn pictures() -> Vec<Option<RedactImage>> {
+        // Colours changing gently, more or less see-through across.
+        let fade = |w: u32, h: u32, clear: u32| {
+            RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255 - (x * clear / w) as u8])
+            })
+        };
+        let imgs = [
+            fade(1, 1, 0),
+            fade(16, 16, 0),
+            fade(30, 20, 255),
+            fade(640, 200, 0),
+            fade(90, 700, 128),
+            RgbaImage::new(4, 4), // nothing there at all
+        ];
+        let mut all = vec![None];
+        for img in imgs {
+            let pixmap = Arc::new(premultiplied_pixmap(&img).unwrap());
+            all.extend([false, true].map(|stretch| Some(RedactImage { pixmap: pixmap.clone(), stretch })));
+        }
+        all
+    }
+
+    /// Areas on, partly off and next to the test canvas, which is
+    /// (1000, 500)-(1100, 560).
+    const AREAS: [(Point, Point); 10] = [
+        ((1010.0, 510.0), (1030.0, 530.0)),
+        ((1080.6, 552.3), (1003.4, 504.7)), // up and left, between pixels
+        ((1020.49, 510.51), (1020.5, 540.0)), // one pixel across
+        ((1020.0, 510.0), (1020.0, 540.0)), // nothing across
+        ((1000.0, 500.0), (1100.0, 560.0)), // the whole canvas
+        ((900.2, 520.5), (1050.7, 700.1)),
+        ((-4000.0, -3000.0), (9000.0, 6000.0)),
+        ((1099.5, 559.5), (1300.0, 900.0)), // its last pixel
+        ((1100.0, 510.0), (1200.0, 540.0)), // just off it
+        ((-50.0, -50.0), (-10.0, -10.0)),
+    ];
+
+    /// The test canvas filled with `under`, with `area` being dragged out.
+    fn covering(under: [u8; 4], image: &Option<RedactImage>, (from, to): (Point, Point)) -> Canvas {
+        let mut c = canvas();
+        c.set_region(c.rect, RgbaImage::from_pixel(100, 60, image::Rgba(under)));
+        c.begin(
+            Annotation::new(Tool::Image, Style::default(), from)
+                .unwrap()
+                .with_image(image.clone()),
+        );
+        c.drag_to(to, false);
+        c
+    }
+
+    #[test]
+    fn dragging_image_redaction_covers_what_dropping_it_does() {
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        for image in pictures() {
+            for area in AREAS {
+                let (mut on_red, mut on_blue) = (covering(red, &image, area), covering(blue, &image, area));
+                let dragged = (on_red.image(), on_blue.image());
+                // Drawn straight on, as dropping leaves out ones too small to keep.
+                let a = on_red.active.clone().unwrap();
+                let mut dropped = [red, blue].map(|c| to_pixmap(RgbaImage::from_pixel(100, 60, image::Rgba(c))));
+                dropped.iter_mut().for_each(|pm| a.draw(pm, (1000, 500)));
+                let mut furthest = 0;
+                for (i, (r, b)) in dragged.0.pixels().zip(dragged.1.pixels()).enumerate() {
+                    let [on_red, on_blue] = [&dropped[0], &dropped[1]].map(|pm| {
+                        let p = pm.pixels()[i];
+                        [p.red(), p.green(), p.blue(), p.alpha()]
+                    });
+                    if on_red == red && on_blue == blue {
+                        assert_eq!((r.0, b.0), (red, blue), "{area:?}, pixel {i} is outside");
+                        continue;
+                    }
+                    // The same whatever's under it: nothing shows through.
+                    assert_eq!(r, b, "{area:?}, pixel {i} shows what's under it");
+                    assert_eq!(on_red, on_blue);
+                    assert_eq!(r.0[3], 255);
+                    furthest = furthest.max((0..4).map(|c| r.0[c].abs_diff(on_red[c])).max().unwrap());
+                }
+                // And much the same picture, so it doesn't jump when dropped.
+                assert!(furthest <= 24, "{area:?}: {furthest} away from how it's dropped");
+            }
+        }
+    }
+
+    #[test]
+    fn image_redaction_has_no_gaps_across_several_monitors() {
+        // tiny-skia draws canvases over 8191 pixels wide in pieces.
+        let rect = Rect { x: -4000, y: 0, w: 9000, h: 30 };
+        for image in pictures() {
+            let [red, blue] = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|under| {
+                let mut c = Canvas::new(rect, RgbaImage::from_pixel(9000, 30, image::Rgba(under)));
+                let a = Annotation::new(Tool::Image, Style::default(), (-3900.5, -5.0)).unwrap();
+                c.begin(a.with_image(image.clone()));
+                c.drag_to((4990.5, 20.2), false);
+                let dragged = c.image();
+                c.commit();
+                (dragged, c.image())
+            });
+            for (on_red, on_blue) in [(red.0, blue.0), (red.1, blue.1)] {
+                for (x, y, p) in on_red.enumerate_pixels() {
+                    let covered = (99..8991).contains(&x) && y < 21;
+                    assert_eq!(p == on_blue.get_pixel(x, y), covered, "{x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_image_redaction_is_drawn_smoothly() {
+        // As it was before dragging had a quicker way to draw it.
+        let smooth = |pm: &mut Pixmap, img: &RedactImage, (x, y, w, h): (f32, f32, f32, f32)| {
+            let (iw, ih) = (img.pixmap.width() as f32, img.pixmap.height() as f32);
+            let (sx, sy) = match img.stretch {
+                true => (w / iw, h / ih),
+                false => ((w / iw).max(h / ih), (w / iw).max(h / ih)),
+            };
+            let at = (x + (w - iw * sx) / 2.0, y + (h - ih * sy) / 2.0);
+            let rect = tiny_skia::Rect::from_xywh(x, y, w, h).unwrap();
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(0, 0, 0, 255);
+            pm.fill_rect(rect, &fill, Transform::identity(), None);
+            fill.shader = tiny_skia::Pattern::new(
+                img.pixmap.as_ref().as_ref(),
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::FilterQuality::Bicubic,
+                1.0,
+                Transform::from_row(sx, 0.0, 0.0, sy, at.0, at.1),
+            );
+            pm.fill_rect(rect, &fill, Transform::identity(), None);
+        };
+        for image in pictures().into_iter().flatten() {
+            let under = [200, 200, 200, 255];
+            let mut c = covering(under, &Some(image.clone()), ((1010.3, 505.0), (1020.0, 510.0)));
+            // Bigger, off the edge, then back, each of them shown.
+            for to in [(1090.0, 555.0), (1150.0, 600.0), (1060.5, 540.2)] {
+                c.drag_to(to, false);
+                c.take_dirty();
+            }
+            c.commit();
+            let mut expected = to_pixmap(RgbaImage::from_pixel(100, 60, image::Rgba(under)));
+            smooth(&mut expected, &image, (10.0, 5.0, 51.0, 36.0));
+            assert!(c.frame == expected && c.committed == expected, "dropped");
+
+            // Picked up and moved, partly off the canvas.
+            assert!(c.begin_move((1030.0, 520.0), Tool::Image));
+            c.take_dirty();
+            c.drag_to((1080.0, 545.0), false);
+            c.take_dirty();
+            // The canvas grows onto the next monitor meanwhile.
+            let wider = RgbaImage::from_pixel(200, 60, image::Rgba(under));
+            c.set_region(Rect { w: 200, ..c.rect }, wider.clone());
+            c.drag_to((1130.0, 510.0), false);
+            c.commit();
+            let Shape::Image(a, b, _) = c.annotations[0].shape else { unreachable!() };
+            let r = whole_pixels((a.0 - 1000.0, a.1 - 500.0), (b.0 - 1000.0, b.1 - 500.0)).unwrap();
+            let mut moved = to_pixmap(wider);
+            smooth(&mut moved, &image, (r.x(), r.y(), r.width(), r.height()));
+            assert!(c.frame == moved && c.committed == moved, "moved");
+            c.undo();
+            c.redo();
+            assert!(c.frame == moved, "undone and redone");
+        }
+    }
+
     #[test]
     fn pixelate_averages_blocks() {
         let mut img = RgbaImage::from_pixel(28, 28, image::Rgba([0, 0, 0, 255]));
@@ -4095,6 +4348,32 @@ mod tests {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    /// Times dragging out a redaction picture against dropping it:
+    /// `cargo test --release image_redaction_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn image_redaction_timing() {
+        for (w, h) in [(1920, 1080), (3840, 2160), (11520, 2160)] {
+            let base = RgbaImage::from_pixel(w, h, image::Rgba([200, 200, 200, 255]));
+            let mut c = Canvas::new(Rect { x: 0, y: 0, w, h }, base);
+            for (iw, ih) in [(16, 16), (1600, 900), (7680, 4320)] {
+                let img = RgbaImage::from_fn(iw, ih, |x, y| image::Rgba([x as u8, y as u8, 90, 255]));
+                let pixmap = Arc::new(premultiplied_pixmap(&img).unwrap());
+                let a = Annotation::new(Tool::Image, Style::default(), (2.0, 2.0)).unwrap();
+                c.begin(a.with_image(Some(RedactImage { pixmap, stretch: false })));
+                let start = std::time::Instant::now();
+                for i in 1..=10 {
+                    c.drag_to((w as f32 - i as f32, h as f32 - i as f32), false);
+                    c.take_dirty();
+                }
+                let each = start.elapsed() / 10;
+                let start = std::time::Instant::now();
+                c.commit();
+                println!("{iw}x{ih} over {w}x{h}: {each:?} a move, {:?} to drop", start.elapsed());
+            }
+        }
+    }
 
     /// Times a large blur: `cargo test --release blur_timing -- --ignored --nocapture`.
     #[test]
