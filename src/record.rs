@@ -178,6 +178,34 @@ fn wait_for_file(
 /// Called with the saved recording, `None` if it was aborted.
 pub type Done = Box<dyn FnOnce(Result<Option<Recorded>, String>) + Send>;
 
+/// Saved recordings, by id, that the event loop hasn't been told of. It never
+/// is of one that's only finished as snapr quits.
+#[derive(Clone, Default)]
+pub struct Untold(Arc<Mutex<Vec<(u64, PathBuf)>>>);
+
+impl Untold {
+    /// A `Done` for recording `id`: notes where it's saved, then calls `tell`.
+    pub fn noting(&self, id: u64, tell: impl FnOnce(Result<Option<Recorded>, String>) + Send + 'static) -> Done {
+        let saved = self.0.clone();
+        Box::new(move |result| {
+            if let Ok(Some(r)) = &result {
+                saved.lock().unwrap().push((id, r.path.clone()));
+            }
+            tell(result);
+        })
+    }
+
+    /// The event loop has been told of recording `id`.
+    pub fn told(&self, id: u64) {
+        self.0.lock().unwrap().retain(|(i, _)| *i != id);
+    }
+
+    /// The rest, as snapr quits.
+    pub fn take(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.0.lock().unwrap()).into_iter().map(|(_, path)| path).collect()
+    }
+}
+
 impl Recording {
     /// Starts recording `rect` (global physical pixels) at `fps`, saved as
     /// `out` says.
@@ -1253,6 +1281,42 @@ mod tests {
             assert!(frames.picture() == image, "{m:?}");
             frames.release();
         }
+    }
+
+    /// One that's done only as snapr quits, once the event loop has stopped
+    /// listening, is still there to add to Recent.
+    #[test]
+    fn a_recording_finished_while_quitting_isnt_forgotten() {
+        let untold = Untold::default();
+        let recorded = |name: &str| Recorded {
+            path: name.into(),
+            first_frame: RgbaImage::new(2, 2),
+            warning: None,
+        };
+        let results = [Ok(Some(recorded("told.mp4"))), Ok(None), Err("no".into()), Ok(Some(recorded("last.mp4")))];
+        let mut recordings = Vec::new();
+        for (id, result) in results.into_iter().enumerate() {
+            let flags = Arc::new(Flags::default());
+            let (done, on) = (untold.noting(id as u64, |_| {}), flags.clone());
+            let thread = thread::spawn(move || {
+                while !on.stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                done(result);
+            });
+            recordings.push(Recording {
+                rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+                flags,
+                clock: Default::default(),
+                thread: Some(thread),
+            });
+        }
+        drop(recordings.remove(0));
+        untold.told(0);
+        assert!(untold.take().is_empty());
+        // Quitting.
+        drop(recordings);
+        assert_eq!(untold.take(), [PathBuf::from("last.mp4")]);
     }
 
     /// However many are started at once, and whether or not their files are
