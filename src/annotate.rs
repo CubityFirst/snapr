@@ -918,6 +918,15 @@ impl Annotation {
         }
     }
 
+    /// The points of a stroke that only grows at its end as it's drawn.
+    fn freehand(&self) -> Option<&[Point]> {
+        match &self.shape {
+            Shape::Pen(pts) => Some(pts),
+            Shape::Highlighter(pts) if self.style.highlighter == HighlighterShape::Freehand => Some(pts),
+            _ => None,
+        }
+    }
+
     fn stroke_width(&self) -> f32 {
         match self.shape {
             Shape::Highlighter(_) => self.style.size.highlighter(),
@@ -981,20 +990,12 @@ impl Annotation {
             }
             _ => self.stroke_width() / 2.0 + 2.0,
         };
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for (x, y) in pts {
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-        }
-        Rect::from_points(
-            ((x0 - pad) as f64, (y0 - pad) as f64),
-            ((x1 + pad) as f64, (y1 + pad) as f64),
-        )
+        area_around(pts, pad)
     }
 
-    fn draw(&self, pm: &mut Pixmap, origin: (i32, i32)) {
-        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
+    /// The colour it's drawn in, and how its lines are.
+    fn ink(&self) -> (Paint<'static>, Stroke) {
         let [r, g, b] = self.style.color;
-        let (r_, g_, b_) = (r, g, b);
         let mut paint = Paint {
             anti_alias: true,
             ..Paint::default()
@@ -1012,6 +1013,13 @@ impl Annotation {
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
+        (paint, stroke)
+    }
+
+    fn draw(&self, pm: &mut Pixmap, origin: (i32, i32)) {
+        let local = |p: &Point| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
+        let [r_, g_, b_] = self.style.color;
+        let (paint, stroke) = self.ink();
         let id = Transform::identity();
         match &self.shape {
             Shape::Pen(pts) | Shape::Highlighter(pts) => {
@@ -1819,15 +1827,82 @@ fn head_path(curve: &Curve, len: f32, width: f32) -> Option<Path> {
 /// A freehand stroke through `pts`, smoothed through the midpoints of
 /// successive samples.
 fn pen_path(pts: &[Point]) -> Option<Path> {
+    pen_pieces(pts, |_| true)
+}
+
+/// The `wanted` pieces of the stroke through `pts`: piece `i` curves round
+/// point `i`, and the last runs straight on to the end.
+fn pen_pieces(pts: &[Point], wanted: impl Fn(usize) -> bool) -> Option<Path> {
+    let last = pts.len().checked_sub(1)?;
     let mut pb = PathBuilder::new();
-    pb.move_to(pts.first()?.0, pts[0].1);
-    for w in pts.windows(2).skip(1) {
-        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
-        pb.quad_to(w[0].0, w[0].1, mid.0, mid.1);
+    let mut joined = false;
+    for i in 1..=last {
+        if !wanted(i) {
+            joined = false;
+            continue;
+        }
+        if !joined {
+            let from = if i == 1 { pts[0] } else { midpoint(pts[i - 1], pts[i]) };
+            pb.move_to(from.0, from.1);
+            joined = true;
+        }
+        if i == last {
+            pb.line_to(pts[i].0, pts[i].1);
+        } else {
+            let mid = midpoint(pts[i], pts[i + 1]);
+            pb.quad_to(pts[i].0, pts[i].1, mid.0, mid.1);
+        }
     }
-    let last = pts[pts.len() - 1];
-    pb.line_to(last.0, last.1);
     pb.finish()
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+/// tiny-skia draws bigger pictures in tiles of this size.
+const TILE: i32 = 8191;
+
+/// The tile `p` is in, if it's on the canvas.
+fn tile_at(p: Point, canvas: Rect) -> Option<Rect> {
+    let start = |v: f32| (v / TILE as f32).floor() as i32 * TILE;
+    let tile = Rect { x: start(p.0), y: start(p.1), w: TILE as u32, h: TILE as u32 };
+    tile.intersect(&canvas)
+}
+
+/// Whether everything within `by` of `p` is in `r`.
+fn within(r: Rect, p: Point, by: f32) -> bool {
+    p.0 - by >= r.x as f32 && p.1 - by >= r.y as f32 && p.0 + by <= r.right() as f32 && p.1 + by <= r.bottom() as f32
+}
+
+/// Whether the outline `path` is all in `r`.
+fn path_within(r: Rect, path: &Path) -> bool {
+    let b = path.bounds();
+    within(r, (b.left(), b.top()), 0.0) && within(r, (b.right(), b.bottom()), 0.0)
+}
+
+/// Whether the outline of the freehand stroke through `pts` stays within the
+/// canvas, and one tile of it. When it doesn't, tiny-skia cuts all its curves
+/// up another way, which shifts a few pixels' edges along the whole stroke.
+fn fits_in_tile(pts: &[Point], stroke: &Stroke, canvas: Rect) -> bool {
+    let Some(tile) = tile_at(pts[0], canvas) else {
+        return false;
+    };
+    // The curve goes through these, so its edge is surely over the tile's.
+    let ends = [pts[0], pts[pts.len() - 1]];
+    let mut on_it = pts.windows(2).map(|w| midpoint(w[0], w[1])).chain(ends);
+    if !on_it.all(|p| within(tile, p, stroke.width / 2.0 - 0.25)) {
+        return false;
+    }
+    // Only the pieces close to the edge can be over it.
+    let close: Vec<bool> = pts.iter().map(|&p| !within(tile, p, stroke.width + 2.0)).collect();
+    if !close.contains(&true) {
+        return true;
+    }
+    let wanted = |i: usize| close[i.saturating_sub(2)..close.len().min(i + 3)].contains(&true);
+    pen_pieces(pts, wanted)
+        .and_then(|p| p.stroke(stroke, 1.0))
+        .is_some_and(|outline| path_within(tile, &outline))
 }
 
 /// Which ends of an arrow have heads, and their size.
@@ -2031,6 +2106,38 @@ fn copy_rect(src: &Pixmap, dst: &mut Pixmap, r: Rect) {
     }
 }
 
+/// The pixels of `r` (within the pixmap), row after row.
+pub fn cut(pm: &Pixmap, r: Rect) -> Vec<u8> {
+    let (stride, len) = (pm.width() as usize * 4, r.w as usize * 4);
+    let mut out = Vec::with_capacity(len * r.h as usize);
+    for y in r.y as usize..r.bottom() as usize {
+        let at = y * stride + r.x as usize * 4;
+        out.extend_from_slice(&pm.data()[at..at + len]);
+    }
+    out
+}
+
+/// Puts back what [`cut`] took.
+fn paste(pm: &mut Pixmap, pixels: &[u8], r: Rect) {
+    let (stride, len) = (pm.width() as usize * 4, r.w as usize * 4);
+    for (y, row) in (r.y as usize..).zip(pixels.chunks_exact(len)) {
+        let at = y * stride + r.x as usize * 4;
+        pm.data_mut()[at..at + len].copy_from_slice(row);
+    }
+}
+
+/// The area within `pad` of any of `pts`.
+fn area_around(pts: impl IntoIterator<Item = Point>, pad: f32) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in pts {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    Rect::from_points(
+        ((x0 - pad) as f64, (y0 - pad) as f64),
+        ((x1 + pad) as f64, (y1 + pad) as f64),
+    )
+}
+
 fn union(a: Option<Rect>, b: Rect) -> Rect {
     let Some(a) = a else { return b };
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
@@ -2060,6 +2167,14 @@ enum EditKind {
     Move { grab: Point },
 }
 
+/// How much of a freehand stroke is drawn: its first `points`.
+#[derive(Clone, Copy)]
+struct Shown {
+    points: usize,
+    /// See [`fits_in_tile`].
+    fits: bool,
+}
+
 pub struct Canvas {
     /// The selected region, in global pixels.
     pub rect: Rect,
@@ -2081,6 +2196,10 @@ pub struct Canvas {
     /// only update the shape; it's redrawn once per frame in `take_dirty`,
     /// however many mouse events arrive in between.
     stale: bool,
+    /// The freehand stroke being drawn as `frame` shows it, if it has only
+    /// grown since: then just its end is redrawn. `None` when the active
+    /// annotation has to be redrawn whole.
+    shown: Option<Shown>,
     /// The last ring drawn around a hovered annotation, with what it was for.
     ring: Mutex<Option<Ring>>,
     /// The active annotation is text being typed.
@@ -2194,6 +2313,7 @@ impl Canvas {
             active: None,
             editing: None,
             stale: false,
+            shown: None,
             ring: Mutex::new(None),
             typing: false,
             caret: 0,
@@ -2257,12 +2377,103 @@ impl Canvas {
             }
             self.active_area = self.local(a.bounds());
         }
+        self.shown = self.to_show();
         self.dirty = Some(self.bounds());
+    }
+
+    /// The freehand stroke being drawn, in canvas pixels, if one is.
+    fn freehand(&self) -> Option<(Vec<Point>, Paint<'static>, Stroke)> {
+        let a = self.active.as_ref()?;
+        let local = |p: &Point| (p.0 - self.rect.x as f32, p.1 - self.rect.y as f32);
+        let (paint, stroke) = a.ink();
+        Some((a.freehand()?.iter().map(local).collect(), paint, stroke))
+    }
+
+    /// What `shown` is once the active annotation is drawn as it is now.
+    fn to_show(&self) -> Option<Shown> {
+        let (pts, _, stroke) = self.freehand()?;
+        Some(Shown {
+            points: pts.len(),
+            fits: fits_in_tile(&pts, &stroke, self.bounds()),
+        })
+    }
+
+    /// Redraws the end of the freehand stroke being drawn, where its points
+    /// after those `shown` changed it. Returns the area changed, or `None` if
+    /// the stroke has to be redrawn whole.
+    ///
+    /// It comes out exactly as if the whole stroke had been redrawn. For
+    /// that, the pieces near the area are drawn where they are on the canvas
+    /// and not cut off at the area's edge (either would round their curves
+    /// differently), then what they drew around it is put back.
+    fn refresh_tail(&mut self, shown: Shown) -> Option<Rect> {
+        let (pts, paint, stroke) = self.freehand()?;
+        let pad = stroke.width / 2.0 + 2.0;
+        // The line to the last point shown becomes a curve round it, from
+        // halfway from the one before.
+        let tail = pts[shown.points.saturating_sub(2)..].iter().copied();
+        let area = area_around(tail, pad).intersect(&self.bounds())?;
+
+        let (x0, y0) = (area.x as f32 - pad, area.y as f32 - pad);
+        let (x1, y1) = (area.right() as f32 + pad, area.bottom() as f32 + pad);
+        let near: Vec<bool> = (0..pts.len())
+            .map(|i| {
+                let p = &pts[i.saturating_sub(1)..pts.len().min(i + 2)];
+                !(p.iter().all(|p| p.0 < x0)
+                    || p.iter().all(|p| p.0 > x1)
+                    || p.iter().all(|p| p.1 < y0)
+                    || p.iter().all(|p| p.1 > y1))
+            })
+            .collect();
+        // With one more piece either side, so the ones that show start and
+        // end in joins, as in the whole stroke, and the round ends are away
+        // from the area.
+        let wanted = |i: usize| near[i - 1..near.len().min(i + 2)].contains(&true);
+        let mut path = pen_pieces(&pts, wanted)?.stroke(&stroke, 1.0)?;
+        let b = path.bounds();
+        let drawn = area_around([(b.left(), b.top()), (b.right(), b.bottom())], 1.0).intersect(&self.bounds())?;
+        if shown.fits {
+            // A round end that isn't there in the whole stroke may be over
+            // the edge.
+            if !path_within(tile_at(pts[0], self.bounds())?, &path) {
+                return None;
+            }
+        } else {
+            // This part may fit when the whole doesn't. A point off the
+            // canvas, which draws nothing, has it cut up the same way.
+            let mut pb = PathBuilder::new();
+            pb.push_path(&path);
+            pb.move_to(-9.0, b.top());
+            pb.line_to(-9.0, b.top());
+            path = pb.finish()?;
+        }
+
+        let before = cut(&self.frame, drawn);
+        copy_rect(&self.committed, &mut self.frame, area);
+        self.frame.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        let after = cut(&self.frame, area);
+        paste(&mut self.frame, &before, drawn);
+        paste(&mut self.frame, &after, area);
+        Some(area)
     }
 
     /// Redraws the active annotation over the committed image.
     fn refresh_active(&mut self) {
         self.stale = false;
+        let now = self.to_show();
+        if let (Some(shown), Some(now)) = (std::mem::replace(&mut self.shown, now), now)
+            && now.points >= shown.points
+            && now.fits == shown.fits
+        {
+            if now.points == shown.points {
+                return;
+            }
+            if let Some(area) = self.refresh_tail(shown) {
+                self.active_area = Some(union(self.active_area, area));
+                self.dirty = Some(union(self.dirty, area));
+                return;
+            }
+        }
         let new_area = self.active.as_ref().and_then(|a| self.local(a.bounds()));
         let area = match (self.active_area, new_area) {
             (Some(old), Some(new)) => Some(union(Some(old), new)),
@@ -2308,6 +2519,7 @@ impl Canvas {
             _ => {}
         }
         self.active = Some(annotation);
+        self.shown = None;
         self.refresh_active();
     }
 
@@ -2675,6 +2887,7 @@ impl Canvas {
         {
             a.translate(d);
             self.stale = true;
+            self.shown = None;
         }
     }
 
@@ -2686,6 +2899,9 @@ impl Canvas {
                 None => a.drag_to(p, constrain),
             }
             self.stale = true;
+            if self.editing.is_some() {
+                self.shown = None;
+            }
         }
     }
 
@@ -3585,6 +3801,145 @@ mod tests {
         assert_eq!(c.image().as_raw(), before.as_raw());
     }
 
+    /// A freehand stroke's points: a mouse that wanders, darts off, turns
+    /// back on itself and leaves the screen.
+    fn wander(rng: &mut fastrand::Rng, n: usize, w: f32, h: f32) -> Vec<Point> {
+        let (mut x, mut y) = (rng.f32() * w, rng.f32() * h);
+        let (mut dx, mut dy) = (3.0, 1.0);
+        let whole = rng.bool();
+        (0..n)
+            .map(|_| {
+                match rng.u32(0..12) {
+                    0 => (dx, dy) = (-dx, -dy),
+                    1 => (dx, dy) = (rng.f32() * 90.0 - 45.0, rng.f32() * 90.0 - 45.0),
+                    2 | 3 => (dx, dy) = (rng.f32() * 8.0 - 4.0, rng.f32() * 8.0 - 4.0),
+                    4 => (dx, dy) = (dy, 0.0),
+                    _ => {}
+                }
+                // Along the edges as often as over them.
+                (x, y) = ((x + dx).clamp(-30.0, w + 30.0), (y + dy).clamp(0.0, h - 1.0));
+                if whole { (x.round(), y.round()) } else { (x, y) }
+            })
+            .collect()
+    }
+
+    /// Draws `pts` on `c` a few at a time, as frames come, checking that the
+    /// frame is the same as with the whole stroke redrawn, and that no change
+    /// was left out of the dirty area. Returns how much of it was dirty.
+    fn draw_checked(c: &mut Canvas, tool: Tool, style: Style, pts: &[Point], rng: &mut fastrand::Rng) -> u64 {
+        c.take_dirty();
+        let mut screen = c.frame.clone();
+        let mut sent = 0;
+        c.begin(Annotation::new(tool, style, pts[0]).unwrap());
+        let mut left = &pts[1..];
+        while !left.is_empty() {
+            let (now, later) = left.split_at(rng.usize(1..6).min(left.len()));
+            left = later;
+            now.iter().for_each(|&p| c.drag_to(p, false));
+            if let Some((r, frame)) = c.take_dirty() {
+                sent += r.w as u64 * r.h as u64;
+                paste(&mut screen, &cut(frame, r), r);
+            }
+            let mut whole = c.committed.clone();
+            c.active.as_ref().unwrap().draw(&mut whole, c.origin());
+            assert!(c.frame == whole, "not as redrawn whole, {} points in", pts.len() - left.len());
+            assert!(screen == c.frame, "changed outside the dirty area");
+        }
+        sent
+    }
+
+    #[test]
+    fn growing_strokes_look_as_if_redrawn_whole() {
+        let mut rng = fastrand::Rng::with_seed(5);
+        for i in 0..12 {
+            let (w, h) = (rng.u32(60..400), rng.u32(60..300));
+            let img = RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255]));
+            let mut c = Canvas::new(Rect { x: -700, y: 300, w, h }, img);
+            for tool in [Tool::Pen, Tool::Highlighter] {
+                let style = Style {
+                    size: Size::ALL[i % 3],
+                    highlighter_ink: [HighlighterInk::Realistic, HighlighterInk::Tint][i % 2],
+                    ..Style::default()
+                };
+                let pts: Vec<Point> = wander(&mut rng, 120, w as f32, h as f32)
+                    .iter()
+                    .map(|p| (p.0 - 700.0, p.1 + 300.0))
+                    .collect();
+                draw_checked(&mut c, tool, style, &pts, &mut rng);
+                c.commit();
+            }
+        }
+    }
+
+    #[test]
+    fn growing_strokes_look_right_across_tiles() {
+        let mut rng = fastrand::Rng::with_seed(9);
+        let img = RgbaImage::from_pixel(8400, 120, image::Rgba([90, 120, 200, 255]));
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 8400, h: 120 }, img);
+        for tool in [Tool::Pen, Tool::Highlighter] {
+            // Over the seam between them, and all on the far side of it.
+            for x in [8100.0, 8191.0 + 40.0] {
+                let pts: Vec<Point> = wander(&mut rng, 60, 130.0, 120.0).iter().map(|p| (p.0 + x, p.1)).collect();
+                draw_checked(&mut c, tool, Style::default(), &pts, &mut rng);
+                c.commit();
+            }
+        }
+    }
+
+    #[test]
+    fn long_strokes_only_redraw_their_end() {
+        let img = RgbaImage::from_pixel(600, 400, image::Rgba([200, 200, 200, 255]));
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 600, h: 400 }, img);
+        let pts: Vec<Point> = (0..300).map(|i| (300.0 + 280.0 * (i as f32 * 0.05).sin(), 20.0 + i as f32)).collect();
+        let sent = draw_checked(&mut c, Tool::Pen, Style::default(), &pts, &mut fastrand::Rng::with_seed(1));
+        assert!(sent < 600 * 400, "{sent} pixels sent");
+    }
+
+    #[test]
+    fn a_growing_stroke_is_redrawn_whole_when_it_moves_or_the_canvas_does() {
+        let same_as_whole = |c: &mut Canvas| {
+            c.take_dirty();
+            let mut whole = c.committed.clone();
+            c.active.as_ref().unwrap().draw(&mut whole, c.origin());
+            assert!(c.frame == whole);
+        };
+        let mut c = canvas();
+        c.begin(Annotation::new(Tool::Highlighter, Style::default(), (1010.0, 510.0)).unwrap());
+        for x in [1020.0, 1030.0, 1040.0] {
+            c.drag_to((x, 520.0), false);
+        }
+        c.take_dirty();
+        // Moved with Ctrl, then drawn on before that was shown.
+        c.shift_active((5.0, 20.0));
+        c.drag_to((1060.0, 530.0), false);
+        same_as_whole(&mut c);
+        // Onto another monitor, with a point not shown yet.
+        c.drag_to((1090.0, 515.0), false);
+        let img = RgbaImage::from_pixel(200, 60, image::Rgba([90, 200, 90, 255]));
+        c.set_region(Rect { x: 900, y: 500, w: 200, h: 60 }, img);
+        c.drag_to((950.0, 540.0), false);
+        same_as_whole(&mut c);
+        c.drag_to((920.0, 510.0), false);
+        same_as_whole(&mut c);
+        // Dropped, then picked up and dragged.
+        c.commit();
+        assert!(c.begin_move((950.0, 540.0), Tool::Highlighter));
+        c.take_dirty();
+        c.drag_to((960.0, 545.0), false);
+        same_as_whole(&mut c);
+        c.cancel_active();
+        // A new one, the last dropped with a point not shown yet.
+        c.begin(Annotation::new(Tool::Pen, Style::default(), (910.0, 510.0)).unwrap());
+        c.drag_to((950.0, 520.0), false);
+        c.commit();
+        let mut whole = c.base.clone();
+        c.annotations.iter().for_each(|a| a.draw(&mut whole, c.origin()));
+        assert!(c.committed == whole);
+        assert!(c.frame == whole);
+        c.begin(Annotation::new(Tool::Pen, Style::default(), (990.0, 550.0)).unwrap());
+        same_as_whole(&mut c);
+    }
+
     #[test]
     fn arrows_drag_with_their_own_tool_and_keep_their_curve() {
         let mut c = canvas();
@@ -4115,5 +4470,28 @@ mod bench {
             blur(&mut pm, r, Size::Large.blur_radius());
         }
         println!("blur 1500x800: {:?} each", start.elapsed() / 10);
+    }
+
+    /// Times a mouse move at the end of long pen strokes on a 4K screen.
+    #[test]
+    #[ignore]
+    fn freehand_timing() {
+        let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
+        let at = |i: usize| {
+            let t = i as f32 * 0.004;
+            (1920.0 + 1800.0 * (3.0 * t).sin(), 1080.0 + 1000.0 * (5.2 * t).cos())
+        };
+        for n in [100, 1000, 10_000] {
+            c.begin(Annotation::new(Tool::Pen, Style::default(), at(0)).unwrap());
+            (1..n).for_each(|i| c.drag_to(at(i), false));
+            c.take_dirty();
+            let start = std::time::Instant::now();
+            for i in n..n + 20 {
+                c.drag_to(at(i), false);
+                c.take_dirty();
+            }
+            println!("pen, {n} points: {:?} a move", start.elapsed() / 20);
+            c.cancel_active();
+        }
     }
 }

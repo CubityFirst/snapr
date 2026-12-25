@@ -13,7 +13,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
-use crate::annotate::{Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
+use crate::annotate::{self, Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
 use crate::capture::{self, Rect};
 use crate::gpu::Gpu;
 use crate::naming::Context;
@@ -705,11 +705,7 @@ impl Session {
             let offset = (dirty.y as u32 * w * 4) as usize;
             (&pixmap.data()[offset..], w * 4)
         } else {
-            let (stride, x0, len) = (w as usize * 4, dirty.x as usize * 4, dirty.w as usize * 4);
-            packed = (dirty.y as usize..dirty.bottom() as usize)
-                .flat_map(|y| &pixmap.data()[y * stride + x0..y * stride + x0 + len])
-                .copied()
-                .collect();
+            packed = annotate::cut(pixmap, dirty);
             (&packed[..], dirty.w * 4)
         };
         gpu.queue.write_texture(
