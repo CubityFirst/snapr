@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Vec2, vec2};
 
@@ -242,6 +242,9 @@ impl Gallery {
         // Cards mustn't move under a click, or change what an open menu (with
         // Delete in it) is for.
         if egui::Popup::is_any_open(ctx) || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            if self.any_gone || self.checker.scanning() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             return;
         }
         if let Some(found) = self.checker.scanned() {
@@ -1498,7 +1501,13 @@ mod tests {
     /// Three plain-colour images in a gallery, laid out at 900 × 640 so the
     /// cards' centres are at y = 477 and x = 96 (red), 282 (green), 468 (blue).
     fn test_gallery() -> Gallery {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ctrl-click");
+        test_gallery_in("ctrl-click")
+    }
+
+    /// The same with its images in a folder of its own, for tests that
+    /// change the files.
+    fn test_gallery_in(name: &str) -> Gallery {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let mut items = Vec::new();
         for (i, (w, h, c)) in [
@@ -1634,6 +1643,123 @@ mod tests {
         assert_eq!(g.picked, names.into_iter().rev().collect::<Vec<_>>());
     }
 
+    /// Runs frames until `done`, as the wakes from the file check do.
+    fn run_until(ctx: &egui::Context, g: &mut Gallery, done: impl Fn(&Gallery) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(g) {
+            assert!(start.elapsed().as_secs() < 20, "still not done");
+            run(ctx, &mut gallery_ui(g), vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn paths(items: &[Entry]) -> Vec<PathBuf> {
+        items.iter().map(|e| e.path.clone()).collect()
+    }
+
+    /// The page ends up with what it did when every file was checked before
+    /// it opened: the newest `MAX_ITEMS` that are there.
+    #[test]
+    fn lists_what_checking_first_did() {
+        let mut g = test_gallery_in("recent-half-missing");
+        let folder = g.items[0].path.parent().unwrap().to_owned();
+        g.items = (0..500)
+            .map(|i| {
+                let path = folder.join(format!("{i}.txt"));
+                if i % 2 == 0 {
+                    std::fs::write(&path, "").unwrap();
+                }
+                Entry::new(path)
+            })
+            .collect();
+        let mut before: Vec<_> = paths(&g.items).into_iter().filter(|p| p.is_file()).collect();
+        before.truncate(MAX_ITEMS);
+        let ctx = egui::Context::default();
+        assert_eq!(g.listed().len(), MAX_ITEMS); // shown at once
+        run_until(&ctx, &mut g, |g| g.files.len() == 500 && !g.any_gone);
+        assert_eq!(paths(g.listed()), before);
+        assert_eq!(before.len(), MAX_ITEMS);
+    }
+
+    /// A file deleted while the page is open leaves it once the window is
+    /// used again, along with what was picked, but not under a click.
+    #[test]
+    fn a_deleted_file_leaves_the_list_but_not_under_a_click() {
+        let mut g = test_gallery_in("recent-deleted");
+        let gone = g.items[0].path.with_file_name("deleted-while-open.png");
+        std::fs::copy(&g.items[0].path, &gone).unwrap();
+        g.items.insert(0, Entry::new(gone.clone()));
+        let rest = paths(&g.items[1..]);
+        let ctx = egui::Context::default();
+        run_until(&ctx, &mut g, |g| g.files.len() == 4);
+        assert!(details(g.files.get(&gone), None).contains(" KB"));
+        g.selected = Some(gone.clone());
+        g.picked = vec![rest[0].clone(), gone.clone()];
+
+        std::fs::remove_file(&gone).unwrap();
+        g.refresh();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![button(true)]]);
+        run_until(&ctx, &mut g, |g| g.any_gone);
+        run(&ctx, &mut gallery_ui(&mut g), vec![]);
+        assert_eq!(g.items.len(), 4);
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![button(false)], vec![]]);
+        assert_eq!(paths(&g.items), rest);
+        assert_eq!((g.selected, g.picked), (None, vec![rest[0].clone()]));
+    }
+
+    /// A drive that doesn't answer keeps its cards, and isn't asked for
+    /// their thumbnails until it's back.
+    #[test]
+    fn an_unreachable_file_stays_listed() {
+        let mut g = test_gallery_in("recent-unreachable");
+        let path = g.items[0].path.clone();
+        let ctx = egui::Context::default();
+        g.stale = false;
+        g.files.insert(path.clone(), File::Unreachable);
+        run(&ctx, &mut gallery_ui(&mut g), vec![]);
+        assert_eq!(g.items.len(), 3);
+        assert!(g.thumbs.is_empty()); // nothing was asked of the loader
+        assert_eq!(details(g.files.get(&path), None), "can't be reached");
+        g.refresh();
+        run_until(&ctx, &mut g, |g| matches!(g.thumbs.get(&(path.clone(), false)), Some(Thumb::Ready { .. })));
+    }
+
+    /// A capture saved while a check runs, which may have seen it missing,
+    /// stays; one saved while the folder is scanned stays first.
+    #[test]
+    fn a_capture_saved_during_a_check_stays() {
+        let mut g = test_gallery_in("recent-saved");
+        let new = g.items[0].path.with_file_name("saved-during-check.png");
+        let _ = std::fs::remove_file(&new);
+        g.items.push(Entry::new(new.clone()));
+        let ctx = egui::Context::default();
+        run(&ctx, &mut gallery_ui(&mut g), vec![]);
+        std::fs::copy(&g.items[0].path, &new).unwrap();
+        g.add(new.clone());
+        run_until(&ctx, &mut g, |g| matches!(g.files.get(&new), Some(File::Found { .. })));
+        assert_eq!(g.items[0].path, new);
+        assert_eq!(g.items.len(), 4);
+
+        // First run: the folder is scanned.
+        let scanned: Vec<_> = crate::history::scan(new.parent().unwrap(), MAX_ITEMS, &|| true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        g.items.truncate(1);
+        g.checker.scan(new.parent().unwrap(), MAX_ITEMS);
+        run_until(&ctx, &mut g, |g| !g.checker.scanning());
+        let expected: Vec<_> = std::iter::once(new.clone())
+            .chain(scanned.into_iter().filter(|p| *p != new))
+            .collect();
+        assert_eq!(paths(&g.items), expected);
+    }
+
     /// Ctrl-clicks cards, saving the last frame as `target/ctrl-click.png`.
     /// Set `CLICKS` to `x,y;x,y;...` (points, see `test_gallery`).
     #[test]
@@ -1729,20 +1855,22 @@ mod tests {
     #[test]
     #[ignore]
     fn recent_files_timing() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
         let config = PathBuf::from(var("SNAPR_CONFIG_DIR"));
         let folder = PathBuf::from(var("BENCH_FOLDER"));
         let count: usize = var("BENCH_COUNT").parse().unwrap();
         let secs = Duration::from_secs_f32(var("BENCH_SECS").parse().unwrap());
         let paths: Vec<_> = (0..count).map(|i| folder.join(format!("shot {i:03}.txt"))).collect();
-        if !folder.starts_with(r"\\") {
+        if !folder.to_string_lossy().starts_with(r"\\") {
             std::fs::create_dir_all(&folder).unwrap();
             paths.iter().for_each(|p| std::fs::write(p, "made up").unwrap());
         }
         std::fs::create_dir_all(&config).unwrap();
         let history: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
         std::fs::write(config.join("history.txt"), &history).unwrap();
+        // So the antivirus has seen it before the clock starts.
+        std::fs::read(config.join("history.txt")).unwrap();
 
         let ctx = egui::Context::default();
         let size = if std::env::var_os("BENCH_MAXIMISED").is_some() { vec2(2500.0, 1360.0) } else { vec2(920.0, 660.0) };
@@ -1772,7 +1900,7 @@ mod tests {
             frames.len(),
             frames[frames.len() / 2],
             frames[frames.len() - 1],
-            g.items.len(),
+            g.items.len().min(MAX_ITEMS),
         );
         assert_eq!(std::fs::read_to_string(config.join("history.txt")).unwrap(), history);
     }
