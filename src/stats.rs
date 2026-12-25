@@ -117,16 +117,18 @@ fn file() -> Option<std::path::PathBuf> {
 impl Stats {
     /// The saved stats, or a fresh start counting from now.
     pub fn load() -> Self {
-        let Some(path) = file() else {
-            return Self::default();
+        file().map_or_else(Self::default, |path| Self::load_from(&path))
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        let text = match crate::atomic::read(path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => return Self::default(),
+            Err(e) => Err(e.to_string()),
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        let mut stats: Self = toml::from_str(&text).unwrap_or_else(|e| {
+        let mut stats: Self = text.and_then(|t| toml::from_str(&t).map_err(|e| e.to_string())).unwrap_or_else(|e| {
             // Kept, as they'd be saved over with a fresh start.
-            let kept = crate::atomic::keep_broken(&path).unwrap_or_default();
-            eprintln!("couldn't read stats ({kept}): {e}");
+            eprintln!("couldn't read stats{}: {e}", crate::atomic::kept(path));
             Self::default()
         });
         stats.captures.normalise();
@@ -188,6 +190,23 @@ mod daily_format {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_that_cant_be_read_arent_lost() {
+        let dir = std::env::temp_dir().join(format!("snapr-stats-{}", fastrand::u64(..)));
+        let path = dir.join("stats.toml");
+        crate::atomic::write(&path, b"pins = 3 # \xfc").unwrap();
+        assert_eq!(Stats::load_from(&path).pins, 0);
+        assert_eq!(std::fs::read(dir.join("stats.toml.broken")).unwrap(), b"pins = 3 # \xfc");
+
+        crate::atomic::write(&path, "pins = 3").unwrap();
+        crate::atomic::while_unreadable(&path, || {
+            assert_eq!(Stats::load_from(&path).pins, 0);
+            assert!(crate::atomic::write(&path, "pins = 1").is_err());
+        });
+        assert_eq!(Stats::load_from(&path).pins, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn counts_by_hour_and_day() {

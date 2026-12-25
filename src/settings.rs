@@ -1,6 +1,6 @@
 //! User settings, stored as TOML in the OS config folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use livesplit_hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
@@ -804,6 +804,10 @@ impl Settings {
     }
 
     pub fn load() -> (Self, Loaded) {
+        Self::load_from(Self::path().as_deref())
+    }
+
+    fn load_from(path: Option<&Path>) -> (Self, Loaded) {
         let first_run = || {
             let s = Self {
                 setup_done: false,
@@ -811,36 +815,31 @@ impl Settings {
             };
             (s, Loaded::FirstRun)
         };
-        let Some(path) = Self::path() else {
+        let Some(path) = path else {
             return first_run();
         };
-        match std::fs::read_to_string(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => first_run(),
+        match atomic::read(path) {
+            Ok(None) => first_run(),
             Err(e) => (
                 Self::default(),
-                Loaded::Broken(format!("couldn't read {}: {e}", path.display())),
+                Loaded::Broken(format!("couldn't read {}{}: {e}", path.display(), atomic::kept(path))),
             ),
-            Ok(text) => match toml::from_str::<Self>(&text) {
+            Ok(Some(text)) => match toml::from_str::<Self>(&text) {
                 Ok(mut s) => {
                     s.migrate_templates();
                     // Saved, or the new ids would change every launch and
                     // lose track of what was uploaded under them.
                     if s.fix_duplicate_ids() > 0
-                        && let Err(e) = s.save()
+                        && let Err(e) = s.save_to(path)
                     {
                         eprintln!("{e}");
                     }
                     (s, Loaded::Existing)
                 }
-                Err(e) => {
-                    let kept = atomic::keep_broken(&path)
-                        .map(|name| format!(" (it's kept as {name})"))
-                        .unwrap_or_default();
-                    (
-                        Self::default(),
-                        Loaded::Broken(format!("couldn't parse {}{kept}: {e}", path.display())),
-                    )
-                }
+                Err(e) => (
+                    Self::default(),
+                    Loaded::Broken(format!("couldn't parse {}{}: {e}", path.display(), atomic::kept(path))),
+                ),
             },
         }
     }
@@ -873,9 +872,12 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path().ok_or("no config folder on this system")?;
+        self.save_to(&Self::path().ok_or("no config folder on this system")?)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        atomic::write(&path, text).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+        atomic::write(path, text).map_err(|e| format!("couldn't write {}: {e}", path.display()))
     }
 
     /// The sound to record with the screen.
@@ -1122,6 +1124,41 @@ pub fn default_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However it can't be read, and whatever's saved after, what was in the
+    /// file is still there.
+    #[test]
+    fn settings_that_cant_be_read_arent_lost() {
+        let dir = std::env::temp_dir().join(format!("snapr-settings-{}", fastrand::u64(..)));
+        let path = dir.join("config.toml");
+        let broken = dir.join("config.toml.broken");
+        assert!(matches!(Settings::load_from(Some(&path)).1, Loaded::FirstRun));
+
+        // Saved by an editor as something other than UTF-8.
+        let latin = b"subfolder = \"Aufnahmen f\xfcr heute\"\n";
+        // And with a mistake in it.
+        let mistake = b"subfolder = heute\n";
+        for contents in [&latin[..], &mistake[..]] {
+            let _ = std::fs::remove_dir_all(&dir);
+            atomic::write(&path, contents).unwrap();
+            let (s, loaded) = Settings::load_from(Some(&path));
+            assert!(matches!(loaded, Loaded::Broken(e) if e.contains("config.toml.broken")));
+            s.save_to(&path).unwrap();
+            assert_eq!(std::fs::read(&broken).unwrap(), contents);
+        }
+
+        // Held open by another program while snapr starts.
+        let _ = std::fs::remove_dir_all(&dir);
+        let mine = Settings { subfolder: "mine".into(), ..Settings::default() };
+        mine.save_to(&path).unwrap();
+        atomic::while_unreadable(&path, || {
+            let (s, loaded) = Settings::load_from(Some(&path));
+            assert!(matches!(loaded, Loaded::Broken(_)));
+            assert!(s.save_to(&path).is_err());
+        });
+        assert_eq!(Settings::load_from(Some(&path)).0.subfolder, "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn new_ids_ignore_the_shared_rng() {
