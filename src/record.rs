@@ -1100,25 +1100,33 @@ mod tests {
             let (answer, picked) = mpsc::channel();
             let flags = Arc::new(Flags::default());
             let (thread_flags, (tx, done)) = (flags.clone(), mpsc::channel());
+            let looks = Arc::new(AtomicU64::new(0));
+            let thread_looks = looks.clone();
             let mut recording = Recording {
                 rect: Rect { x: 0, y: 0, w: 2, h: 2 },
                 flags,
                 clock: Arc::default(),
                 thread: Some(thread::spawn(move || {
-                    let mut looks = 0;
-                    let file = wait_for_file(&picked, &thread_flags, || looks += 1);
-                    tx.send((file.map(|f| f.is_some()), looks)).unwrap();
+                    let file = wait_for_file(&picked, &thread_flags, || {
+                        thread_looks.fetch_add(1, Ordering::Relaxed);
+                    });
+                    drop(picked); // before it says it's done
+                    tx.send(file.map(|f| f.is_some())).unwrap();
                 })),
             };
-            thread::sleep(Duration::from_millis(200));
+            // It's waiting, however long a busy computer took to start it.
+            let started = Instant::now();
+            while looks.load(Ordering::Relaxed) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(1));
+            }
             let quit = Instant::now();
             if abort {
                 recording.abort();
             }
             drop(recording); // waits for its thread, unless aborted
-            let (file, looks) = done.recv_timeout(Duration::from_secs(20)).unwrap();
+            let file = done.recv_timeout(Duration::from_secs(20)).unwrap();
             assert!(quit.elapsed() < Duration::from_secs(5), "{:?}", quit.elapsed());
-            assert!(looks > 0);
             match file {
                 Err(e) => assert!(!abort && e.starts_with("nothing was recorded"), "{e}"),
                 Ok(picked) => assert!(abort && !picked),
