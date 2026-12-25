@@ -13,7 +13,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
-use crate::annotate::{self, Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
+use crate::annotate::{Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
 use crate::capture::{self, Rect};
 use crate::gpu::Gpu;
 use crate::naming::Context;
@@ -659,7 +659,7 @@ impl Session {
         let Some(canvas) = &mut self.canvas else {
             return;
         };
-        let Some((mut dirty, pixmap)) = canvas.take_dirty() else {
+        let Some((mut areas, pixmap)) = canvas.take_dirty() else {
             return;
         };
         let (w, h) = (pixmap.width(), pixmap.height());
@@ -696,41 +696,36 @@ impl Session {
                 o.set_layer(gpu, &view);
             }
             self.layer = Some(Layer { texture, size });
-            dirty = Rect { x: 0, y: 0, w, h };
+            areas = vec![Rect { x: 0, y: 0, w, h }];
         }
         let layer = self.layer.as_ref().expect("just created");
-        // Send only the changed rectangle, not whole rows of the canvas.
-        let packed: Vec<u8>;
-        let (data, row_bytes) = if dirty.w == w {
-            let offset = (dirty.y as u32 * w * 4) as usize;
-            (&pixmap.data()[offset..], w * 4)
-        } else {
-            packed = annotate::cut(pixmap, dirty);
-            (&packed[..], dirty.w * 4)
-        };
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &layer.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: dirty.x as u32,
-                    y: dirty.y as u32,
-                    z: 0,
+        // Send only the changed areas, not whole rows of the canvas: wgpu
+        // copies just their part of each row.
+        for r in areas {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &layer.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: dirty.w,
-                height: dirty.h,
-                depth_or_array_layers: 1,
-            },
-        );
+                pixmap.data(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: (r.y as u64 * w as u64 + r.x as u64) * 4,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: r.w,
+                    height: r.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     pub fn window_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> Outcome {
