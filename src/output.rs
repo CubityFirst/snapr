@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -995,11 +995,25 @@ pub fn own_drop(_window: &winit::window::Window) -> bool {
     false
 }
 
-/// Opens a folder (created if missing) or file in the system file manager.
+/// Opens a folder (created if missing) or file in the system file manager,
+/// from a thread: a folder on a network drive that's gone takes 20 seconds
+/// to fail. Asked again meanwhile, only the last is opened after it.
 pub fn reveal(path: &Path) {
-    if path.extension().is_none() {
-        let _ = std::fs::create_dir_all(path);
-    }
+    reveal_with(path, open_folder);
+}
+
+fn reveal_with(path: &Path, open: impl FnOnce(&Path) + Send + 'static) {
+    static ASKED: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
+    let path = path.to_owned();
+    crate::file_check::in_turn("open folder", crate::file_check::drive(&path), &ASKED, move || {
+        if path.extension().is_none() {
+            let _ = std::fs::create_dir_all(&path);
+        }
+        open(&path);
+    });
+}
+
+fn open_folder(path: &Path) {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1015,6 +1029,39 @@ pub fn reveal(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_makes_the_folder_then_opens_it_off_this_thread() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/reveal/new");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, opened) = mpsc::channel();
+        reveal_with(&dir, move |p| {
+            tx.send((p.to_owned(), p.is_dir(), thread::current().id())).unwrap();
+        });
+        let (path, made, by) = opened.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!((path, made), (dir, true));
+        assert_ne!(by, thread::current().id());
+    }
+
+    /// How long opening a folder in `BENCH_FOLDER` holds up the window, but
+    /// for the file manager itself: `cargo test reveal_timing -- --ignored
+    /// --nocapture`. `BENCH_HOLD=1` makes it there and then, as snapr did.
+    #[test]
+    #[ignore]
+    fn reveal_timing() {
+        let dir = Path::new(&std::env::var("BENCH_FOLDER").expect("set BENCH_FOLDER")).join("mine");
+        let (tx, opened) = mpsc::channel();
+        let start = Instant::now();
+        if std::env::var_os("BENCH_HOLD").is_some() {
+            let _ = std::fs::create_dir_all(&dir);
+            tx.send(()).unwrap();
+        } else {
+            reveal_with(&dir, move |_| tx.send(()).unwrap());
+        }
+        let held = start.elapsed();
+        let _ = opened.recv();
+        println!("reveal: held {held:.3?}, opened after {:.3?}", start.elapsed());
+    }
 
     fn link(name: &str) -> Link {
         (name.into(), format!("https://{name}/x.png"), None)

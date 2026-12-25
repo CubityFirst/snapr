@@ -189,6 +189,8 @@ pub struct Session {
     pub style: Style,
     /// What the image redaction tool covers areas with; black boxes without.
     pub redact_image: Option<RedactImage>,
+    /// Said while the tool is picked and there's no picture: why not.
+    pub redact_hint: &'static str,
     /// The keys that pick the tools, set in Settings.
     pub tool_keys: Arc<ToolKeys>,
     modifiers: ModifiersState,
@@ -305,6 +307,7 @@ impl Session {
             tool,
             style,
             redact_image: None,
+            redact_hint: crate::redact_picture::NOT_CHOSEN,
             tool_keys: Arc::default(),
             modifiers: ModifiersState::empty(),
             close_on_right_release: false,
@@ -509,10 +512,7 @@ impl Session {
                 })
                 .or_else(|| {
                     (self.annotate && self.tool == Tool::Image && self.redact_image.is_none())
-                        .then_some(
-                            "No redaction image chosen \u{2014} pick one in Settings. \
-                             Drawing black boxes for now.",
-                        )
+                        .then_some(self.redact_hint)
                 })
                 .filter(|_| !dragging && on_this_monitor),
             cursor_info: self
@@ -1362,6 +1362,15 @@ impl Session {
         Outcome::Continue
     }
 
+    /// Covers areas with this picture from now on, or with black boxes and
+    /// says why. Those covered already stay as they are.
+    pub fn set_redact_image(&mut self, image: Option<RedactImage>, hint: &'static str) {
+        let before = self.snap();
+        self.redact_image = image;
+        self.redact_hint = hint;
+        self.invalidate(before, true);
+    }
+
     /// Fires postponed redraws that are due; returns when to wake next.
     pub fn poll(&mut self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
@@ -1429,6 +1438,7 @@ mod tests {
             tool,
             style: Style::default(),
             redact_image: None,
+            redact_hint: crate::redact_picture::NOT_CHOSEN,
             tool_keys: Arc::default(),
             modifiers: ModifiersState::empty(),
             close_on_right_release: false,
@@ -1444,6 +1454,40 @@ mod tests {
         s.on_press();
         s.on_move(to);
         s.on_release();
+    }
+
+    /// The picture arriving partway through covers what's drawn after it;
+    /// what was covered before stays covered as it was.
+    #[test]
+    fn a_redaction_image_that_arrives_late_changes_nothing_covered() {
+        let picture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/late-redaction.png");
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&picture).unwrap();
+        let picture = RedactImage::load(&picture, false).unwrap();
+        let screen = RgbaImage::from_pixel(100, 100, image::Rgba([10, 200, 30, 255]));
+        let mut s = session(Canvas::new(Rect { x: 0, y: 0, w: 100, h: 100 }, screen), Tool::Image);
+        // As a press does, with an overlay there.
+        let press = |s: &mut Session, p| {
+            let a = Annotation::new(s.tool, s.style, p).unwrap().with_image(s.redact_image.clone());
+            s.canvas.as_mut().unwrap().begin(a);
+            s.grab = Grab::Draw;
+        };
+        let drag = |s: &mut Session, p| s.canvas.as_mut().unwrap().drag_to(p, false);
+        press(&mut s, (10.0, 10.0));
+        drag(&mut s, (40.0, 40.0));
+        s.on_release();
+        // In the middle of a drag, too.
+        press(&mut s, (50.0, 10.0));
+        drag(&mut s, (60.0, 20.0));
+        s.set_redact_image(Some(picture), "");
+        drag(&mut s, (90.0, 40.0));
+        s.on_release();
+        press(&mut s, (10.0, 60.0));
+        drag(&mut s, (40.0, 90.0));
+        s.on_release();
+        let image = s.canvas.as_mut().unwrap().image();
+        let at = |x, y| image.get_pixel(x, y).0;
+        assert_eq!((at(25, 25), at(75, 25)), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        assert_eq!(at(25, 75), [255, 0, 0, 255]);
     }
 
     #[test]

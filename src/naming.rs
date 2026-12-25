@@ -440,16 +440,21 @@ impl Naming {
     /// Picks a path ending `.{ext}` (say, a recording's `mp4`) that doesn't
     /// overwrite an existing file.
     pub fn path_with_extension(&self, ctx: &Context, ext: &str) -> PathBuf {
+        self.path_where(ctx, ext, |p| !p.exists())
+    }
+
+    /// Picks a path ending `.{ext}` that `free` says yes to.
+    pub fn path_where(&self, ctx: &Context, ext: &str, free: impl Fn(&Path) -> bool) -> PathBuf {
         let retries = if self.name.has_random() { 16 } else { 1 };
         for _ in 0..retries {
             let path = self.candidate(ctx, None, ext);
-            if !path.exists() {
+            if free(&path) {
                 return path;
             }
         }
         (2..)
             .map(|n| self.candidate(ctx, Some(n), ext))
-            .find(|p| !Path::exists(p))
+            .find(|p| free(p))
             .expect("ran out of suffixes")
     }
 }

@@ -5,9 +5,9 @@
 //! (see `audio`), mixed as it arrives.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ use crate::audio::{Capture, Chunk, Clock, Source};
 use crate::capture::Rect;
 use crate::cursor;
 use crate::encode::{self, Encoder, VideoFormat, mix::Mixer};
+use crate::file_check::{drive, in_turn};
+use crate::naming::{self, Naming};
 
 /// xcap's recorder threads never exit (stopping only pauses them), so each
 /// monitor's recorder is kept and reused rather than started again.
@@ -85,11 +87,106 @@ pub struct Recorded {
     pub warning: Option<String>,
 }
 
+/// Where to save a recording. The file's name is only picked once it starts,
+/// as that needs the folder, and a network drive that's gone takes 20
+/// seconds to say so.
+pub struct SaveAs {
+    pub naming: Naming,
+    pub context: naming::Context,
+    pub extension: &'static str,
+}
+
+/// The files of recordings being made, which may not be there yet.
+static TAKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A recording's file, which no other recording is given until this goes.
+struct Taken(PathBuf);
+
+impl Taken {
+    /// Picks the file and makes its folder.
+    fn pick(to: &SaveAs) -> Result<Self, String> {
+        let out = Self(to.naming.path_where(&to.context, to.extension, |p| {
+            // Taken before looking for it: another recording may be about to
+            // make it, or have made it and let go of the name since.
+            let mut taken = TAKEN.lock().unwrap();
+            if taken.iter().any(|t| t == p) {
+                return false;
+            }
+            taken.push(p.to_owned());
+            // Not held while a slow drive answers.
+            drop(taken);
+            let free = !p.exists();
+            if !free {
+                Self::let_go(p);
+            }
+            free
+        }));
+        if let Some(dir) = out.parent() {
+            // Looked at too, as making a share that's gone "works" (there's
+            // no folder above it to make it in).
+            std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::metadata(dir))
+                .map_err(|e| format!("can't get to the save folder, {}: {e}", dir.display()))?;
+        }
+        Ok(out)
+    }
+
+    fn let_go(path: &Path) {
+        TAKEN.lock().unwrap().retain(|t| t != path);
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        Self::let_go(&self.0);
+    }
+}
+
+impl std::ops::Deref for Taken {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Picks the recording's file on a thread, unless `recording` has been
+/// dropped by the time the drive has got to it.
+fn pick_file(to: SaveAs, recording: &Arc<AtomicU64>) -> Receiver<Result<Taken, String>> {
+    let (tx, picked) = mpsc::channel();
+    in_turn("recording folder", drive(&to.naming.dir), recording, move || {
+        let _ = tx.send(Taken::pick(&to));
+    });
+    picked
+}
+
+/// Waits for the recording's file to be picked, doing `meanwhile` now and
+/// then if that takes long. Stopped first, there's nothing recorded to save,
+/// and the drive may not answer for a while yet: an error, or `None` if it
+/// was to be thrown away regardless.
+fn wait_for_file(
+    picked: &Receiver<Result<Taken, String>>,
+    flags: &Flags,
+    mut meanwhile: impl FnMut(),
+) -> Result<Option<Taken>, String> {
+    loop {
+        match picked.recv_timeout(Duration::from_millis(30)) {
+            Ok(file) => return file.map(Some),
+            Err(RecvTimeoutError::Disconnected) => return Err("couldn't look at the save folder".into()),
+            Err(RecvTimeoutError::Timeout) if flags.abort.load(Ordering::Relaxed) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) if flags.stop.load(Ordering::Relaxed) => {
+                return Err("nothing was recorded, as the save folder hadn't answered when it was stopped".into());
+            }
+            Err(RecvTimeoutError::Timeout) => meanwhile(),
+        }
+    }
+}
+
 /// Called with the saved recording, `None` if it was aborted.
 pub type Done = Box<dyn FnOnce(Result<Option<Recorded>, String>) + Send>;
 
 impl Recording {
-    /// Starts recording `rect` (global physical pixels) to `out` at `fps`.
+    /// Starts recording `rect` (global physical pixels) at `fps`, saved as
+    /// `out` says.
     /// With `hdr`, a display in HDR mode is recorded in HDR10 (Windows, MP4,
     /// with a GPU encoder; otherwise in SDR). With `av1`, an MP4 is AV1
     /// rather than H.264 (Windows, with a GPU encoder; otherwise H.264).
@@ -109,18 +206,19 @@ impl Recording {
         show_cursor: bool,
         #[allow(unused_variables)] hdr: bool,
         #[allow(unused_variables)] av1: bool,
-        out: PathBuf,
+        out: SaveAs,
         done: Done,
     ) -> Result<Self, String> {
         let mut area = area_for(rect)?;
-        if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
-        }
+        // Until the file is picked only its kind is known.
+        let kind = PathBuf::from("recording").with_extension(out.extension);
+        // Dropped with the recording thread.
+        let recording = Arc::default();
+        let picked = pick_file(out, &recording);
         // HDR capture is of one display.
         #[cfg(windows)]
         let hdr_display = match area.pieces.as_slice() {
-            [piece] if hdr && !encode::is_webm(&out) => crate::hdr::displays()
+            [piece] if hdr && !encode::is_webm(&kind) => crate::hdr::displays()
                 .iter()
                 .any(|d| (d.rect.x, d.rect.y) == piece.origin)
                 .then_some((piece.origin, piece.region)),
@@ -169,7 +267,7 @@ impl Recording {
                 .collect();
             Sound {
                 chunks,
-                mixer: Mixer::new(&formats, encode::required_sample_rate(&out)),
+                mixer: Mixer::new(&formats, encode::required_sample_rate(&kind)),
             }
         });
         let format = VideoFormat {
@@ -185,6 +283,25 @@ impl Recording {
         let thread = thread::Builder::new()
             .name("record".into())
             .spawn(move || {
+                let _recording = recording;
+                let mut screen = screen;
+                let file = wait_for_file(&picked, &thread_flags, || {
+                    // The screen as it is once it starts, and no pile of
+                    // frames until then.
+                    if let Some(s) = &mut screen {
+                        let _ = s.update();
+                    }
+                });
+                let out = match file {
+                    Ok(Some(out)) => out,
+                    none => {
+                        if let Some(s) = screen {
+                            s.release();
+                        }
+                        drop(captures);
+                        return done(none.map(|_| None));
+                    }
+                };
                 // The encoder stays on this thread (Media Foundation is set
                 // up per thread).
                 let audio_format = sound.as_ref().map(|s| s.mixer.format());
@@ -278,7 +395,7 @@ impl Recording {
                 });
                 if thread_flags.abort.load(Ordering::Relaxed) {
                     drop(encoder);
-                    let _ = std::fs::remove_file(&out);
+                    let _ = std::fs::remove_file(&*out);
                     return done(Ok(None));
                 }
                 // The first frame went in once it's live.
@@ -289,7 +406,7 @@ impl Recording {
                 }
                 crate::thumbnail::save_poster(&out, &first_frame);
                 done(Ok(Some(Recorded {
-                    path: out,
+                    path: out.0.clone(),
                     first_frame,
                     warning,
                 })));
@@ -913,9 +1030,140 @@ fn crop_into(src: &[u8], src_size: (u32, u32), region: Rect, out: &mut [u8], wid
     }
 }
 
+/// Saves a test's recording as `file`.
+#[cfg(test)]
+pub fn save_as(file: &Path) -> SaveAs {
+    SaveAs {
+        naming: Naming {
+            dir: file.parent().unwrap().into(),
+            subdir: "".parse().unwrap(),
+            name: file.file_stem().unwrap().to_str().unwrap().parse().unwrap(),
+        },
+        context: naming::Context::new(chrono::Local::now()),
+        extension: if encode::is_webm(file) { "webm" } else { "mp4" },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// However many are started at once, and whether or not their files are
+    /// there yet.
+    #[test]
+    fn recordings_never_share_a_file() {
+        let dir = folder("record-names");
+        let file = dir.join("same.mp4");
+        let picks: Vec<_> = (0..8)
+            .map(|_| {
+                let to = save_as(&file);
+                thread::spawn(move || Taken::pick(&to).unwrap())
+            })
+            .collect();
+        let taken: Vec<Taken> = picks.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(dir.is_dir());
+        let mut names: Vec<_> = taken.iter().map(|t| t.to_path_buf()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        // Once they're over, a name is only taken if its file is there.
+        std::fs::write(&file, "").unwrap();
+        drop(taken);
+        assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *dir.join("same-2.mp4"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *file);
+    }
+
+    #[test]
+    fn says_so_when_the_save_folder_cant_be_reached() {
+        let dir = folder("record-no-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let recording = Arc::default();
+        let picked = pick_file(save_as(&dir.join("file/a.mp4")), &recording);
+        let e = wait_for_file(&picked, &Flags::default(), || {}).err().unwrap();
+        assert!(e.starts_with("can't get to the save folder, "), "{e}");
+    }
+
+    /// Stopping, or quitting, while a drive doesn't answer doesn't wait for
+    /// it, and what it says in the end is dropped, name and all.
+    #[test]
+    fn stops_while_the_folder_is_looked_for() {
+        let file_path = folder("record-stopped").join("stopped.mp4");
+        for abort in [false, true] {
+            let (answer, picked) = mpsc::channel();
+            let flags = Arc::new(Flags::default());
+            let (thread_flags, (tx, done)) = (flags.clone(), mpsc::channel());
+            let mut recording = Recording {
+                rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+                flags,
+                clock: Arc::default(),
+                thread: Some(thread::spawn(move || {
+                    let mut looks = 0;
+                    let file = wait_for_file(&picked, &thread_flags, || looks += 1);
+                    tx.send((file.map(|f| f.is_some()), looks)).unwrap();
+                })),
+            };
+            thread::sleep(Duration::from_millis(200));
+            let quit = Instant::now();
+            if abort {
+                recording.abort();
+            }
+            drop(recording); // waits for its thread, unless aborted
+            let (file, looks) = done.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(quit.elapsed() < Duration::from_secs(5), "{:?}", quit.elapsed());
+            assert!(looks > 0);
+            match file {
+                Err(e) => assert!(!abort && e.starts_with("nothing was recorded"), "{e}"),
+                Ok(picked) => assert!(abort && !picked),
+            }
+            assert!(answer.send(Taken::pick(&save_as(&file_path))).is_err());
+            assert!(!TAKEN.lock().unwrap().contains(&file_path));
+        }
+    }
+
+    /// How long starting a recording in `BENCH_FOLDER` holds up the window
+    /// for the file's name, and how long until it's known. `BENCH_HOLD=1`
+    /// picks it there and then, as snapr used to:
+    /// `cargo test recording_file_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn recording_file_timing() {
+        let dir = PathBuf::from(std::env::var("BENCH_FOLDER").expect("set BENCH_FOLDER"));
+        let start = Instant::now();
+        if std::env::var_os("BENCH_HOLD").is_some() {
+            let out = save_as(&dir.join("timing.mp4"));
+            let file = out.naming.path_with_extension(&out.context, out.extension);
+            let made = std::fs::create_dir_all(file.parent().unwrap());
+            return println!("record, held: {:.3?} ({made:?})", start.elapsed());
+        }
+        let recording = Arc::default();
+        let picked = pick_file(save_as(&dir.join("timing.mp4")), &recording);
+        let held = start.elapsed();
+        let file = wait_for_file(&picked, &Flags::default(), || {});
+        println!("record: held {held:.3?}, known after {:.3?} ({:?})", start.elapsed(), file.map(|f| f.is_some()));
+    }
+
+    /// A slow drive that does answer.
+    #[test]
+    fn waits_for_a_slow_folder() {
+        let file = folder("record-slow").join("slow.mp4");
+        let (answer, picked) = mpsc::channel();
+        let slow = file.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            answer.send(Taken::pick(&save_as(&slow))).unwrap();
+        });
+        let mut looks = 0;
+        let taken = wait_for_file(&picked, &Flags::default(), || looks += 1).unwrap().unwrap();
+        assert_eq!((&*taken, looks > 0), (&*file, true));
+    }
 
     /// Records 1.5 s of frames that change every 1/60 s through the
     /// platform's encoder, and checks the video doesn't start with repeats of
@@ -1139,7 +1387,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1198,7 +1446,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1252,7 +1500,7 @@ mod tests {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1302,7 +1550,7 @@ mod webm_live {
             true,
             false,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1364,7 +1612,7 @@ mod hdr_live {
             true,
             true,
             false,
-            out.clone(),
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -1412,7 +1660,7 @@ mod cursor_live {
             true,
             false,
             false,
-            out,
+            save_as(&out),
             Box::new(move |r| {
                 let _ = tx.send(r);
             }),

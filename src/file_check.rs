@@ -1,4 +1,6 @@
-//! Looks for the files on the Recent page without holding up the window. A
+//! Looks for files without holding up the window: those on the Recent page,
+//! and with the same turns per drive, whatever else snapr needs of a file or
+//! folder that may be on one that's gone. A
 //! network drive that has gone away can take 20 seconds to say so (or, on
 //! Linux, never answer), so each drive's files are looked for on a thread of
 //! their own: the others' are found meanwhile.
@@ -138,6 +140,16 @@ impl Checker {
     }
 }
 
+/// Looks for one file, on the thread that asks.
+pub fn look_for(path: &Path) -> File {
+    let mut found = File::Unreachable;
+    look(&drive(path), vec![path.to_owned()], |p| std::fs::metadata(p), |_, file| {
+        found = file;
+        true
+    });
+    found
+}
+
 /// Looks for `paths`, all on `drive`, telling `found` about each until it
 /// returns false. Once the drive doesn't answer, the rest aren't tried.
 fn look(
@@ -196,7 +208,7 @@ fn is_missing(e: &io::Error) -> bool {
 /// The drive or share `path` is on, going by its name alone: `C:\`,
 /// `\\server\share\`, or on Linux and macOS a folder that drives are mounted
 /// in, else `/`. Empty for a relative path.
-fn drive(path: &Path) -> PathBuf {
+pub fn drive(path: &Path) -> PathBuf {
     if cfg!(windows) {
         return path
             .components()
@@ -237,7 +249,7 @@ static BUSY: Mutex<BTreeMap<(&str, PathBuf), Vec<Job>>> = Mutex::new(BTreeMap::n
 /// work on that drive is done. So however often the window is opened while a
 /// drive doesn't answer, only one thread waits for it. A page's newer job
 /// replaces its waiting one, and those of closed pages are dropped.
-fn in_turn(work: &'static str, drive: PathBuf, page: &Arc<AtomicU64>, run: impl FnOnce() + Send + 'static) {
+pub fn in_turn(work: &'static str, drive: PathBuf, page: &Arc<AtomicU64>, run: impl FnOnce() + Send + 'static) {
     let page = Arc::downgrade(page);
     let mut busy = BUSY.lock().unwrap();
     let key = (work, drive);

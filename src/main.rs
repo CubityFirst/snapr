@@ -62,6 +62,7 @@ mod qr;
 mod record;
 mod record_ui;
 mod recording_lock;
+mod redact_picture;
 mod remembered;
 mod secrets;
 mod session;
@@ -100,7 +101,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::annotate::{RedactImage, Style, Tool};
+use crate::annotate::{Style, Tool};
 use crate::gallery::Gallery;
 use crate::hotkey::GlobalHotkey;
 use crate::main_window::{Action, MainWindow, Page};
@@ -127,6 +128,8 @@ enum UserEvent {
     Output(output::Event),
     /// An upload destination's test finished.
     UploadTest(String, Result<String, String>),
+    /// The image redaction tool's picture was looked for.
+    RedactImage(redact_picture::Looked),
     /// A thumbnail finished loading for the main window.
     ThumbnailReady,
     /// Deleting an uploaded copy finished (destination name, result).
@@ -321,9 +324,8 @@ struct App {
     /// can carry the link: with the preview already made (recordings), or
     /// `None` to decode it then.
     toast_after_upload: HashMap<PathBuf, Option<egui::ColorImage>>,
-    /// The image redaction tool's picture, with the file and its modified
-    /// time when it was loaded, so it's only decoded again when it changes.
-    redact_image: Option<(PathBuf, Option<std::time::SystemTime>, RedactImage)>,
+    /// The image redaction tool's picture.
+    redact_picture: redact_picture::RedactPicture,
     /// A capture started from the main window, delayed until it's hidden.
     capture_at: Option<(Instant, Start)>,
     /// A recording of this region, started once the capture overlay that
@@ -542,7 +544,11 @@ impl App {
                 return self.quit_if_once_done(event_loop);
             }
         };
-        let out = naming.path_with_extension(&ctx, self.settings.record_format.extension());
+        let out = record::SaveAs {
+            naming,
+            context: ctx.clone(),
+            extension: self.settings.record_format.extension(),
+        };
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let proxy = Mutex::new(self.proxy.clone());
@@ -758,7 +764,9 @@ impl App {
                 session.purpose = purpose;
                 session.tool_keys = std::sync::Arc::new(self.settings.keys.tools.clone());
                 if purpose == Purpose::Screenshot && self.settings.annotate {
-                    session.redact_image = self.load_redact_image();
+                    self.look_for_redact_image();
+                    let (image, hint) = self.redact_picture.now(&self.settings);
+                    (session.redact_image, session.redact_hint) = (image, hint);
                 }
                 self.sessions.push(session);
             }
@@ -788,30 +796,13 @@ impl App {
         None
     }
 
-    /// The image redaction tool's picture, if one is set and can be read.
-    fn load_redact_image(&mut self) -> Option<RedactImage> {
-        let path = PathBuf::from(self.settings.redact_image.trim());
-        if path.as_os_str().is_empty() {
-            return None;
-        }
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let cached = self
-            .redact_image
-            .as_ref()
-            .is_some_and(|(p, m, _)| *p == path && *m == modified);
-        if !cached {
-            match RedactImage::load(&path, false) {
-                Ok(img) => self.redact_image = Some((path, modified, img)),
-                Err(e) => {
-                    eprintln!("redaction image: {e}");
-                    self.redact_image = None;
-                    return None;
-                }
-            }
-        }
-        let mut img = self.redact_image.as_ref()?.2.clone();
-        img.stretch = self.settings.redact_stretch;
-        Some(img)
+    /// Loads the image redaction tool's picture in the background, if one is
+    /// set and it's new or has changed.
+    fn look_for_redact_image(&self) {
+        let proxy = Mutex::new(self.proxy.clone());
+        self.redact_picture.look(&self.settings, move |looked| {
+            let _ = proxy.lock().unwrap().send_event(UserEvent::RedactImage(looked));
+        });
     }
 
     fn end_capture(&mut self, event_loop: &ActiveEventLoop, index: usize, outcome: Outcome) {
@@ -2078,6 +2069,14 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 self.report(event_loop, msg, is_error);
             }
+            UserEvent::RedactImage(looked) => {
+                if self.redact_picture.looked(looked, &self.settings) {
+                    let (image, hint) = self.redact_picture.now(&self.settings);
+                    for s in &mut self.sessions {
+                        s.set_redact_image(image.clone(), hint);
+                    }
+                }
+            }
             UserEvent::ThumbnailReady => {
                 if let Some(w) = &self.main_window {
                     w.window.request_redraw();
@@ -2794,7 +2793,7 @@ fn main() {
         trimmed: false,
         last_upload: None,
         toast_after_upload: HashMap::new(),
-        redact_image: None,
+        redact_picture: Default::default(),
         capture_at: None,
         record_at: None,
         restore_main_window: false,
