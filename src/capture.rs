@@ -129,13 +129,47 @@ fn capture_placed(cursor: bool) -> Result<Vec<(Shot, Rect)>, xcap::XCapError> {
     Ok(shots.into_iter().map(|(s, _)| s).zip(untangle(&monitors)).collect())
 }
 
+/// Where each of `monitors` is and its size, as the platform places windows:
+/// in physical pixels, or points on macOS.
+pub fn monitor_bounds(monitors: &[xcap::Monitor]) -> Vec<Result<Rect, xcap::XCapError>> {
+    // xcap divides them by the desktop's scale on X11, where everything's in
+    // pixels, and rounds down, so multiplying again doesn't undo it.
+    #[cfg(target_os = "linux")]
+    let x11 = if crate::portal::wayland() {
+        Vec::new()
+    } else {
+        crate::x11::Screen::connect()
+            .inspect_err(|e| eprintln!("can't ask X11 where the monitors are: {e}"))
+            .map_or_else(|_| Vec::new(), |screen| screen.monitors_by_output())
+    };
+    monitors
+        .iter()
+        .map(|m| {
+            #[cfg(target_os = "linux")]
+            if let Some(rect) = on_output(&x11, m.id()?) {
+                return Ok(rect);
+            }
+            Ok(Rect { x: m.x()?, y: m.y()?, w: m.width()?, h: m.height()? })
+        })
+        .collect()
+}
+
+/// The monitor on `output`, of those X11 gives.
+#[cfg(target_os = "linux")]
+fn on_output(monitors: &[(Vec<u32>, Rect)], output: u32) -> Option<Rect> {
+    monitors.iter().find(|(outputs, _)| outputs.contains(&output)).map(|(_, rect)| *rect)
+}
+
 /// Each monitor's picture, and its scale.
 fn capture_monitors() -> Result<Vec<(Shot, f64)>, xcap::XCapError> {
     #[cfg(windows)]
     let hdr = crate::hdr::displays();
-    xcap::Monitor::all()?
+    let monitors = xcap::Monitor::all()?;
+    monitors
         .iter()
-        .map(|m| {
+        .zip(monitor_bounds(&monitors))
+        .map(|(m, bounds)| {
+            let bounds = bounds?;
             #[cfg(windows)]
             let image = monitor_image(m, &hdr)?;
             #[cfg(not(windows))]
@@ -147,8 +181,8 @@ fn capture_monitors() -> Result<Vec<(Shot, f64)>, xcap::XCapError> {
                 1.0
             };
             let pos = (
-                (m.x()? as f32 * scale).round() as i32,
-                (m.y()? as f32 * scale).round() as i32,
+                (bounds.x as f32 * scale).round() as i32,
+                (bounds.y as f32 * scale).round() as i32,
             );
             Ok((Shot { image, pos }, scale as f64))
         })
@@ -180,8 +214,8 @@ fn grab_monitor(m: &xcap::Monitor, cursor: bool) -> Result<RgbaImage, String> {
     let mut image = monitor_image(m, &crate::hdr::displays()).map_err(failure)?;
     #[cfg(not(windows))]
     let mut image = monitor_image(m).map_err(failure)?;
-    if cursor && let (Ok(x), Ok(y)) = (m.x(), m.y()) {
-        draw_cursor(&mut crate::cursor::Cursors::new(), &mut image, (x, y));
+    if cursor && let Some(Ok(at)) = monitor_bounds(std::slice::from_ref(m)).pop() {
+        draw_cursor(&mut crate::cursor::Cursors::new(), &mut image, (at.x, at.y));
     }
     Ok(image)
 }
@@ -560,7 +594,8 @@ pub fn displays() -> Vec<DisplayInfo> {
     };
     let mut list: Vec<_> = monitors
         .iter()
-        .filter_map(|m| {
+        .zip(monitor_bounds(&monitors))
+        .filter_map(|(m, rect)| {
             let name = m
                 .friendly_name()
                 .ok()
@@ -570,12 +605,7 @@ pub fn displays() -> Vec<DisplayInfo> {
             Some(DisplayInfo {
                 id: m.id().ok()?,
                 name,
-                rect: Rect {
-                    x: m.x().ok()?,
-                    y: m.y().ok()?,
-                    w: m.width().ok()?,
-                    h: m.height().ok()?,
-                },
+                rect: rect.ok()?,
                 primary: m.is_primary().unwrap_or(false),
             })
         })
@@ -674,26 +704,28 @@ fn active_display(cursor: bool) -> Result<(RgbaImage, Option<String>, Option<Str
     let monitors = xcap::Monitor::all().map_err(failure)?;
     let displays: Vec<DisplayInfo> = monitors
         .iter()
-        .filter_map(|m| {
+        .zip(monitor_bounds(&monitors))
+        .filter_map(|(m, rect)| {
             Some(DisplayInfo {
                 id: m.id().ok()?,
                 name: m.name().unwrap_or_default(),
-                rect: Rect {
-                    x: m.x().ok()?,
-                    y: m.y().ok()?,
-                    w: m.width().ok()?,
-                    h: m.height().ok()?,
-                },
+                rect: rect.ok()?,
                 primary: m.is_primary().unwrap_or(false),
             })
         })
         .collect();
     let window = focused_window();
     let (process, title) = window.as_ref().map_or((None, None), names);
-    let on = window
-        .as_ref()
-        .and_then(|w| w.current_monitor().ok())
-        .and_then(|m| m.id().ok());
+    let on = window.as_ref().and_then(|w| {
+        // On X11 xcap compares the window with monitors divided by the scale
+        // (see `monitor_bounds`), and takes one's left edge for its top.
+        #[cfg(target_os = "linux")]
+        if !crate::portal::wayland() {
+            let frame = Rect { x: w.x().ok()?, y: w.y().ok()?, w: w.width().ok()?, h: w.height().ok()? };
+            return most_on(&displays, frame);
+        }
+        w.current_monitor().ok()?.id().ok()
+    });
     // The compositor named the output, but couldn't copy it.
     #[cfg(target_os = "linux")]
     let (on, process, title) = match wayland {
@@ -710,6 +742,14 @@ fn active_display(cursor: bool) -> Result<(RgbaImage, Option<String>, Option<Str
         .find(|m| m.id().is_ok_and(|i| i == id))
         .ok_or("that display is no longer connected")?;
     Ok((grab_monitor(monitor, cursor)?, process, title))
+}
+
+/// The display that most of `window` is on, if any of it is on one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn most_on(displays: &[DisplayInfo], window: Rect) -> Option<u32> {
+    let shown = |d: &DisplayInfo| d.rect.intersect(&window).map_or(0, |r| r.w as u64 * r.h as u64);
+    let most = displays.iter().filter(|d| shown(d) > 0).max_by_key(|d| shown(d))?;
+    Some(most.id)
 }
 
 /// Which of `displays` is the active one: `focused` (the focused window's),
@@ -892,6 +932,56 @@ mod tests {
         assert_eq!(out.dimensions(), (4, 2));
         assert_eq!(out.get_pixel(1, 0), &Rgba([255, 0, 0, 255]));
         assert_eq!(out.get_pixel(2, 1), &Rgba([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_window_is_on_the_display_with_most_of_it() {
+        let display = |id, x, y, w, h| DisplayInfo {
+            id,
+            name: String::new(),
+            rect: Rect { x, y, w, h },
+            primary: id == 1,
+        };
+        // One beside the main one, further right than it is tall, and one below.
+        let displays = [
+            display(1, 0, 0, 2560, 1440),
+            display(2, 2560, 0, 1920, 1080),
+            display(3, 0, 1440, 1920, 1080),
+        ];
+        let window = |x, y| Rect { x, y, w: 800, h: 600 };
+        assert_eq!(most_on(&displays, window(100, 100)), Some(1));
+        assert_eq!(most_on(&displays, window(2700, 100)), Some(2));
+        assert_eq!(most_on(&displays, window(2300, 100)), Some(2));
+        assert_eq!(most_on(&displays, window(2000, 100)), Some(1));
+        assert_eq!(most_on(&displays, window(100, 1300)), Some(3));
+        assert_eq!(most_on(&displays, window(9000, 0)), None);
+    }
+
+    /// On an X server with a scale set (`Xft.dpi`), monitors are where
+    /// xrandr has them, and the active one is the focused window's, if one
+    /// is focused: `cargo test x11_ -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn x11_places_scaled_monitors_in_pixels() {
+        assert!(!crate::portal::wayland(), "needs an X11 session");
+        let by_place = |mut rects: Vec<Rect>| {
+            rects.sort_by_key(|r| (r.x, r.y));
+            rects
+        };
+        let monitors = by_place(crate::x11::Screen::connect().unwrap().monitors());
+        println!("{monitors:?} at {}", xcap::Monitor::all().unwrap()[0].scale_factor().unwrap());
+        assert_eq!(by_place(displays().iter().map(|d| d.rect).collect()), monitors);
+        let shots = capture_placed(false).unwrap();
+        assert_eq!(by_place(shots.iter().map(|(_, rect)| *rect).collect()), monitors);
+        if let Some(w) = focused_window() {
+            let frame = Rect { x: w.x().unwrap(), y: w.y().unwrap(), w: w.width().unwrap(), h: w.height().unwrap() };
+            let on = monitors.iter().max_by_key(|m| m.intersect(&frame).map_or(0, |r| r.w * r.h)).unwrap();
+            println!("focused: {frame:?}, on {on:?}");
+            let (image, ..) = active_display(false).unwrap();
+            let shot = shots.iter().find(|(_, rect)| rect == on).unwrap();
+            assert!(image == shot.0.image, "another display's picture");
+        }
     }
 
     #[test]

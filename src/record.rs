@@ -508,15 +508,12 @@ fn area_for(rect: Rect) -> Result<Area, String> {
 /// `area_for` with xcap's monitors.
 fn xcap_area_for(rect: Rect) -> Result<Area, String> {
     let monitors = Monitor::all().map_err(|e| format!("couldn't list monitors: {e}"))?;
+    let bounds = crate::capture::monitor_bounds(&monitors);
     let bounds = monitors
         .into_iter()
-        .filter_map(|m| {
-            let bounds = Rect {
-                x: m.x().ok()?,
-                y: m.y().ok()?,
-                w: m.width().ok()?,
-                h: m.height().ok()?,
-            };
+        .zip(bounds)
+        .filter_map(|(m, bounds)| {
+            let bounds = bounds.ok()?;
             // macOS gives monitors in points. The selection is in the pixels
             // `capture::capture_all` puts monitors in (each at its point
             // position times its own scale, then untangled below), as are
@@ -749,9 +746,21 @@ impl ScreenFrames {
                         };
                         #[cfg(not(target_os = "macos"))]
                         let (ask, within) = (region, whole);
-                        let shot = monitor
-                            .capture_region(ask.x as u32, ask.y as u32, ask.w, ask.h)
-                            .map_err(crate::capture::failure)?;
+                        // On X11 xcap refuses regions past the monitor's
+                        // size divided by the scale.
+                        #[cfg(target_os = "linux")]
+                        let (whole_monitor, within) = match crate::portal::wayland() {
+                            true => (false, within),
+                            false => (true, region),
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let whole_monitor = false;
+                        let shot = if whole_monitor {
+                            monitor.capture_image()
+                        } else {
+                            monitor.capture_region(ask.x as u32, ask.y as u32, ask.w, ask.h)
+                        }
+                        .map_err(crate::capture::failure)?;
                         crop_into(&shot, shot.dimensions(), within, &mut first, size.0, at);
                         let id = monitor.id().map_err(|e| e.to_string())?;
                         let (recorder, frames) = take_recorder(monitor, id)?;
@@ -1225,6 +1234,25 @@ mod tests {
             assert_eq!(left.as_deref(), (!abort).then_some("all of it"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The far corner of each monitor of an X server with a scale set
+    /// (`Xft.dpi`) can be recorded, as itself: `cargo test x11_ --
+    /// --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn x11_records_to_the_edge_of_scaled_monitors() {
+        assert!(!crate::portal::wayland(), "needs an X11 session");
+        for m in crate::x11::Screen::connect().unwrap().monitors() {
+            let corner = Rect { x: m.right() - 200, y: m.bottom() - 100, w: 200, h: 100 };
+            let area = area_for(corner).unwrap();
+            assert_eq!(area.rect, corner);
+            let frames = ScreenFrames::start(&area, 30, false).unwrap();
+            let (image, ..) = crate::capture::grab(&crate::capture::Target::Region(corner), false).unwrap();
+            assert!(frames.picture() == image, "{m:?}");
+            frames.release();
+        }
     }
 
     /// However many are started at once, and whether or not their files are

@@ -48,7 +48,7 @@ pub fn wanted(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
     wayland && std::env::var_os("DISPLAY").is_some()
 }
 
-/// A connection to XWayland. Positions and sizes on it are in its pixels.
+/// A connection to XWayland, or to the X server itself on X11. Positions and sizes on it are in its pixels.
 pub struct Screen {
     conn: Arc<XCBConnection>,
     screen_num: usize,
@@ -119,6 +119,11 @@ impl Screen {
 
     /// The monitors, as xrandr lists them.
     pub fn monitors(&self) -> Vec<capture::Rect> {
+        self.monitors_by_output().into_iter().map(|(_, rect)| rect).collect()
+    }
+
+    /// The monitors, with the ids of the outputs each is on (xcap's ids).
+    pub fn monitors_by_output(&self) -> Vec<(Vec<u32>, capture::Rect)> {
         let reply = (|| {
             self.conn.randr_query_version(1, 5).ok()?.reply().ok()?;
             self.conn
@@ -130,11 +135,14 @@ impl Screen {
         reply.map_or_else(Vec::new, |r| {
             r.monitors
                 .iter()
-                .map(|m| capture::Rect {
-                    x: m.x as i32,
-                    y: m.y as i32,
-                    w: m.width as u32,
-                    h: m.height as u32,
+                .map(|m| {
+                    let rect = capture::Rect {
+                        x: m.x as i32,
+                        y: m.y as i32,
+                        w: m.width as u32,
+                        h: m.height as u32,
+                    };
+                    (m.outputs.clone(), rect)
                 })
                 .collect()
         })

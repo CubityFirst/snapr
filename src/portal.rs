@@ -52,7 +52,7 @@ pub fn gnome() -> bool {
 }
 
 /// As xcap decides whether to capture through the portal.
-fn wayland() -> bool {
+pub fn wayland() -> bool {
     std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland")
         || std::env::var("WAYLAND_DISPLAY").is_ok_and(|d| d.to_lowercase().contains("wayland"))
 }
