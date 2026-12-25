@@ -801,7 +801,7 @@ fn save(image: &RgbaImage) -> Option<(String, bool)> {
     if path.extension().is_none() {
         path.set_extension("png");
     }
-    Some(match image.save(&path) {
+    Some(match crate::output::save_image(&path, image) {
         Ok(()) => (format!("Saved to {}", path.display()), false),
         Err(e) => (format!("Couldn't save {}: {e}", path.display()), true),
     })
