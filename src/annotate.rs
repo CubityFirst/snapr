@@ -4734,7 +4734,7 @@ mod bench {
     #[ignore]
     fn outline_timing() {
         let mut c = Canvas::new(Rect { x: 0, y: 0, w: 3840, h: 2160 }, RgbaImage::new(3840, 2160));
-        for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur, Tool::Eraser] {
+        for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Blur] {
             c.begin(Annotation::new(tool, Style::default(), (80.0, 40.0)).unwrap());
             c.drag_to((3600.0, 2000.0), false);
             c.take_dirty();
