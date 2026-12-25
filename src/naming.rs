@@ -631,7 +631,7 @@ mod tests {
             let taken = numbered(1..=files);
             let (path, asked) = pick(&n, &taken);
             assert_eq!(path, first_free(&taken), "{files} taken");
-            assert!(asked <= (files + 1).max(64) + 8 && asked < 100, "{files} taken: asked {asked}");
+            assert!(asked < 100 && (files >= 64 || asked == files + 1), "{files} taken: asked {asked}");
         }
         // Deleted ones up to IN_ORDER are used again, however many follow.
         for files in [40, 64, 1000] {
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn random_names_that_ran_out_get_numbers() {
         let n = naming("%rna{2}", "%rn");
-        // Every plain name, and most numbered ones, whatever was drawn.
+        // Every plain name, and up to -300, whatever was drawn.
         let taken = |p: &Path| {
             let stem = p.file_stem().unwrap().to_str().unwrap();
             stem.split_once('-').is_none_or(|(_, n)| n.parse::<u32>().unwrap() <= 300)
