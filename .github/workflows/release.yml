@@ -77,9 +77,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Dependencies compiled on main by release-cache.yml. A tag can read
+      # main's caches but not another tag's, so it saves none of its own.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
