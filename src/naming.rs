@@ -215,92 +215,6 @@ fn repeat_count(s: &str) -> Option<(usize, &str)> {
     Some((inside.parse().ok()?, tail))
 }
 
-/// Converts a template from the old `{random}`-style syntax, so existing
-/// settings keep working. Templates without `{...}` come back unchanged.
-pub fn migrate_legacy(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(start) = rest.find('{') {
-        let Some(len) = rest[start..].find('}') else {
-            break;
-        };
-        let end = start + len;
-        out.push_str(&rest[..start]);
-        let token = &rest[start + 1..end];
-        let (name, arg) = token
-            .split_once(':')
-            .map_or((token, None), |(n, a)| (n, Some(a)));
-        let converted = match (name, arg) {
-            ("random", n) => format!("%rna{{{}}}", n.unwrap_or("10")),
-            ("random_number", n) => format!("%rn{{{}}}", n.unwrap_or("6")),
-            ("random_hex", n) => format!("%rx{{{}}}", n.unwrap_or("8")),
-            ("counter", Some(n)) => format!("%i{{{n}}}"),
-            ("date" | "time", Some(fmt)) => strftime_to_tokens(fmt),
-            _ => match name {
-                "guid" => "%guid",
-                "counter" => "%i",
-                "process" => "%pn",
-                "title" => "%t",
-                "width" => "%width",
-                "height" => "%height",
-                "user" => "%un",
-                "computer" => "%cn",
-                "date" => "%y-%mo",
-                "time" => "%h-%mi-%s",
-                "year" => "%y",
-                "yy" => "%yy",
-                "month" => "%mo",
-                "month_name" => "%mon",
-                "week" => "%wy",
-                "weekday" => "%w",
-                "day" => "%d",
-                "hour" => "%h",
-                "minute" => "%mi",
-                "second" => "%s",
-                "ms" => "%ms",
-                "ampm" => "%pm",
-                "unix" => "%unix",
-                // Not an old placeholder, e.g. the {4} of %i{4}.
-                _ => &rest[start..=end],
-            }
-            .to_string(),
-        };
-        out.push_str(&converted);
-        rest = &rest[end + 1..];
-    }
-    out + rest
-}
-
-/// Maps the strftime codes of the old `{date:FMT}` onto tokens.
-fn strftime_to_tokens(fmt: &str) -> String {
-    let mut out = String::new();
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        out.push_str(match chars.next() {
-            Some('Y') => "%y",
-            Some('y') => "%yy",
-            Some('m') => "%mo",
-            Some('B') => "%mon",
-            Some('b') => "%mon2",
-            Some('d') => "%d",
-            Some('H') => "%h",
-            Some('M') => "%mi",
-            Some('S') => "%s",
-            Some('p') => "%pm",
-            Some('A') => "%w",
-            Some('a') => "%w2",
-            Some('V') => "%wy",
-            Some('s') => "%unix",
-            _ => "",
-        });
-    }
-    out
-}
-
 fn random(len: usize, charset: &[u8]) -> String {
     (0..len)
         .map(|_| charset[fastrand::usize(..charset.len())] as char)
@@ -730,17 +644,6 @@ mod tests {
     fn rejects_bad_counts() {
         assert!("%ra{0}".parse::<Template>().is_err());
         assert!("%rn{65}".parse::<Template>().is_err());
-    }
-
-    #[test]
-    fn migrates_old_templates() {
-        assert_eq!(migrate_legacy("{random}"), "%rna{10}");
-        assert_eq!(migrate_legacy("{date}/{random:6}"), "%y-%mo/%rna{6}");
-        assert_eq!(
-            migrate_legacy("{process}/{date:%Y/%m}_{counter:3}"),
-            "%pn/%y/%mo_%i{3}"
-        );
-        assert_eq!(migrate_legacy("plain_%rn{4}"), "plain_%rn{4}");
     }
 
     #[test]

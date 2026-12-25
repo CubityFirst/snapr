@@ -6,7 +6,7 @@ use livesplit_hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
 
 use crate::annotate::Tool;
-use crate::naming::{Naming, Template, migrate_legacy};
+use crate::naming::{Naming, Template};
 use crate::pomf::PomfTarget;
 use crate::atomic;
 use crate::upload::{Body, Progress, S3Target, Target, encode_path};
@@ -826,7 +826,6 @@ impl Settings {
             ),
             Ok(Some(text)) => match toml::from_str::<Self>(&text) {
                 Ok(mut s) => {
-                    s.migrate_templates();
                     // Saved, or the new ids would change every launch and
                     // lose track of what was uploaded under them.
                     if s.fix_duplicate_ids() > 0
@@ -859,16 +858,6 @@ impl Settings {
             }
         }
         fixed
-    }
-
-    /// Rewrites templates from the old `{random}` syntax to ShareX's `%rna{10}`.
-    fn migrate_templates(&mut self) {
-        for t in [&mut self.subfolder, &mut self.file_name]
-            .into_iter()
-            .chain(self.uploads.iter_mut().map(|u| &mut u.key_template))
-        {
-            *t = migrate_legacy(t);
-        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -1157,6 +1146,19 @@ mod tests {
             assert!(s.save_to(&path).is_err());
         });
         assert_eq!(Settings::load_from(Some(&path)).0.subfolder, "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Braces in a name are only text, unless they follow a placeholder.
+    #[test]
+    fn braces_in_templates_are_kept() {
+        let dir = std::env::temp_dir().join(format!("snapr-settings-{}", fastrand::u64(..)));
+        let path = dir.join("config.toml");
+        atomic::write(&path, "subfolder = \"{date}\"\nfile_name = \"{user} %rn{4}\"\n").unwrap();
+        let s = Settings::load_from(Some(&path)).0;
+        assert_eq!((s.subfolder.as_str(), s.file_name.as_str()), ("{date}", "{user} %rn{4}"));
+        s.subfolder.parse::<Template>().unwrap();
+        s.file_name.parse::<Template>().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
