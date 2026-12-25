@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use image::RgbaImage;
 use tiny_skia::{
-    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
+    BlendMode, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint,
     Stroke, StrokeDash, Transform,
 };
 
@@ -991,6 +991,46 @@ impl Annotation {
             _ => self.stroke_width() / 2.0 + 2.0,
         };
         area_around(pts, pad)
+    }
+
+    /// The areas [`Self::draw_active`] can touch, in global pixels: for a big
+    /// outline, along its lines and not what's inside it.
+    fn active_areas(&self) -> Vec<Rect> {
+        let mut areas = Vec::new();
+        let pad = self.stroke_width() / 2.0 + 2.0;
+        let corners = |a: &Point, b: &Point| {
+            tiny_skia::Rect::from_ltrb(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+        };
+        match &self.shape {
+            Shape::Line(..) | Shape::Arrow(..) => {
+                let (lines, heads) = self.ring_shape().unwrap_or_default();
+                lines.iter().for_each(|p| add_areas_along(&mut areas, p, pad));
+                for head in heads {
+                    let b = head.bounds();
+                    add_area(&mut areas, area_around([(b.left(), b.top()), (b.right(), b.bottom())], 2.0));
+                }
+            }
+            Shape::Ellipse(a, b) => {
+                if let Some(path) = corners(a, b).and_then(PathBuilder::from_oval) {
+                    add_areas_along(&mut areas, &path, pad);
+                }
+            }
+            Shape::Rect(a, b)
+            | Shape::Blur(a, b)
+            | Shape::Pixelate(a, b)
+            | Shape::ClipSelect(a, b)
+            | Shape::TextSelect(a, b) => {
+                // The dashed outlines are thinner than any box's.
+                if let Some(path) = corners(a, b).map(PathBuilder::from_rect) {
+                    add_areas_along(&mut areas, &path, pad);
+                }
+            }
+            _ => {}
+        }
+        if areas.is_empty() {
+            areas.push(self.bounds());
+        }
+        areas
     }
 
     /// The colour it's drawn in, and how its lines are.
@@ -2107,7 +2147,7 @@ fn copy_rect(src: &Pixmap, dst: &mut Pixmap, r: Rect) {
 }
 
 /// The pixels of `r` (within the pixmap), row after row.
-pub fn cut(pm: &Pixmap, r: Rect) -> Vec<u8> {
+fn cut(pm: &Pixmap, r: Rect) -> Vec<u8> {
     let (stride, len) = (pm.width() as usize * 4, r.w as usize * 4);
     let mut out = Vec::with_capacity(len * r.h as usize);
     for y in r.y as usize..r.bottom() as usize {
@@ -2138,15 +2178,56 @@ fn area_around(pts: impl IntoIterator<Item = Point>, pad: f32) -> Rect {
     )
 }
 
-fn union(a: Option<Rect>, b: Rect) -> Rect {
-    let Some(a) = a else { return b };
-    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-    let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0) as u32,
-        h: (y1 - y0) as u32,
+/// How many pixels are redrawn and sent to the GPU in the time it takes to
+/// send one more area, however small.
+const AREA_COST: u64 = 16_384;
+
+fn pixels(r: Rect) -> u64 {
+    r.w as u64 * r.h as u64
+}
+
+/// Adds `r` to `areas`, as one with any it's quicker to redraw and send
+/// together with.
+fn add_area(areas: &mut Vec<Rect>, mut r: Rect) {
+    let together = |a: &Rect, r: Rect| pixels(a.union(&r)) <= pixels(*a) + pixels(r) + AREA_COST;
+    while let Some(i) = areas.iter().position(|a| together(a, r)) {
+        r = areas.swap_remove(i).union(&r);
+    }
+    areas.push(r);
+}
+
+/// Adds the areas within `pad` of the lines of `path`.
+fn add_areas_along(areas: &mut Vec<Rect>, path: &Path, pad: f32) {
+    // A curve stays inside the hull of its control points, so halve it until
+    // that's small.
+    fn add(areas: &mut Vec<Rect>, piece: [Point; 4], pad: f32, halvings: u32) {
+        let area = area_around(piece, pad);
+        if halvings == 0 || pixels(area) <= AREA_COST {
+            return add_area(areas, area);
+        }
+        let (a, b) = split(piece, 0.5);
+        add(areas, a, pad, halvings - 1);
+        add(areas, b, pad, halvings - 1);
+    }
+    let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
+    for segment in path.segments() {
+        let point = |p: tiny_skia::Point| (p.x, p.y);
+        let line = |to: Point| [at, lerp(at, to, 1.0 / 3.0), lerp(at, to, 2.0 / 3.0), to];
+        let piece = match segment {
+            PathSegment::MoveTo(p) => {
+                (start, at) = (point(p), point(p));
+                continue;
+            }
+            PathSegment::LineTo(p) => line(point(p)),
+            PathSegment::QuadTo(c, p) => {
+                let (c, p) = (point(c), point(p));
+                [at, lerp(at, c, 2.0 / 3.0), lerp(p, c, 2.0 / 3.0), p]
+            }
+            PathSegment::CubicTo(c1, c2, p) => [at, point(c1), point(c2), point(p)],
+            PathSegment::Close => line(start),
+        };
+        add(areas, piece, pad, 8);
+        at = piece[3];
     }
 }
 
@@ -2189,9 +2270,9 @@ pub struct Canvas {
     /// The annotation being bent or moved, if any.
     editing: Option<Edit>,
     /// Where the active annotation was last drawn (local pixels).
-    active_area: Option<Rect>,
-    /// Area of `frame` changed since the last `take_dirty` (local pixels).
-    dirty: Option<Rect>,
+    active_areas: Vec<Rect>,
+    /// Areas of `frame` changed since the last `take_dirty` (local pixels).
+    dirty: Vec<Rect>,
     /// The active annotation moved but `frame` doesn't show it yet. Drags
     /// only update the shape; it's redrawn once per frame in `take_dirty`,
     /// however many mouse events arrive in between.
@@ -2318,13 +2399,13 @@ impl Canvas {
             typing: false,
             caret: 0,
             anchor: None,
-            active_area: None,
-            dirty: Some(Rect {
+            active_areas: Vec::new(),
+            dirty: vec![Rect {
                 x: 0,
                 y: 0,
                 w: rect.w,
                 h: rect.h,
-            }),
+            }],
         }
     }
 
@@ -2357,6 +2438,12 @@ impl Canvas {
         .intersect(&self.bounds())
     }
 
+    /// The areas the active annotation can touch, in canvas pixels.
+    fn local_active_areas(&self) -> Vec<Rect> {
+        let areas = self.active.iter().flat_map(Annotation::active_areas);
+        areas.filter_map(|r| self.local(r)).collect()
+    }
+
     /// Redraws everything from the base image.
     fn replay(&mut self) {
         let origin = self.origin();
@@ -2365,7 +2452,6 @@ impl Canvas {
             a.draw(&mut self.committed, origin);
         }
         self.frame = self.committed.clone();
-        self.active_area = None;
         let selection = self.selection();
         if let Some(a) = &self.active {
             if let Some(sel) = selection {
@@ -2375,10 +2461,10 @@ impl Canvas {
             if self.typing {
                 a.draw_typing(&mut self.frame, origin, self.caret);
             }
-            self.active_area = self.local(a.bounds());
         }
+        self.active_areas = self.local_active_areas();
         self.shown = self.to_show();
-        self.dirty = Some(self.bounds());
+        self.dirty = vec![self.bounds()];
     }
 
     /// The freehand stroke being drawn, in canvas pixels, if one is.
@@ -2469,18 +2555,19 @@ impl Canvas {
                 return;
             }
             if let Some(area) = self.refresh_tail(shown) {
-                self.active_area = Some(union(self.active_area, area));
-                self.dirty = Some(union(self.dirty, area));
+                add_area(&mut self.active_areas, area);
+                add_area(&mut self.dirty, area);
                 return;
             }
         }
-        let new_area = self.active.as_ref().and_then(|a| self.local(a.bounds()));
-        let area = match (self.active_area, new_area) {
-            (Some(old), Some(new)) => Some(union(Some(old), new)),
-            (a, b) => a.or(b),
-        };
-        if let Some(area) = area {
-            copy_rect(&self.committed, &mut self.frame, area);
+        // Where it was, and where it is now.
+        let now = self.local_active_areas();
+        let mut areas = std::mem::replace(&mut self.active_areas, now.clone());
+        now.into_iter().for_each(|r| add_area(&mut areas, r));
+        if !areas.is_empty() {
+            for &r in &areas {
+                copy_rect(&self.committed, &mut self.frame, r);
+            }
             let selection = self.selection();
             if let Some(a) = &self.active {
                 if let Some(sel) = selection {
@@ -2491,9 +2578,8 @@ impl Canvas {
                     a.draw_typing(&mut self.frame, (self.rect.x, self.rect.y), self.caret);
                 }
             }
-            self.dirty = Some(union(self.dirty, area));
+            areas.into_iter().for_each(|r| add_area(&mut self.dirty, r));
         }
-        self.active_area = new_area;
     }
 
     pub fn begin(&mut self, mut annotation: Annotation) {
@@ -2958,7 +3044,7 @@ impl Canvas {
         a.draw(&mut self.committed, (self.rect.x, self.rect.y));
         if let Some(area) = self.local(a.bounds()) {
             copy_rect(&self.committed, &mut self.frame, area);
-            self.dirty = Some(union(self.dirty, area));
+            add_area(&mut self.dirty, area);
         }
         self.undo.push(self.annotations.clone());
         self.redo.clear();
@@ -3000,13 +3086,13 @@ impl Canvas {
         }
     }
 
-    /// The changed area since the last call (local pixels), plus the frame.
-    pub fn take_dirty(&mut self) -> Option<(Rect, &Pixmap)> {
+    /// The areas changed since the last call (local pixels), plus the frame.
+    pub fn take_dirty(&mut self) -> Option<(Vec<Rect>, &Pixmap)> {
         if self.stale {
             self.refresh_active();
         }
-        let r = self.dirty.take()?;
-        Some((r, &self.frame))
+        let areas = std::mem::take(&mut self.dirty);
+        (!areas.is_empty()).then_some((areas, &self.frame))
     }
 
     /// Copies the annotated pixels over `dst`, an image of the global region
@@ -3836,9 +3922,11 @@ mod tests {
             let (now, later) = left.split_at(rng.usize(1..6).min(left.len()));
             left = later;
             now.iter().for_each(|&p| c.drag_to(p, false));
-            if let Some((r, frame)) = c.take_dirty() {
-                sent += r.w as u64 * r.h as u64;
-                paste(&mut screen, &cut(frame, r), r);
+            if let Some((areas, frame)) = c.take_dirty() {
+                for r in areas {
+                    sent += pixels(r);
+                    paste(&mut screen, &cut(frame, r), r);
+                }
             }
             let mut whole = c.committed.clone();
             c.active.as_ref().unwrap().draw(&mut whole, c.origin());
