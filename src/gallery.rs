@@ -1696,15 +1696,16 @@ mod tests {
         g.selected = Some(gone.clone());
         g.picked = vec![rest[0].clone(), gone.clone()];
 
-        std::fs::remove_file(&gone).unwrap();
-        g.refresh();
         let button = |pressed| egui::Event::PointerButton {
             pos: pos2(5.0, 5.0),
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
+        // Held first: a quick check could be done before the click began.
         run(&ctx, &mut gallery_ui(&mut g), vec![vec![button(true)]]);
+        std::fs::remove_file(&gone).unwrap();
+        g.refresh();
         run_until(&ctx, &mut g, |g| g.any_gone);
         run(&ctx, &mut gallery_ui(&mut g), vec![]);
         assert_eq!(g.items.len(), 4);
