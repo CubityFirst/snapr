@@ -400,14 +400,9 @@ mod tests {
         form.expanded = Some(r2.id.clone());
         fastrand::seed(42);
         let before = fastrand::get_seed();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0))),
-            ..Default::default()
-        };
-        egui::Context::default()
-            .run_ui(input, |ui| form.destinations_ui(ui, &mut Vec::new()))
-            .textures_delta
-            .clear();
+        crate::preview::lay_out(&egui::Context::default(), [900.0, 900.0], Vec::new(), |ui| {
+            form.destinations_ui(ui, &mut Vec::new())
+        });
         assert_eq!(fastrand::get_seed(), before);
     }
 
@@ -415,7 +410,7 @@ mod tests {
     /// over: the last one to the top, then the (new) first to the bottom.
     #[test]
     fn drag_handle_reorders_uploads() {
-        use egui::{Event, PointerButton, Pos2, vec2};
+        use egui::{Event, PointerButton, vec2};
         let uploads: Vec<Upload> = ["a", "b", "c"]
             .into_iter()
             .map(|name| Upload { name: name.into(), ..Upload::default() })
@@ -423,12 +418,7 @@ mod tests {
         let mut form = Form::new(&Settings { uploads, ..Settings::default() });
         let ctx = egui::Context::default();
         let mut frame = |form: &mut Form, events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| form.destinations_ui(ui, &mut Vec::new())).textures_delta.clear();
+            crate::preview::lay_out(&ctx, [900.0, 900.0], events, |ui| form.destinations_ui(ui, &mut Vec::new()));
         };
         let names = |form: &Form| form.draft.uploads.iter().map(|u| u.name.clone()).collect::<Vec<_>>();
         let drag = |form: &mut Form, frame: &mut dyn FnMut(&mut Form, Vec<Event>), from: usize, to: usize, dy: f32| {

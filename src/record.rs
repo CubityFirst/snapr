@@ -1208,6 +1208,41 @@ pub fn save_as(file: &Path) -> SaveAs {
     }
 }
 
+/// Records `rect` to `file` in the temp folder for as long as `during` runs,
+/// for the tests that record the real screen.
+#[cfg(test)]
+fn record_live(file: &str, rect: Rect, audio: &[Source], hdr: bool, during: impl FnOnce(&mut Recording)) -> Recorded {
+    let out = std::env::temp_dir().join(file);
+    let _ = std::fs::remove_file(&out);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let began = Instant::now();
+    let done = Box::new(move |r| {
+        let _ = tx.send(r);
+    });
+    let mut rec =
+        Recording::start(rect, 30, &Default::default(), false, audio, true, hdr, false, save_as(&out), done).unwrap();
+    println!("started in {:?}", began.elapsed());
+    during(&mut rec);
+    rec.stop();
+    rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap().expect("not aborted")
+}
+
+/// Records two seconds with system audio to `file` in the temp folder,
+/// pausing in the middle.
+#[cfg(test)]
+fn record_with_a_pause(file: &str) {
+    let rect = Rect { x: 0, y: 0, w: 320, h: 200 };
+    let recorded = record_live(file, rect, &[Source::System], false, |rec| {
+        thread::sleep(Duration::from_secs(1));
+        rec.set_paused(true);
+        thread::sleep(Duration::from_millis(700));
+        rec.set_paused(false);
+        thread::sleep(Duration::from_secs(1));
+    });
+    assert_eq!(recorded.warning, None);
+    assert!(std::fs::metadata(&recorded.path).unwrap().len() > 1000);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,13 +1511,11 @@ mod tests {
         };
         let fps = 30;
         let (tx, frames) = std::sync::mpsc::sync_channel(0);
-        let stop = Arc::new(AtomicBool::new(false));
-        let sender_stop = stop.clone();
         let sender = thread::spawn(move || {
             // A different shade every 1/60 s, like a playing video.
             let started = Instant::now();
             // Blocks until taken, like xcap's recorder.
-            while !sender_stop.load(Ordering::Relaxed) {
+            loop {
                 let n = (started.elapsed().as_secs_f64() * 60.0) as u32;
                 let shade = (n * 7 % 256) as u8;
                 let raw = vec![shade; (region.w * region.h * 4) as usize];
@@ -1530,7 +1563,6 @@ mod tests {
         thread::sleep(Duration::from_millis(1500));
         flags.stop.store(true, Ordering::Relaxed);
         pumping.join().unwrap();
-        stop.store(true, Ordering::Relaxed);
         sender.join().unwrap();
 
         // Each frame is one flat shade, so its average brightness says which
@@ -1904,39 +1936,9 @@ mod tests {
     #[test]
     #[ignore]
     fn record_round_trip() {
-        let out = std::env::temp_dir().join("snapr-record-test.mp4");
-        let _ = std::fs::remove_file(&out);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            w: 321,
-            h: 201,
-        };
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[],
-            true,
-            false,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        thread::sleep(Duration::from_secs(1));
-        rec.stop();
-        let path = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .expect("not aborted")
-            .path;
-        assert!(std::fs::metadata(&path).unwrap().len() > 1000);
+        let rect = Rect { x: 0, y: 0, w: 321, h: 201 };
+        let recorded = record_live("snapr-record-test.mp4", rect, &[], false, |_| thread::sleep(Duration::from_secs(1)));
+        assert!(std::fs::metadata(&recorded.path).unwrap().len() > 1000);
     }
 
     /// Records a second of a region straddling the primary monitor's right
@@ -1969,32 +1971,10 @@ mod tests {
             println!("nothing to the right of the primary monitor; skipped");
             return;
         }
-        let out = std::env::temp_dir().join("snapr-across-test.mp4");
-        let _ = std::fs::remove_file(&out);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[],
-            true,
-            false,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        assert_eq!(rec.rect, rect);
-        thread::sleep(Duration::from_secs(1));
-        rec.stop();
-        let recorded = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .expect("not aborted");
+        let recorded = record_live("snapr-across-test.mp4", rect, &[], false, |rec| {
+            assert_eq!(rec.rect, rect);
+            thread::sleep(Duration::from_secs(1));
+        });
         assert_eq!(recorded.first_frame.dimensions(), (rect.w, rect.h));
         let dir = std::env::temp_dir();
         recorded.first_frame.save(dir.join("snapr-across-first.png")).unwrap();
@@ -2017,43 +1997,7 @@ mod tests {
     #[test]
     #[ignore]
     fn record_with_sound() {
-        let out = std::env::temp_dir().join("snapr-sound-test.mp4");
-        let _ = std::fs::remove_file(&out);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            w: 320,
-            h: 200,
-        };
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[Source::System],
-            true,
-            false,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        thread::sleep(Duration::from_secs(1));
-        rec.set_paused(true);
-        thread::sleep(Duration::from_millis(700));
-        rec.set_paused(false);
-        thread::sleep(Duration::from_secs(1));
-        rec.stop();
-        let recorded = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .expect("not aborted");
-        assert_eq!(recorded.warning, None);
-        assert!(std::fs::metadata(&recorded.path).unwrap().len() > 1000);
+        record_with_a_pause("snapr-sound-test.mp4");
     }
 }
 
@@ -2067,43 +2011,7 @@ mod webm_live {
     #[test]
     #[ignore]
     fn record_webm_with_sound() {
-        let out = std::env::temp_dir().join("snapr-sound-test.webm");
-        let _ = std::fs::remove_file(&out);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            w: 320,
-            h: 200,
-        };
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[Source::System],
-            true,
-            false,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        thread::sleep(Duration::from_secs(1));
-        rec.set_paused(true);
-        thread::sleep(Duration::from_millis(700));
-        rec.set_paused(false);
-        thread::sleep(Duration::from_secs(1));
-        rec.stop();
-        let recorded = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .expect("not aborted");
-        assert_eq!(recorded.warning, None);
-        assert!(std::fs::metadata(&recorded.path).unwrap().len() > 1000);
+        record_with_a_pause("snapr-sound-test.webm");
     }
 }
 
@@ -2134,33 +2042,9 @@ mod hdr_live {
             w: 640,
             h: 360,
         };
-        let out = std::env::temp_dir().join("snapr-hdr-test.mp4");
-        let _ = std::fs::remove_file(&out);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let began = Instant::now();
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[Source::System],
-            true,
-            true,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        println!("started in {:?}", began.elapsed());
-        thread::sleep(Duration::from_secs(3));
-        rec.stop();
-        let recorded = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .expect("not aborted");
+        let recorded = record_live("snapr-hdr-test.mp4", rect, &[Source::System], true, |_| {
+            thread::sleep(Duration::from_secs(3));
+        });
         println!("warning: {:?}", recorded.warning);
         println!("wrote {} ({} bytes)", recorded.path.display(), std::fs::metadata(&recorded.path).unwrap().len());
         assert_eq!(recorded.warning, None);
@@ -2184,30 +2068,9 @@ mod cursor_live {
             w: 240,
             h: 240,
         };
-        let out = std::env::temp_dir().join("snapr-cursor-test.mp4");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut rec = Recording::start(
-            rect,
-            30,
-            &Default::default(),
-            false,
-            &[],
-            true,
-            false,
-            false,
-            save_as(&out),
-            Box::new(move |r| {
-                let _ = tx.send(r);
-            }),
-        )
-        .unwrap();
-        thread::sleep(Duration::from_secs(1));
-        rec.stop();
-        let recorded = rx
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let recorded = record_live("snapr-cursor-test.mp4", rect, &[], false, |_| {
+            thread::sleep(Duration::from_secs(1));
+        });
         println!("recorded {}", recorded.path.display());
     }
 }

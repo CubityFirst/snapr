@@ -1224,9 +1224,8 @@ mod tests {
         ];
         for (name, dark, span, size) in shots {
             crate::preview::render(name, size, 1.0, |root| {
-                crate::theme::apply(root.ctx());
+                crate::preview::themed(root, dark);
                 root.ctx().data_mut(|d| d.insert_temp(egui::Id::new("stats-span"), span));
-                root.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::central_panel(root.style()).inner_margin(egui::Margin::symmetric(20, 16)))
                     .show(root, |ui| super::ui(ui, &stats));

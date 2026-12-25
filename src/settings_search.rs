@@ -438,26 +438,8 @@ mod tests {
 
     #[test]
     fn title_matches_come_first() {
-        let found = titles("folder");
-        assert_eq!(found[0], "Save folder");
-    }
-
-    /// Renders the sidebar with nothing typed and with "wo" typed to
-    /// `target/settings-sidebar-<query>-preview.png`:
-    /// `cargo test settings_sidebar_preview -- --ignored`.
-    #[test]
-    #[ignore]
-    fn settings_sidebar_preview() {
-        let settings = Settings::default();
-        for query in ["", "wo"] {
-            let mut search = Search { query: query.into(), selected: 1 };
-            let mut page = Page::Capture;
-            let name = format!("settings-sidebar-{query}-preview");
-            crate::preview::render(&name, [240, 560], 1.0, |root| {
-                crate::theme::apply(root.ctx());
-                egui::CentralPanel::default().show(root, |ui| search.sidebar(ui, &mut page, &settings));
-            });
-        }
+        let found = titles("file");
+        assert_eq!(found[0], "File name");
     }
 
     /// Renders the Recording tab with the search gone to its Microphone row to
@@ -469,8 +451,7 @@ mod tests {
         let mut form = crate::settings_ui::Form::new(&Settings::default());
         crate::preview::render("settings-found-preview", [820, 700], 1.0, |root| {
             crate::theme::apply(root.ctx());
-            let reveal = Reveal { key: "record-microphone".into(), at: root.input(|i| i.time), scrolled: false };
-            root.data_mut(|d| d.insert_temp(reveal_id(), reveal));
+            reveal(root.ctx(), "record-microphone");
             egui::CentralPanel::default().show(root, |ui| form.recording_ui(ui, &mut Vec::new()));
         });
     }

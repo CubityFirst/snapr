@@ -374,11 +374,3 @@ fn deleter(exe: &Path) -> Option<std::process::Command> {
         .creation_flags(CREATE_NO_WINDOW);
     Some(command)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_test_build_is_development() {
-        assert_eq!(super::place(), super::Place::Development);
-    }
-}

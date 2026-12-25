@@ -310,11 +310,7 @@ impl GlobalHotkey {
 
 #[cfg(test)]
 mod key_tests {
-    use super::key_combinations;
-
-    fn keys(description: &str) -> Option<Vec<Vec<String>>> {
-        key_combinations(description)
-    }
+    use super::key_combinations as keys;
 
     #[test]
     fn reads_gnome_descriptions() {

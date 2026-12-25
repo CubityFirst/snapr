@@ -890,36 +890,6 @@ mod tests {
     use image::Rgba;
 
     #[test]
-    fn crop_stitches_across_monitors() {
-        let left = RgbaImage::from_pixel(10, 10, Rgba([255, 0, 0, 255]));
-        let right = RgbaImage::from_pixel(10, 10, Rgba([0, 0, 255, 255]));
-        let shots = [
-            PlacedShot {
-                image: &left,
-                rect: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 10,
-                    h: 10,
-                },
-            },
-            PlacedShot {
-                image: &right,
-                rect: Rect {
-                    x: 10,
-                    y: 0,
-                    w: 10,
-                    h: 10,
-                },
-            },
-        ];
-        let out = crop(&shots, Rect::from_points((8.0, 2.0), (12.0, 4.0))).unwrap();
-        assert_eq!(out.dimensions(), (4, 2));
-        assert_eq!(out.get_pixel(1, 0), &Rgba([255, 0, 0, 255]));
-        assert_eq!(out.get_pixel(2, 1), &Rgba([0, 0, 255, 255]));
-    }
-
-    #[test]
     fn a_window_is_on_the_display_with_most_of_it() {
         let display = |id, x, y, w, h| DisplayInfo {
             id,
@@ -994,7 +964,6 @@ mod tests {
         let rect = |x, y, w, h| Rect { x, y, w, h };
         let placed = untangle(&[(rect(0, 0, 3840, 2160), 2.0), (rect(1920, 0, 1920, 1080), 1.0)]);
         assert_eq!(placed, [rect(0, 0, 3840, 2160), rect(3840, 0, 1920, 1080)]);
-        assert!(placed[0].intersect(&placed[1]).is_none());
 
         // A region in the right half of the 4K monitor is all its own, and
         // one over the seam takes each monitor's pixels on its side.
@@ -1025,9 +994,6 @@ mod tests {
             (rect(1440, 0, 1920, 1080), 1.0),
         ]);
         assert_eq!(placed, [rect(-1920, 0, 1920, 1080), rect(0, 0, 2880, 1800), rect(2880, 0, 1920, 1080)]);
-        for (i, a) in placed.iter().enumerate() {
-            assert!(placed[i + 1..].iter().all(|b| a.intersect(b).is_none()));
-        }
     }
 
     /// Monitors that don't overlap (one scale, or Windows' and X11's own

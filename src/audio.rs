@@ -489,12 +489,9 @@ mod tests {
         assert!(total >= ms(50) && total + ms(30) <= since_start, "{total:?}");
     }
 
-    /// No data at all (silence on a loopback device) still gives a track as
-    /// long as the recording.
-    #[test]
-    fn fills_silence() {
-        // The sender stays open, as the stream's does until the recording ends.
-        let (_tx, rx) = mpsc::channel::<Vec<f32>>();
+    /// Checks that a source that sends nothing for 250 ms comes out as that
+    /// much silence.
+    fn assert_fills_silence(rx: mpsc::Receiver<Vec<f32>>) {
         let clock = Mutex::new(Clock::default());
         clock.lock().unwrap().start();
         let stop = AtomicBool::new(false);
@@ -519,6 +516,15 @@ mod tests {
         );
     }
 
+    /// No data at all (silence on a loopback device) still gives a track as
+    /// long as the recording.
+    #[test]
+    fn fills_silence() {
+        // The sender stays open, as the stream's does until the recording ends.
+        let (_tx, rx) = mpsc::channel::<Vec<f32>>();
+        assert_fills_silence(rx);
+    }
+
     /// A source that goes away early (its recorder exited) stays silent
     /// until the end, so the mixer doesn't wait on it while the others pile
     /// up.
@@ -526,27 +532,7 @@ mod tests {
     fn ended_source_keeps_filling_silence() {
         let (tx, rx) = mpsc::channel::<Vec<f32>>();
         drop(tx);
-        let clock = Mutex::new(Clock::default());
-        clock.lock().unwrap().start();
-        let stop = AtomicBool::new(false);
-        let mut out = Vec::new();
-        thread::scope(|s| {
-            s.spawn(|| {
-                thread::sleep(Duration::from_millis(250));
-                stop.store(true, Ordering::Relaxed);
-            });
-            let collect = |samples: Vec<f32>| {
-                out.extend(samples);
-                Ok(())
-            };
-            write_samples(rx, collect, &clock, &stop, 1000, 2).unwrap();
-        });
-        let frames = (out.len() / 2) as u128;
-        let elapsed = clock.lock().unwrap().elapsed().as_millis();
-        assert!(
-            frames >= 250 && frames <= elapsed,
-            "{frames} frames in {elapsed} ms"
-        );
+        assert_fills_silence(rx);
     }
 
     /// Raw samples split mid-frame keep the rest for the next read, so the

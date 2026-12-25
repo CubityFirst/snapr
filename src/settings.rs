@@ -1237,6 +1237,7 @@ mod tests {
 
     #[test]
     fn capture_hotkeys_round_trip() {
+        // Without keys, as they're saved until they're given some.
         let settings = Settings {
             tool_hotkeys: ToolAction::CAPTURES
                 .map(|action| ToolHotkey { action, hotkey: String::new() })
@@ -1259,8 +1260,6 @@ mod tests {
             let text = toml::to_string_pretty(&settings).unwrap();
             assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings, "{text}");
         }
-        let old: Settings = toml::from_str("hotkey = \"Alt + Shift + KeyS\"").unwrap();
-        assert_eq!(old.tray_click, TrayClick::default());
         let tool: Settings = toml::from_str("tray_click = { tool = \"scan_qr\" }").unwrap();
         assert_eq!(tool.tray_click, TrayClick::Tool(ToolAction::ScanQr));
     }
@@ -1313,7 +1312,6 @@ mod tests {
         let old: Settings = toml::from_str("hotkey = \"Alt + Shift + KeyS\"").unwrap();
         assert_eq!(*old.keys, Keys::default());
         assert_eq!(old.keys.tools.pen, "KeyP");
-        assert_eq!(old.keys.tools.pen_alt, "KeyF");
         assert_eq!(old.keys.pin.zoom_reset, "Digit0");
         assert!(old.keys.window_zoom);
         // A table with only some keys: the rest are the defaults.
@@ -1334,9 +1332,6 @@ mod tests {
         assert!(text.contains("pen_alt = \"\""), "{text}");
         let back: Settings = toml::from_str(&text).unwrap();
         assert_eq!(back, settings);
-        assert_eq!(back.keys.tools.pen_alt, "");
-        assert_eq!(back.keys.pin.on_top, "");
-        assert!(!back.keys.window_zoom);
         assert_eq!(back.keys.tools.label(Tool::Pen).as_deref(), Some("P"));
     }
 

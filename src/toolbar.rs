@@ -1308,12 +1308,10 @@ mod tests {
         assert!(reset_options(Tool::Clip, &style).is_empty());
     }
 
-    /// Renders the toolbar offscreen to `target/toolbar-preview.png` for a
-    /// visual check: `cargo test toolbar_preview -- --ignored`.
-    #[test]
-    #[ignore]
-    fn toolbar_preview() {
-        let view = View {
+    /// The toolbar with nothing selected or drawn, for the previews to
+    /// change what they show.
+    fn idle() -> View {
+        View {
             tool: Tool::Select,
             style: Style::default(),
             can_undo: true,
@@ -1321,15 +1319,27 @@ mod tests {
             show_toolbar: true,
             tool_keys: Default::default(),
             top_inset: 0.0,
+            selection: None,
+            cursor: CursorIcon::Crosshair,
+            arrow_nodes: Vec::new(),
+            hovered: None,
+            hint: None,
+            cursor_info: None,
+        }
+    }
+
+    /// Renders the toolbar offscreen to `target/toolbar-preview.png` for a
+    /// visual check: `cargo test toolbar_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn toolbar_preview() {
+        let view = View {
             selection: Some((
                 Rect::from_min_size(pos2(120.0, 90.0), vec2(500.0, 60.0)),
                 [750, 90],
             )),
-            cursor: CursorIcon::Crosshair,
             arrow_nodes: vec![pos2(900.0, 200.0)],
-            hovered: None,
-            hint: None,
-            cursor_info: None,
+            ..idle()
         };
         for (name, dark) in [("toolbar-preview", true), ("toolbar-light-preview", false)] {
             let mut laid_out = false;
@@ -1366,17 +1376,7 @@ mod tests {
             let view = View {
                 tool,
                 style,
-                can_undo: true,
-                can_redo: false,
-                show_toolbar: true,
-            tool_keys: Default::default(),
-                top_inset: 0.0,
-                selection: None,
-                cursor: CursorIcon::Crosshair,
-                arrow_nodes: Vec::new(),
-                hovered: None,
-                hint: None,
-                cursor_info: None,
+                ..idle()
             };
             for dark in [true, false] {
                 let theme = if dark { "" } else { "-light" };
@@ -1399,18 +1399,7 @@ mod tests {
         }
         let view = View {
             tool: Tool::Pen,
-            style: Style::default(),
-            can_undo: true,
-            can_redo: false,
-            show_toolbar: true,
-            tool_keys: Default::default(),
-            top_inset: 0.0,
-            selection: None,
-            cursor: CursorIcon::Crosshair,
-            arrow_nodes: Vec::new(),
-            hovered: None,
-            hint: None,
-            cursor_info: None,
+            ..idle()
         };
         for (name, dark) in [("options-preview-colour", true), ("options-preview-colour-light", false)] {
             crate::preview::render(name, [1200, 560], 1.5, |root| {
@@ -1438,17 +1427,7 @@ mod tests {
             }
         });
         let view = View {
-            tool: Tool::Select,
-            style: Style::default(),
-            can_undo: false,
-            can_redo: false,
             show_toolbar: false,
-            tool_keys: Default::default(),
-            top_inset: 0.0,
-            selection: None,
-            cursor: CursorIcon::Crosshair,
-            arrow_nodes: Vec::new(),
-            hovered: None,
             hint: Some("Click to pick a colour \u{2014} arrow keys move one pixel, scroll zooms"),
             cursor_info: Some((
                 pos2(560.0, 300.0),
@@ -1459,6 +1438,7 @@ mod tests {
                     position: Some([1847, -212]),
                 },
             )),
+            ..idle()
         };
         crate::preview::render("loupe-preview", [640, 360], 1.0, |root| {
             root.painter()
@@ -1474,18 +1454,7 @@ mod tests {
     #[ignore]
     fn crosshair_info_preview() {
         let view = View {
-            tool: Tool::Select,
-            style: Style::default(),
-            can_undo: false,
-            can_redo: false,
             show_toolbar: false,
-            tool_keys: Default::default(),
-            top_inset: 0.0,
-            selection: None,
-            cursor: CursorIcon::Crosshair,
-            arrow_nodes: Vec::new(),
-            hovered: None,
-            hint: None,
             cursor_info: Some((
                 pos2(60.0, 30.0),
                 CursorInfo {
@@ -1495,6 +1464,7 @@ mod tests {
                     position: Some([640, 1080]),
                 },
             )),
+            ..idle()
         };
         crate::preview::render("crosshair-info-preview", [600, 240], 1.5, |root| {
             root.painter()

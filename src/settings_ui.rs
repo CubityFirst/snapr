@@ -2192,8 +2192,7 @@ mod tests {
             egui::CentralPanel::default().show(root, |ui| form.recording_ui(ui, &mut Vec::new()));
         });
         crate::preview::render("settings-general-light-preview", [920, 900], 1.0, |root| {
-            crate::theme::apply(root.ctx());
-            root.ctx().set_theme(egui::Theme::Light);
+            crate::preview::themed(root, false);
             egui::CentralPanel::default().show(root, |ui| form.ui(ui, &mut Vec::new()));
         });
     }

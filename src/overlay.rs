@@ -808,12 +808,10 @@ mod close_timing {
     }
 
     /// Records the middle of the primary monitor right after a red overlay
-    /// closes: started within the same callback (`blocking`), or from a
-    /// later event loop pass, the way snapr does it.
+    /// closes, started from a later event loop pass, the way snapr does it.
     struct RecordApp {
         gpu: Option<Gpu>,
         monitor: Option<xcap::Monitor>,
-        blocking: bool,
         overlay: Option<(Overlay, Instant)>,
         start_at: Option<Instant>,
         recording: Option<(crate::record::Recording, Instant)>,
@@ -879,11 +877,7 @@ mod close_timing {
                 && at.elapsed() > Duration::from_millis(600)
             {
                 self.overlay = None; // closes it
-                if self.blocking {
-                    self.start();
-                } else {
-                    self.start_at = Some(Instant::now() + Duration::from_millis(50));
-                }
+                self.start_at = Some(Instant::now() + Duration::from_millis(50));
                 return;
             }
             if self.start_at.is_some_and(|t| t <= Instant::now()) {
@@ -926,35 +920,23 @@ mod close_timing {
     #[ignore]
     fn recording_after_overlay() {
         let mut event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-        for blocking in [true, false] {
-            let out = std::env::temp_dir().join(format!("snapr-overlay-test-{blocking}.mp4"));
-            let mut app = RecordApp {
-                gpu: None,
-                monitor: None,
-                blocking,
-                overlay: None,
-                start_at: None,
-                recording: None,
-                out: out.clone(),
-                done: None,
-                started: Instant::now(),
-            };
-            use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
-            event_loop.run_app_on_demand(&mut app).unwrap();
-            let redness = first_frames_redness(&out);
-            let red: Vec<String> = redness.iter().map(|r| format!("{r:.0}")).collect();
-            if !blocking {
-                assert!(
-                    redness.iter().all(|r| *r < 20.0),
-                    "the recording starts with the overlay: {red:?}"
-                );
-            }
-            let _ = std::fs::remove_file(&out);
-            println!(
-                "{}: redness of the first frames: {}",
-                if blocking { "started in the same callback" } else { "started 50 ms later" },
-                red.join(" ")
-            );
-        }
+        let out = std::env::temp_dir().join("snapr-overlay-test.mp4");
+        let mut app = RecordApp {
+            gpu: None,
+            monitor: None,
+            overlay: None,
+            start_at: None,
+            recording: None,
+            out: out.clone(),
+            done: None,
+            started: Instant::now(),
+        };
+        use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+        event_loop.run_app_on_demand(&mut app).unwrap();
+        let redness = first_frames_redness(&out);
+        let red: Vec<String> = redness.iter().map(|r| format!("{r:.0}")).collect();
+        assert!(redness.iter().all(|r| *r < 20.0), "the recording starts with the overlay: {red:?}");
+        let _ = std::fs::remove_file(&out);
+        println!("redness of the first frames: {}", red.join(" "));
     }
 }

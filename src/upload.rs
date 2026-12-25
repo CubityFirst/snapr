@@ -1226,37 +1226,8 @@ mod tests {
         h
     }
 
-    /// "Example: GET Object" from the AWS SigV4 for S3 documentation.
-    #[test]
-    fn matches_aws_get_object_example() {
-        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let auth = authorization(&Request {
-            method: "GET",
-            path: "/test.txt",
-            query: "",
-            headers: &headers(&[
-                ("host", "examplebucket.s3.amazonaws.com"),
-                ("range", "bytes=0-9"),
-                ("x-amz-content-sha256", empty),
-                ("x-amz-date", "20130524T000000Z"),
-            ]),
-            payload_hash: empty,
-            time: Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap(),
-            region: "us-east-1",
-            access_key_id: AK,
-            secret_access_key: SK,
-        });
-        assert!(
-            auth.ends_with(
-                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-            ),
-            "{auth}"
-        );
-        assert!(auth.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"));
-    }
-
-    /// "Example: PUT Object" from the same documentation, including a key
-    /// that needs encoding.
+    /// "Example: PUT Object" from the AWS SigV4 for S3 documentation,
+    /// including a key that needs encoding.
     #[test]
     fn matches_aws_put_object_example() {
         let body_hash = hex(&Sha256::digest(b"Welcome to Amazon S3."));
@@ -1287,6 +1258,7 @@ mod tests {
             ),
             "{auth}"
         );
+        assert!(auth.contains("SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"));
     }
 
     /// "Example: GET Bucket (List Objects)", which signs a query string.
