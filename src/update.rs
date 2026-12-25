@@ -7,7 +7,6 @@
 //! Installed from the .deb, snapr only says there's a newer one: its file
 //! belongs to the package manager.
 
-use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -64,8 +63,7 @@ static INSTALLED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex:
 /// Remembers where the program is and removes the copy an update left
 /// behind. Call first thing.
 pub fn init() {
-    let exe = EXE.get_or_init(|| std::env::current_exe().ok());
-    if let Some(exe) = exe {
+    if let Ok(exe) = exe() {
         remove_old_copies(app(exe).unwrap_or(exe));
     }
 }
@@ -339,14 +337,7 @@ fn download(asset: &Asset, to: &Path, expected: &str) -> Result<(), String> {
             asset.name, asset.size
         ));
     }
-    let hash = hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        });
-    if hash != expected {
+    if crate::upload::hex(&hasher.finalize()) != expected {
         return Err(format!("{} doesn't match its checksum", asset.name));
     }
     Ok(())

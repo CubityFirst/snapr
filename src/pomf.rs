@@ -266,7 +266,7 @@ fn form(boundary: &str, name: &str, content_type: &str) -> (String, String) {
 }
 
 /// The host of an address, for messages.
-fn host(url: &str) -> &str {
+pub fn host(url: &str) -> &str {
     url.split("://")
         .nth(1)
         .unwrap_or(url)

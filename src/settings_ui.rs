@@ -11,42 +11,17 @@ use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
 use crate::file_check::{Checker, File};
+use crate::main_window::Action;
 use crate::naming::{CATEGORIES, Context};
 use crate::output;
 use crate::secrets;
 use crate::settings_search::found;
 use crate::settings::{
-    Keys, MagnifierScroll, Settings, Theme, ToastSize, ToolAction, ToolHotkey, TrayClick, TrayIconStyle, Upload, parse_hotkey,
+    Keys, MagnifierScroll, Settings, Theme, ToastSize, ToolAction, ToolHotkey, TrayClick, TrayIconStyle, parse_hotkey,
 };
 use crate::sound::{self, Sound};
 use crate::theme;
 use crate::update;
-
-pub enum Action {
-    /// Apply these settings and store these new secret keys (upload id → key).
-    Save(Settings, HashMap<String, String>),
-    Reveal(PathBuf),
-    /// Try an upload destination, with a secret key typed but not yet saved.
-    TestUpload(Upload, Option<String>),
-    /// Upload snapr's icon to a destination as a screenshot would be, with
-    /// a secret key typed but not yet saved.
-    UploadIcon(Upload, Option<String>),
-    CheckForUpdates,
-    /// Try registering the hotkeys that couldn't be again.
-    ReloadHotkeys,
-    /// Have the desktop ask the user to let snapr take screenshots.
-    #[cfg(target_os = "linux")]
-    AllowScreenshots,
-    /// Quit and start snapr again: the updated program, if one's installed.
-    RestartToUpdate,
-    /// Copy snapr to the Programs folder and start it from there, with its
-    /// window on Settings if true.
-    #[cfg(windows)]
-    MoveToPrograms { settings: bool },
-    OpenUrl(String),
-    /// Use the capture tools' settings from an imported file.
-    ImportTools(crate::remembered::Remembered),
-}
 
 /// The hotkeys that can be set on the Hotkeys tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,7 +296,7 @@ impl Form {
             .filter(|(_, s)| !s.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        Some(Action::Save(self.draft.clone(), secrets))
+        Some(Action::SaveSettings(self.draft.clone(), secrets))
     }
 
     /// Saves the form once it's valid and hasn't changed for a moment. Call
@@ -2048,7 +2023,7 @@ mod tests {
         assert!(actions.is_empty(), "waits a little to hear");
         form.redact_check.changed = Some(Instant::now() - super::IMAGE_WAIT);
         form.autosave(&ctx, &mut actions);
-        assert!(matches!(&actions[..], [super::Action::Save(s, _)] if s.redact_image == "dead/cover.png"));
+        assert!(matches!(&actions[..], [super::Action::SaveSettings(s, _)] if s.redact_image == "dead/cover.png"));
         form.saved(&form.draft.clone());
 
         // Closing the window doesn't wait at all, for this or another edit.

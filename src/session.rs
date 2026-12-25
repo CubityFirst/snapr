@@ -143,12 +143,6 @@ fn region_rect(anchor: (f64, f64), cursor: (f64, f64), square: bool) -> Rect {
     Rect::from_points(anchor, end)
 }
 
-/// The GPU copy of the annotations, shared by all overlays.
-struct Layer {
-    texture: wgpu::Texture,
-    size: (u32, u32),
-}
-
 /// State that decides which overlays need redrawing after a change.
 struct Snap {
     cursor: Option<(f64, f64)>,
@@ -184,7 +178,8 @@ pub struct Session {
     windows: Vec<(u32, Rect)>,
     /// Annotations drawn on the frozen screen, if any.
     canvas: Option<Canvas>,
-    layer: Option<Layer>,
+    /// The GPU copy of the annotations, shared by all overlays.
+    layer: Option<wgpu::Texture>,
     pub tool: Tool,
     pub style: Style,
     /// What the image redaction tool covers areas with; black boxes without.
@@ -665,11 +660,11 @@ impl Session {
         let fits = self
             .layer
             .as_ref()
-            .is_some_and(|l| l.size.0 >= w && l.size.1 >= h);
+            .is_some_and(|l| l.width() >= w && l.height() >= h);
         if !fits {
             // Grow in steps so growing the canvas doesn't reallocate often.
             let round = |v: u32| v.div_ceil(256) * 256;
-            let old = self.layer.as_ref().map_or((0, 0), |l| l.size);
+            let old = self.layer.as_ref().map_or((0, 0), |l| (l.width(), l.height()));
             let size = (round(w).max(old.0), round(h).max(old.1));
             let format = self
                 .overlays
@@ -694,7 +689,7 @@ impl Session {
             for o in self.overlays.values_mut() {
                 o.set_layer(gpu, &view);
             }
-            self.layer = Some(Layer { texture, size });
+            self.layer = Some(texture);
             areas = vec![Rect { x: 0, y: 0, w, h }];
         }
         let layer = self.layer.as_ref().expect("just created");
@@ -703,7 +698,7 @@ impl Session {
         for r in areas {
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &layer.texture,
+                    texture: layer,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: r.x as u32,

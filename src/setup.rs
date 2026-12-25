@@ -7,8 +7,9 @@
 
 use egui::{Label, Margin, RichText, Sense, Stroke, TextEdit, vec2};
 
+use crate::main_window::Action;
 use crate::settings::default_folder;
-use crate::settings_ui::{Action, ERROR, Form};
+use crate::settings_ui::{ERROR, Form};
 use crate::sound::{self, Sound};
 use crate::theme::{self, ACCENT};
 

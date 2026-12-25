@@ -38,8 +38,10 @@ fn truthy(value: &str) -> bool {
 mod registry {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
     };
+
+    use crate::win32::{registry_dword, wide};
 
     const KEYS: [&str; 2] = [r"SOFTWARE\Policies\snapr", r"SOFTWARE\snapr"];
 
@@ -50,36 +52,18 @@ mod registry {
             .any(|(root, key)| set(root, key, "DisableUpload"))
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
     /// Whether `value` under `root\key` is a DWORD that isn't 0 or a string
     /// that means yes.
     fn set(root: HKEY, key: &str, value: &str) -> bool {
-        let (key, value) = (wide(key), wide(value));
-        let mut dword = 0u32;
-        let mut len = 4u32;
-        // SAFETY: the strings are NUL-terminated and outlive the call; `len`
-        // is the size of `dword` in bytes.
-        let err = unsafe {
-            RegGetValueW(
-                root,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut dword).cast(),
-                &mut len,
-            )
-        };
-        if err == ERROR_SUCCESS {
+        if let Some(dword) = registry_dword(root, key, value) {
             return dword != 0;
         }
+        let (key, value) = (wide(key), wide(value));
         let mut text = [0u16; 64];
         let mut len = size_of_val(&text) as u32;
-        // SAFETY: as above, with `len` the size of `text` in bytes. A longer
-        // string fails, which is fine: no word that means yes is that long.
+        // SAFETY: the strings are NUL-terminated and outlive the call; `len`
+        // is the size of `text` in bytes. A longer string fails, which is
+        // fine: no word that means yes is that long.
         let err = unsafe {
             RegGetValueW(
                 root,

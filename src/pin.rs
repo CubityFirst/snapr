@@ -23,9 +23,9 @@ use winit::window::{CursorIcon, Window, WindowLevel};
 use crate::gpu::Gpu;
 use crate::icons;
 use crate::settings::PinKeys;
+use crate::theme::ACCENT;
 use crate::touch::Finger;
 
-const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x9b, 0xff);
 /// The smallest a pin gets: its longer side, in pixels.
 const MIN_SIDE: f64 = 24.0;
 const MAX_ZOOM: f64 = 8.0;
@@ -518,7 +518,7 @@ impl Pin {
     /// new place and then grow.
     fn apply(&mut self, g: Geometry) {
         #[cfg(windows)]
-        if let Some(hwnd) = hwnd(&self.window) {
+        if let Some(hwnd) = crate::win32::hwnd(&self.window) {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
             };
@@ -699,16 +699,6 @@ impl Pin {
             &self.window,
         );
         output.textures_delta.clear();
-    }
-}
-
-/// The window's handle, for moving and resizing it in one call.
-#[cfg(windows)]
-fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
-        _ => None,
     }
 }
 

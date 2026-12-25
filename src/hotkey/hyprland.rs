@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// The portal's name for snapr, which Hyprland puts before each shortcut id.
-const APP_ID: &str = "snapr";
+use crate::app_id::APP_ID;
+
 /// How long to wait for Hyprland to answer a request.
 const TIMEOUT: Duration = Duration::from_secs(2);
 

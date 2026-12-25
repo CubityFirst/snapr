@@ -4,7 +4,9 @@
 
 use winit::window::{Window, WindowAttributes};
 
-/// The app id on Wayland, and the window class on X11.
+/// The app id on Wayland, the window class on X11, and the desktop portals'
+/// name for snapr (from `snapr.desktop`), which Hyprland puts before each
+/// shortcut id.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const APP_ID: &str = "snapr";
 

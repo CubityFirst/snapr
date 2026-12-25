@@ -93,6 +93,8 @@ mod upload;
 mod upload_queue;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(windows)]
+mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -853,7 +855,11 @@ impl App {
                     }
                     self.play(Sound::Capture);
                     self.count(|s| s.count(stats::Kind::Screenshot, chrono::Local::now()));
-                    self.output.submit(image, session.context, save_file);
+                    if save_file {
+                        self.output.submit(image, session.context);
+                    } else {
+                        self.output.copy_image(image);
+                    }
                 }
                 Outcome::Record(rect) => {
                     self.play(Sound::Capture);
@@ -950,7 +956,6 @@ impl App {
             form,
             gallery,
             transfers,
-            &self.settings,
             stats,
         ) {
             Ok(mut w) => {
@@ -1075,10 +1080,6 @@ impl App {
         self.settings = new;
         if let Some(w) = &mut self.main_window {
             w.form.saved(&self.settings);
-            w.hotkey = self.settings.hotkey.clone();
-            w.record_hotkey = self.settings.record_hotkey.clone();
-            w.folder = PathBuf::from(&self.settings.folder);
-            w.speed_unit = self.settings.speed_unit;
         }
         match hotkey_error {
             Some(e) => self.report_on(event_loop, e, true, Page::Hotkeys),
@@ -1196,7 +1197,7 @@ impl App {
                     title,
                     ..naming::Context::new(time)
                 };
-                self.output.submit(image, ctx, true);
+                self.output.submit(image, ctx);
             }
             Err(e) => self.report(event_loop, e, true),
         }
@@ -1205,14 +1206,11 @@ impl App {
     /// Looks for QR codes in a captured region, off the event loop, and
     /// shows what was found on the Tools page.
     fn read_qr(&self, image: image::RgbaImage) {
-        let proxy = Mutex::new(self.proxy.clone());
+        let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let texts = qr::decode(&image);
             let (preview, _) = thumbnail::to_egui(image.into(), (320, 320));
-            let _ = proxy
-                .lock()
-                .unwrap()
-                .send_event(UserEvent::QrScanned(texts, preview));
+            let _ = proxy.send_event(UserEvent::QrScanned(texts, preview));
         });
     }
 
@@ -1250,15 +1248,12 @@ impl App {
                 self.pin(event_loop, image, Place::Center(monitor));
             }
             Action::PinFile(path) => {
-                let proxy = Mutex::new(self.proxy.clone());
+                let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let image = image::open(&path)
                         .map(|i| i.to_rgba8())
                         .map_err(|e| e.to_string());
-                    let _ = proxy
-                        .lock()
-                        .unwrap()
-                        .send_event(UserEvent::PinLoaded(path, image));
+                    let _ = proxy.send_event(UserEvent::PinLoaded(path, image));
                 });
             }
             Action::ClosePins => {
@@ -1280,10 +1275,10 @@ impl App {
             Action::ReloadHotkeys => self.reload_hotkeys(event_loop),
             #[cfg(target_os = "linux")]
             Action::AllowScreenshots => {
-                let proxy = Mutex::new(self.proxy.clone());
+                let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let result = portal::ask_for_screenshots();
-                    let _ = proxy.lock().unwrap().send_event(UserEvent::ScreenshotsAllowed(result));
+                    let _ = proxy.send_event(UserEvent::ScreenshotsAllowed(result));
                 });
             }
             Action::RestartToUpdate => {
@@ -1330,11 +1325,11 @@ impl App {
             Action::DeleteRemote(p, remote) => self.delete_remote(p, remote),
             Action::UploadFiles(paths) => self.upload_files(event_loop, paths),
             Action::Combine(paths, dir) => {
-                let proxy = Mutex::new(self.proxy.clone());
+                let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let result = combine::files(&paths, dir);
                     let event = UserEvent::Combined(paths.len(), result);
-                    let _ = proxy.lock().unwrap().send_event(event);
+                    let _ = proxy.send_event(event);
                 });
             }
             Action::Delete(p) => match trash::delete(&p) {
@@ -1411,7 +1406,7 @@ impl App {
         if !self.settings.uploads.iter().any(|u| u.enabled) {
             return self.report_on(
                 event_loop,
-                "upload failed: no upload destinations are set up and enabled".into(),
+                output::NO_DESTINATIONS.into(),
                 true,
                 Page::Destinations,
             );
@@ -1448,7 +1443,7 @@ impl App {
                 .into();
             return self.gallery_notice(msg, true);
         };
-        let proxy = Mutex::new(self.proxy.clone());
+        let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let result = secrets::get(&upload)
                 .ok_or_else(|| "its secret access key isn't saved".to_string())
@@ -1456,7 +1451,7 @@ impl App {
                     crate::upload::Target::S3(t) => t.delete_object(&remote.key),
                     crate::upload::Target::Pomf(_) => Err("Pomf uploads can't be deleted".into()),
                 });
-            let _ = proxy.lock().unwrap().send_event(UserEvent::RemoteDeleted(
+            let _ = proxy.send_event(UserEvent::RemoteDeleted(
                 path,
                 upload.name,
                 result,
@@ -1478,10 +1473,10 @@ impl App {
     /// `icon` (or where uploads can't be deleted), uploads snapr's icon where
     /// a screenshot would go and leaves it there to look at.
     fn test_upload(&self, upload: Upload, secret: Option<String>, icon: bool) {
-        let proxy = Mutex::new(self.proxy.clone());
+        let proxy = self.proxy.clone();
         let id = upload.id.clone();
         std::thread::spawn(move || {
-            let result = (|| {
+            let result = (|| -> Result<String, String> {
                 let template = upload.validate()?;
                 let secret = if upload.needs_secret() {
                     secret
@@ -1534,18 +1529,15 @@ impl App {
                     }
                 })
             })();
-            let _ = proxy
-                .lock()
-                .unwrap()
-                .send_event(UserEvent::UploadTest(id, result.map_err(|e: String| e)));
+            let _ = proxy.send_event(UserEvent::UploadTest(id, result));
         });
     }
 
     /// Looks for a newer release and installs it, in the background.
     fn check_for_updates(&self) {
-        let proxy = Mutex::new(self.proxy.clone());
+        let proxy = self.proxy.clone();
         update::check(move |status| {
-            let _ = proxy.lock().unwrap().send_event(UserEvent::Update(status));
+            let _ = proxy.send_event(UserEvent::Update(status));
         });
     }
 
@@ -1553,14 +1545,11 @@ impl App {
     /// `failed` goes along with it, so another file's uploads finishing in
     /// the meantime can't change what this one's preview shows.
     fn prepare_toast(&self, path: PathBuf, failed: Vec<String>) {
-        let proxy = Mutex::new(self.proxy.clone());
+        let proxy = self.proxy.clone();
         let ffmpeg = self.settings.ffmpeg_path.clone();
         std::thread::spawn(move || {
             let image = toast::load_preview(&path, &ffmpeg);
-            let _ = proxy
-                .lock()
-                .unwrap()
-                .send_event(UserEvent::ToastReady(path, image, failed));
+            let _ = proxy.send_event(UserEvent::ToastReady(path, image, failed));
         });
     }
 
@@ -2031,7 +2020,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // A new screenshot: saved, copied and uploaded like a capture.
                 let mut ctx = naming::Context::new(chrono::Local::now());
                 ctx.title = Some("combined".into());
-                self.output.submit(image, ctx, true);
+                self.output.submit(image, ctx);
                 self.gallery_notice(format!("Combined {count} images"), false);
             }
             UserEvent::PinLoaded(_, Ok(image)) => {

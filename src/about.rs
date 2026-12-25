@@ -7,9 +7,10 @@ use std::sync::LazyLock;
 use egui::{RichText, TextEdit};
 use serde::Deserialize;
 
+use crate::main_window::Action;
 use crate::settings::Settings;
 use crate::settings_search::found;
-use crate::settings_ui::{Action, ERROR, SUCCESS, block, card, group, heading, row};
+use crate::settings_ui::{ERROR, SUCCESS, block, card, group, heading, row};
 use crate::theme;
 use crate::update;
 

@@ -17,30 +17,16 @@ pub enum Sound {
     Error,
 }
 
-static CAPTURE: LazyLock<Vec<u8>> = LazyLock::new(|| wav(&shutter(), 1.0));
-static DONE: LazyLock<Vec<u8>> = LazyLock::new(|| wav(&chime(), 1.0));
-static ERROR: LazyLock<Vec<u8>> = LazyLock::new(|| wav(&error(), 1.0));
-
-/// Quieter copies, made the first time each is played. They're never freed,
-/// as playback may still be reading one (at most 3 x 100 small files).
-static QUIETER: LazyLock<Mutex<Quieter>> = LazyLock::new(Default::default);
-type Quieter = HashMap<(Sound, u8), &'static [u8]>;
-
-fn bytes(sound: Sound) -> &'static [u8] {
-    match sound {
-        Sound::Capture => &CAPTURE,
-        Sound::Done => &DONE,
-        Sound::Error => &ERROR,
-    }
-}
+/// The sounds, made the first time each is played at each volume. They're
+/// never freed, as playback may still be reading one (at most 3 x 100 small
+/// files).
+static MADE: LazyLock<Mutex<Made>> = LazyLock::new(Default::default);
+type Made = HashMap<(Sound, u8), &'static [u8]>;
 
 /// The sound at `volume` percent.
 fn at_volume(sound: Sound, volume: u8) -> &'static [u8] {
-    if volume >= 100 {
-        return bytes(sound);
-    }
-    let mut quieter = QUIETER.lock().unwrap_or_else(|e| e.into_inner());
-    quieter.entry((sound, volume)).or_insert_with(|| {
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.entry((sound, volume)).or_insert_with(|| {
         let samples = match sound {
             Sound::Capture => shutter(),
             Sound::Done => chime(),
@@ -58,7 +44,8 @@ fn gain(volume: u8) -> f32 {
 /// Plays `sound` at `volume` percent.
 pub fn play(sound: Sound, volume: u8) {
     if volume > 0 {
-        platform::play(sound, volume.min(100), at_volume(sound, volume));
+        let volume = volume.min(100);
+        platform::play(sound, volume, at_volume(sound, volume));
     }
 }
 
@@ -232,7 +219,7 @@ mod tests {
     #[test]
     fn sounds_are_valid_wavs_without_clipping() {
         for sound in [Sound::Capture, Sound::Done, Sound::Error] {
-            let wav = bytes(sound);
+            let wav = at_volume(sound, 100);
             assert_eq!(&wav[..4], b"RIFF");
             assert_eq!(&wav[8..16], b"WAVEfmt ");
             let len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
@@ -268,7 +255,7 @@ mod tests {
     fn write_sounds() {
         for sound in [Sound::Capture, Sound::Done, Sound::Error] {
             let path = format!("{}/target/sound-{sound:?}.wav", env!("CARGO_MANIFEST_DIR"));
-            std::fs::write(path, bytes(sound)).unwrap();
+            std::fs::write(path, at_volume(sound, 100)).unwrap();
         }
     }
 }

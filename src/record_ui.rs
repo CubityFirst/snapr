@@ -732,15 +732,11 @@ fn place_bar(
 pub(crate) fn exclude_from_capture(window: &Window) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
         };
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(h) = handle.as_raw()
-        {
-            unsafe { SetWindowDisplayAffinity(h.hwnd.get() as HWND, WDA_EXCLUDEFROMCAPTURE) };
+        if let Some(hwnd) = crate::win32::hwnd(window) {
+            unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
         }
     }
     #[cfg(not(windows))]

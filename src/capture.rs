@@ -370,7 +370,6 @@ mod win32_windows {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GW_HWNDNEXT, GetTopWindow, GetWindow, IsIconic, IsWindowVisible,
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::Rect;
 
@@ -381,10 +380,7 @@ mod win32_windows {
     ) -> impl Iterator<Item = (u32, Rect)> {
         let mut by_id: HashMap<u32, Rect> = others.iter().copied().collect();
         by_id.extend(own.iter().filter_map(|w| {
-            let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let hwnd = h.hwnd.get() as HWND;
+            let hwnd = crate::win32::hwnd(w)?;
             Some((hwnd as usize as u32, frame(hwnd)?))
         }));
         let mut ordered = Vec::with_capacity(by_id.len());
@@ -628,13 +624,7 @@ pub fn grab(target: &Target, cursor: bool) -> Result<(RgbaImage, Option<String>,
             if cursor && let (Ok(x), Ok(y)) = (window.x(), window.y()) {
                 draw_cursor(&mut crate::cursor::Cursors::new(), &mut image, (x, y));
             }
-            let process = window
-                .pid()
-                .ok()
-                .and_then(process_name)
-                .or_else(|| window.app_name().ok())
-                .filter(|n| !n.is_empty());
-            let title = window.title().ok().filter(|t| !t.is_empty());
+            let (process, title) = names(&window);
             Ok((image, process, title))
         }
         Target::Display(id) => {

@@ -683,7 +683,6 @@ pub fn suppress_alt_menu(window: &Window) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_SYSCOMMAND};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     unsafe extern "system" fn proc(
         hwnd: HWND,
@@ -699,10 +698,8 @@ pub fn suppress_alt_menu(window: &Window) {
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::Win32(h) = handle.as_raw()
-    {
-        unsafe { SetWindowSubclass(h.hwnd.get() as HWND, Some(proc), 1, 0) };
+    if let Some(hwnd) = crate::win32::hwnd(window) {
+        unsafe { SetWindowSubclass(hwnd, Some(proc), 1, 0) };
     }
 }
 
@@ -712,16 +709,11 @@ pub fn suppress_alt_menu(window: &Window) {
 /// don't count.
 #[cfg(windows)]
 pub fn make_tool_window(window: &Window) {
-    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::Win32(h) = handle.as_raw()
-    {
-        let hwnd = h.hwnd.get() as HWND;
+    if let Some(hwnd) = crate::win32::hwnd(window) {
         // SAFETY: our own window, still hidden.
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -734,18 +726,14 @@ pub fn make_tool_window(window: &Window) {
 /// out, and a recording started right after it would begin with it.
 #[cfg(windows)]
 pub fn no_close_animation(window: &Window) {
-    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::Win32(h) = handle.as_raw()
-    {
+    if let Some(hwnd) = crate::win32::hwnd(window) {
         let disabled: i32 = 1;
         // SAFETY: our own window; the attribute is a BOOL.
         unsafe {
             DwmSetWindowAttribute(
-                h.hwnd.get() as HWND,
+                hwnd,
                 DWMWA_TRANSITIONS_FORCEDISABLED as u32,
                 (&raw const disabled).cast(),
                 size_of::<i32>() as u32,

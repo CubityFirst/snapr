@@ -25,6 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MESSAGEBOX_STYLE, MessageBoxW, SW_HIDE,
 };
 
+use crate::win32::wide;
+
 /// What snapr runs itself as, elevated, to keep the overlay out.
 pub const ARG: &str = "--nvidia-profile";
 
@@ -444,10 +446,6 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> i32 {
     let (text, title) = (wide(text), wide("snapr"));
     // SAFETY: the strings are NUL-terminated and outlive the call.
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), style) }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// `s` as an NvAPI_UnicodeString, cut short if need be.
