@@ -59,9 +59,10 @@ debug = "line-tables-only"
 lto = "thin"
 strip = true
 
-# For running snapr while working on it: `cargo run --profile local`. As
-# optimised as a release, but without the link-time optimisation that redoes
-# every crate's code on each build, and with only what changed rebuilt.
+# For running snapr while working on it: `cargo run --profile local`.
+# Optimised, but without the release's link-time optimisation, which redoes
+# every crate's code on each build, and with only what changed rebuilt. A
+# little slower than a release when it runs.
 [profile.local]
 inherits = "release"
 lto = false

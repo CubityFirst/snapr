@@ -11,8 +11,8 @@ GitHub.
 | use snapr as you change it | `cargo run --profile local` |
 | build what a release ships | `cargo build --release` |
 
-`local` is optimised like a release, but leaves out link-time optimisation
-and rebuilds only what changed. Keep `--release` for a build's size or its
+`local` is optimised, but leaves out the release's link-time optimisation and
+rebuilds only what changed, so a small edit takes seconds rather than minutes. Keep `--release` for a build's size or its
 final timings.
 
 Use the current stable Rust, as CI does (`rustup update stable`), rather than
