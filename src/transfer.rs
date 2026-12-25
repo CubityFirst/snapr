@@ -113,7 +113,6 @@ fn fit(exported: Exported, has_secret: impl Fn(&Upload) -> bool) -> Imported {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Upload;
 
     fn exported() -> Exported {
         let with_key = Upload {

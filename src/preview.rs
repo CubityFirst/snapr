@@ -22,6 +22,18 @@ pub fn themed(root: &egui::Ui, dark: bool) {
     root.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
 }
 
+/// Runs a frame of `ui` in a window of `size` with `events`, drawing nothing,
+/// for tests of what input does.
+pub fn lay_out(ctx: &egui::Context, size: [f32; 2], events: Vec<egui::Event>, ui: impl FnMut(&mut egui::Ui)) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+        events,
+        ..Default::default()
+    };
+    // Nothing draws the textures: they're let go of, or a debug build panics.
+    ctx.run_ui(input, ui).textures_delta.clear();
+}
+
 /// An egui context drawn into a texture, frame after frame, for scripting
 /// input (clicks, key presses) and looking at what each frame showed.
 pub struct Offscreen {
@@ -85,25 +97,6 @@ impl Offscreen {
         }
         textures.clear();
         self.last = Some(out);
-    }
-
-    /// Tessellates the last frame, as drawing it would; returns how many
-    /// triangles that made.
-    pub fn tessellate(&self) -> usize {
-        let out = self.last.as_ref().expect("ran at least once");
-        let prims = self.ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
-        prims
-            .iter()
-            .map(|p| match &p.primitive {
-                egui::epaint::Primitive::Mesh(m) => m.indices.len() / 3,
-                egui::epaint::Primitive::Callback(_) => 0,
-            })
-            .sum()
-    }
-
-    /// How many textures the context holds: the font atlas, and any images.
-    pub fn textures(&self) -> usize {
-        self.ctx.tex_manager().read().num_allocated()
     }
 
     /// Draws the last frame and saves it to `target/<name>.png`.

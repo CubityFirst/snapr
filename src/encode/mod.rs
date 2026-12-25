@@ -314,13 +314,13 @@ mod tests {
 
     #[test]
     fn nv12_averages_chroma_over_2x2() {
-        // Left column black, right column white: Y follows each pixel, the
-        // chroma of the block stays neutral.
-        let px = |v: u8| [v, v, v, 255];
-        let rgba: Vec<u8> = [px(0), px(255), px(0), px(255)].concat();
+        // One red pixel, three blue: Y follows each pixel, and the chroma is
+        // a quarter of the way from blue's to red's.
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let rgba: Vec<u8> = [red, blue, blue, blue].concat();
         let mut out = [0u8; 6];
         rgba_to_nv12(&rgba, 2, 2, &mut out);
-        assert_eq!(out, [16, 235, 16, 235, 128, 128]);
+        assert_eq!(out, [63, 32, 32, 32, 206, 148]);
     }
 
     /// Every pixel against the equations worked out one at a time, both as

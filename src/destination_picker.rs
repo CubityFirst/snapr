@@ -592,17 +592,7 @@ mod tests {
 
     /// Runs a frame of the Destinations tab with `events`.
     fn frame(ctx: &egui::Context, form: &mut Form, events: Vec<egui::Event>) {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(700.0, 640.0),
-            )),
-            events,
-            ..Default::default()
-        };
-        ctx.run_ui(input, |ui| form.destinations_ui(ui, &mut Vec::new()))
-            .textures_delta
-            .clear();
+        crate::preview::lay_out(ctx, [700.0, 640.0], events, |ui| form.destinations_ui(ui, &mut Vec::new()));
     }
 
     /// Opens the picker, with its search box focused, and runs `keys` one

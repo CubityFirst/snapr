@@ -538,9 +538,11 @@ mod tests {
 
     #[test]
     fn picks_by_id_or_name_even_unticked() {
-        let s = settings(&[("Off", false), ("My R2", true)], "");
+        let mut s = settings(&[("Off", false), ("My R2", true)], "");
+        s.uploads[1].id = "3f9a".into();
         assert_eq!(picked(&s, Some("off")).unwrap(), "Off");
         assert_eq!(picked(&s, Some("my r2")).unwrap(), "My R2");
+        assert_eq!(picked(&s, Some("3f9a")).unwrap(), "My R2");
         assert!(picked(&s, Some("nope")).is_err());
     }
 

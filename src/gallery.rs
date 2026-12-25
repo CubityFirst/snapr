@@ -1624,15 +1624,7 @@ mod tests {
     /// Runs a first frame to lay the gallery out, then one per step.
     fn run(ctx: &egui::Context, ui: &mut impl FnMut(&mut egui::Ui), steps: Vec<Vec<egui::Event>>) {
         for events in std::iter::once(vec![]).chain(steps) {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(900.0, 640.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, &mut *ui).textures_delta.clear();
+            crate::preview::lay_out(ctx, [900.0, 640.0], events, &mut *ui);
         }
     }
 

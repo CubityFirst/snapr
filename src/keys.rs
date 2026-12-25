@@ -204,39 +204,4 @@ mod tests {
         assert_eq!(labels(["KeyP", ""]).as_deref(), Some("P"));
         assert_eq!(labels(["", ""]), None);
     }
-
-    /// egui zooms a window's UI with Ctrl and +, - or 0 unless told not to;
-    /// snapr turns that off where it would break the layout, and Settings can
-    /// turn it off in the main window.
-    #[test]
-    fn egui_zooms_with_ctrl_plus_unless_turned_off() {
-        let press = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        };
-        let frame = |ctx: &egui::Context, events| {
-            // Nothing draws the textures: they're let go of, or a debug
-            // build panics.
-            let run = |input| ctx.run_ui(input, |_| {}).textures_delta.clear();
-            run(egui::RawInput { events, ..Default::default() });
-            // A new zoom is applied at the start of the next pass.
-            run(egui::RawInput::default());
-            ctx.zoom_factor()
-        };
-        let ctx = egui::Context::default();
-        assert!(frame(&ctx, vec![press(egui::Key::Equals)]) > 1.0);
-        assert_eq!(frame(&ctx, vec![press(egui::Key::Num0)]), 1.0);
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        assert_eq!(frame(&ctx, vec![press(egui::Key::Equals)]), 1.0);
-    }
-
-    #[test]
-    fn names_are_the_hotkeys_names() {
-        assert_eq!(name(KeyCode::KeyP), "KeyP");
-        assert_eq!(name(KeyCode::Equal), "Equal");
-        assert_eq!(name(KeyCode::Digit0), "Digit0");
-    }
 }

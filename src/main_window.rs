@@ -1248,55 +1248,6 @@ mod tests {
         }
     }
 
-    /// Times the icon bar's buttons in a fresh context, as the main window
-    /// opening draws them: the first frame (with any SVG rasterising and
-    /// uploading) against the ones after, and the textures it ends up with:
-    /// `cargo test --release nav_icons_timing -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn nav_icons_timing() {
-        let icons = [
-            NavIcon::Capture,
-            NavIcon::Recent,
-            NavIcon::Tools,
-            NavIcon::Stats,
-            NavIcon::Settings,
-            NavIcon::Folder,
-            NavIcon::Update { ready: false },
-        ];
-        for ppp in [1.0f32, 1.5, 2.0] {
-            // Twice: the first context pays for setting up the GPU and fonts.
-            for round in 0..2 {
-                let px = [(60.0 * ppp) as u32, (360.0 * ppp) as u32];
-                let mut screen = crate::preview::Offscreen::new(px, ppp);
-                let mut ui = |root: &mut egui::Ui| {
-                    crate::theme::apply(root.ctx());
-                    for (i, &icon) in icons.iter().enumerate() {
-                        let rect = Rect::from_min_size(pos2(10.0, 10.0 + 48.0 * i as f32), Vec2::splat(40.0));
-                        paint_nav_button(root, rect, icon, false, false);
-                    }
-                };
-                let (mut frames, mut tessellated, mut triangles) = (Vec::new(), Vec::new(), 0);
-                for _ in 0..4 {
-                    let start = Instant::now();
-                    screen.run(Vec::new(), &mut ui);
-                    frames.push(format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0));
-                    let start = Instant::now();
-                    triangles = screen.tessellate();
-                    tessellated.push(format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0));
-                }
-                if round == 1 {
-                    println!(
-                        "ppp {ppp}: frames {} ms, tessellating {} ms, {triangles} triangles, {} textures",
-                        frames.join(", "),
-                        tessellated.join(", "),
-                        screen.textures()
-                    );
-                }
-            }
-        }
-    }
-
     /// Renders the uploads panel to `target/uploads-preview.png`:
     /// `cargo test uploads_preview -- --ignored`.
     #[test]

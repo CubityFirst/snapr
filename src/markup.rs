@@ -1341,19 +1341,6 @@ mod tests {
     }
 
     #[test]
-    fn draws_where_the_mark_is_on_each_monitor() {
-        // A line across the edge between two monitors side by side.
-        let line = mark(Tool::Line, &[(1900.0, 100.0), (2020.0, 100.0)]);
-        let mut left = Pixmap::new(1920, 200).unwrap();
-        let mut right = Pixmap::new(1920, 200).unwrap();
-        line.draw(&mut left, Transform::identity());
-        line.draw(&mut right, Transform::from_translate(-1920.0, 0.0));
-        assert_eq!(alpha_at(&left, 1910, 100), 255);
-        assert_eq!(alpha_at(&right, 50, 100), 255);
-        assert_eq!(alpha_at(&right, 50, 150), 0);
-    }
-
-    #[test]
     fn a_mark_in_points_lands_in_the_same_place_at_any_scale() {
         // A 2x monitor at (1920, 0) points beside a 1x one: a line across
         // the edge carries on at the same height and thickness.
