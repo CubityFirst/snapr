@@ -34,6 +34,7 @@ use windows::core::Interface;
 
 use crate::capture::Rect;
 use crate::cursor;
+use crate::dxgi::Turn;
 
 /// A display in HDR mode.
 pub struct HdrDisplay {
@@ -187,7 +188,8 @@ impl HdrDisplay {
                 }
                 let result = (|| {
                     let texture: ID3D11Texture2D = resource.as_ref().expect("acquired").cast()?;
-                    read_texture(&device, &context, &texture, &ToneMap::new(self.sdr_white_nits))
+                    let turn = Turn::of(&duplication);
+                    read_texture(&device, &context, &texture, &ToneMap::new(self.sdr_white_nits), turn)
                 })();
                 let _ = duplication.ReleaseFrame();
                 // One that failed isn't passed on: the GPU may have been reset.
@@ -229,12 +231,15 @@ pub struct Duplicator {
 struct Capture {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    /// Region-sized, readable copy of the screen.
+    turn: Turn,
+    /// Where the region is in the display's picture.
+    area: Rect,
+    /// Readable copy of that area.
     staging: ID3D11Texture2D,
 }
 
-/// Starts duplicating `display`, with a readable texture the size of
-/// `region`.
+/// Starts duplicating `display`, with a readable texture for `region` of
+/// it.
 unsafe fn open(display: &HdrDisplay, region: Rect) -> windows::core::Result<Capture> {
     unsafe {
         let fits = region.x as i64 + region.w as i64 <= display.rect.w as i64
@@ -246,9 +251,11 @@ unsafe fn open(display: &HdrDisplay, region: Rect) -> windows::core::Result<Capt
         }
         let (device, context) = device(&display.adapter)?;
         let duplication = display.output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])?;
+        let turn = Turn::of(&duplication);
+        let area = turn.area(region, (display.rect.w, display.rect.h));
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: region.w,
-            Height: region.h,
+            Width: area.w,
+            Height: area.h,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -263,6 +270,8 @@ unsafe fn open(display: &HdrDisplay, region: Rect) -> windows::core::Result<Capt
         Ok(Capture {
             context,
             duplication,
+            turn,
+            area,
             staging: staging.expect("created"),
         })
     }
@@ -333,6 +342,8 @@ impl Duplicator {
             let Capture {
                 context,
                 duplication,
+                turn,
+                area,
                 staging,
             } = self.capture.as_ref().expect("running");
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -349,7 +360,7 @@ impl Duplicator {
             }
             let copied = (|| {
                 let texture: ID3D11Texture2D = resource.as_ref().expect("acquired").cast()?;
-                let r = self.region;
+                let r = *area;
                 let area = D3D11_BOX {
                     left: r.x as u32,
                     top: r.y as u32,
@@ -365,11 +376,12 @@ impl Duplicator {
             copied?;
             let mut mapped = Default::default();
             context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let row = self.region.w as usize * 4;
-            for (y, dst) in self.latest.chunks_exact_mut(row).enumerate() {
-                let src = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize) as *const u16;
-                dst.copy_from_slice(std::slice::from_raw_parts(src, row));
-            }
+            // The last row's padding may not be there.
+            let pitch = mapped.RowPitch as usize / 2;
+            let len = pitch * (area.h as usize - 1) + area.w as usize * 4;
+            let pixels = std::slice::from_raw_parts(mapped.pData as *const u16, len);
+            let size = (self.region.w as usize, self.region.h as usize);
+            turn.upright(pixels, pitch, size, &mut self.latest, |p| *p);
             context.Unmap(staging, 0);
             Ok(true)
         }
@@ -541,12 +553,13 @@ pub(crate) unsafe fn device(adapter: &IDXGIAdapter1) -> windows::core::Result<De
     }
 }
 
-/// Copies an FP16 texture to memory, tone-mapped to SDR.
+/// Copies an FP16 texture to memory, tone-mapped to SDR and turned upright.
 unsafe fn read_texture(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
     mapping: &ToneMap,
+    turn: Turn,
 ) -> windows::core::Result<RgbaImage> {
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -576,7 +589,12 @@ unsafe fn read_texture(
         let pixels = std::slice::from_raw_parts(mapped.pData as *const u16, len);
         let picture = mapping.picture(pixels, pitch, desc.Width, desc.Height);
         context.Unmap(&staging, 0);
-        Ok(picture)
+        Ok(match turn {
+            Turn::None => picture,
+            Turn::Quarter => image::imageops::rotate90(&picture),
+            Turn::Half => image::imageops::rotate180(&picture),
+            Turn::ThreeQuarters => image::imageops::rotate270(&picture),
+        })
     }
 }
 

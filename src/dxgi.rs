@@ -13,7 +13,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+    DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -79,6 +82,93 @@ pub fn display_gone(why: &str) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, why)
 }
 
+/// How far clockwise a duplicated picture has to be turned to look as the
+/// desktop does. Windows gives it as the display's panel shows it, so on a
+/// rotated display it's on its side or upside down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    None,
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+impl Turn {
+    pub fn of(duplication: &IDXGIOutputDuplication) -> Self {
+        // SAFETY: only fills in the description it returns.
+        Self::for_rotation(unsafe { duplication.GetDesc() }.Rotation)
+    }
+
+    fn for_rotation(rotation: DXGI_MODE_ROTATION) -> Self {
+        match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => Self::Quarter,
+            DXGI_MODE_ROTATION_ROTATE180 => Self::Half,
+            DXGI_MODE_ROTATION_ROTATE270 => Self::ThreeQuarters,
+            _ => Self::None,
+        }
+    }
+
+    /// Where `region` of a display that's `size` on the desktop is in its
+    /// picture.
+    pub fn area(self, region: Rect, size: (u32, u32)) -> Rect {
+        let Rect { x, y, w, h } = region;
+        // How far it is from the right and the bottom.
+        let (right, bottom) = (size.0 as i32 - region.right(), size.1 as i32 - region.bottom());
+        match self {
+            Self::None => region,
+            Self::Quarter => Rect { x: y, y: right, w: h, h: w },
+            Self::Half => Rect { x: right, y: bottom, w, h },
+            Self::ThreeQuarters => Rect { x: bottom, y: x, w: h, h: w },
+        }
+    }
+
+    /// Fills `to`, `w` by `h` pixels as on the desktop, from their `area` of
+    /// the picture, whose rows start `pitch` elements apart.
+    pub fn upright<T, U>(
+        self,
+        from: &[T],
+        pitch: usize,
+        (w, h): (usize, usize),
+        to: &mut [U],
+        pixel: impl Fn(&[T; 4]) -> [U; 4],
+    ) {
+        let pixels = |row: usize| from[row * pitch..].as_chunks::<4>().0;
+        let to = to.as_chunks_mut::<4>().0;
+        match self {
+            Self::None => {
+                for (y, to) in to.chunks_exact_mut(w).enumerate() {
+                    for (to, from) in to.iter_mut().zip(&pixels(y)[..w]) {
+                        *to = pixel(from);
+                    }
+                }
+            }
+            Self::Half => {
+                for (y, to) in to.chunks_exact_mut(w).enumerate() {
+                    for (to, from) in to.iter_mut().zip(pixels(h - 1 - y)[..w].iter().rev()) {
+                        *to = pixel(from);
+                    }
+                }
+            }
+            // A row of the picture is a column here. Done in small squares,
+            // as whole columns would keep missing the processor's cache.
+            Self::Quarter | Self::ThreeQuarters => {
+                const SQUARE: usize = 32;
+                for (n, to) in to.chunks_mut(w * SQUARE).enumerate() {
+                    for left in (0..w).step_by(SQUARE) {
+                        for (y, to) in to.chunks_exact_mut(w).enumerate() {
+                            let y = n * SQUARE + y;
+                            for (x, to) in to.iter_mut().enumerate().skip(left).take(SQUARE) {
+                                let (row, column) = if self == Self::Quarter { (w - 1 - x, y) } else { (x, h - 1 - y) };
+                                *to = pixel(&pixels(row)[column]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Captures part of a display as it changes.
 pub struct Duplicator {
     /// The display's top-left corner on the desktop.
@@ -95,7 +185,10 @@ pub struct Duplicator {
 struct Capture {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    /// Region-sized, readable copy of the screen.
+    turn: Turn,
+    /// Where the region is in the display's picture.
+    area: Rect,
+    /// Readable copy of that area.
     staging: ID3D11Texture2D,
 }
 
@@ -166,6 +259,8 @@ impl Duplicator {
             let Capture {
                 context,
                 duplication,
+                turn,
+                area,
                 staging,
             } = self.capture.as_ref().expect("running");
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -182,7 +277,7 @@ impl Duplicator {
             }
             let copied = (|| {
                 let texture: ID3D11Texture2D = resource.as_ref().expect("acquired").cast()?;
-                let r = self.region;
+                let r = *area;
                 let area = D3D11_BOX {
                     left: r.x as u32,
                     top: r.y as u32,
@@ -198,13 +293,12 @@ impl Duplicator {
             copied?;
             let mut mapped = Default::default();
             context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let row = self.region.w as usize * 4;
-            for (y, dst) in self.latest.chunks_exact_mut(row).enumerate() {
-                let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row);
-                for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                    d.copy_from_slice(&[s[2], s[1], s[0], 255]);
-                }
-            }
+            // The last row's padding may not be there.
+            let pitch = mapped.RowPitch as usize;
+            let len = pitch * (area.h as usize - 1) + area.w as usize * 4;
+            let pixels = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+            let size = (self.region.w as usize, self.region.h as usize);
+            turn.upright(pixels, pitch, size, &mut self.latest, |p| [p[2], p[1], p[0], 255]);
             context.Unmap(staging, 0);
             Ok(true)
         }
@@ -212,7 +306,7 @@ impl Duplicator {
 }
 
 /// Starts duplicating the display whose top-left corner is at `origin`,
-/// with a readable texture the size of `region`.
+/// with a readable texture for `region` of it.
 unsafe fn open(origin: (i32, i32), region: Rect) -> windows::core::Result<Capture> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -239,10 +333,12 @@ unsafe fn open(origin: (i32, i32), region: Rect) -> windows::core::Result<Captur
                 }
                 let (device, context) = crate::hdr::device(&adapter)?;
                 let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+                let turn = Turn::of(&duplication);
+                let area = turn.area(region, ((right - left) as u32, (bottom - top) as u32));
                 // Duplicated desktops are always BGRA.
                 let desc = D3D11_TEXTURE2D_DESC {
-                    Width: region.w,
-                    Height: region.h,
+                    Width: area.w,
+                    Height: area.h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -257,6 +353,8 @@ unsafe fn open(origin: (i32, i32), region: Rect) -> windows::core::Result<Captur
                 return Ok(Capture {
                     context,
                     duplication,
+                    turn,
+                    area,
                     staging: staging.expect("created"),
                 });
             }
@@ -268,6 +366,72 @@ unsafe fn open(origin: (i32, i32), region: Rect) -> windows::core::Result<Captur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A made-up desktop on a display turned each way, as Windows gives its
+    /// picture: any part of it comes out as it is on the desktop.
+    #[test]
+    fn rotated_displays_come_out_upright() {
+        let (w, h) = (70u32, 41u32);
+        let desktop = |x: u32, y: u32| [x as u8, y as u8, (x * y) as u8, 7];
+        for turn in 0..=4 {
+            let rotation = DXGI_MODE_ROTATION(turn);
+            // Where Microsoft's desktop duplication sample puts each pixel
+            // of the picture on the desktop (`SetDirtyVert`).
+            let on_desktop = |x: u32, y: u32| match turn {
+                2 => (w - 1 - y, x),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (y, h - 1 - x),
+                _ => (x, y),
+            };
+            let (pw, ph) = if matches!(turn, 2 | 4) { (h, w) } else { (w, h) };
+            let turn = Turn::for_rotation(rotation);
+            for region in [
+                Rect { x: 0, y: 0, w, h },
+                Rect { x: 0, y: 0, w: 1, h: 1 },
+                Rect { x: 5, y: 3, w: 60, h: 34 },
+                Rect { x: 68, y: 1, w: 2, h: 40 },
+            ] {
+                let area = turn.area(region, (w, h));
+                assert!(area.x >= 0 && area.y >= 0 && area.right() <= pw as i32 && area.bottom() <= ph as i32);
+                // The area's copy, with rows padded as a texture's are.
+                let pitch = area.w as usize * 4 + 12;
+                let mut copy = vec![99u8; pitch * area.h as usize];
+                for y in 0..area.h {
+                    for x in 0..area.w {
+                        let (dx, dy) = on_desktop(area.x as u32 + x, area.y as u32 + y);
+                        let at = y as usize * pitch + x as usize * 4;
+                        copy[at..at + 4].copy_from_slice(&desktop(dx, dy));
+                    }
+                }
+                copy.truncate(copy.len() - 12);
+                let mut got = vec![0u8; (region.w * region.h * 4) as usize];
+                turn.upright(&copy, pitch, (region.w as usize, region.h as usize), &mut got, |p| *p);
+                let want: Vec<u8> = (0..region.h)
+                    .flat_map(|y| (0..region.w).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| desktop(region.x as u32 + x, region.y as u32 + y))
+                    .collect();
+                assert!(got == want, "{turn:?} {region:?}");
+            }
+        }
+    }
+
+    /// How long turning a 4K picture takes: `cargo test --release
+    /// turn_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn turn_timing() {
+        let (w, h) = (2160usize, 3840usize);
+        let from = vec![1u8; w * h * 4];
+        let mut to = vec![0u8; w * h * 4];
+        for turn in [Turn::None, Turn::Quarter, Turn::Half, Turn::ThreeQuarters] {
+            let pitch = turn.area(Rect { x: 0, y: 0, w: w as u32, h: h as u32 }, (w as u32, h as u32)).w as usize * 4;
+            let start = Instant::now();
+            for _ in 0..20 {
+                turn.upright(&from, pitch, (w, h), &mut to, |p| [p[2], p[1], p[0], 255]);
+            }
+            println!("{turn:?}: {:?}", start.elapsed() / 20);
+        }
+    }
 
     #[test]
     fn recovery_keeps_trying_and_gives_up_only_on_a_lost_display() {
