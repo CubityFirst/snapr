@@ -53,6 +53,11 @@ pub struct AudioFormat {
 pub trait Encoder {
     /// Appends a frame (RGBA, `width * height * 4` bytes) lasting 1/fps s.
     fn video(&mut self, rgba: &[u8]) -> Result<(), String>;
+    /// Appends the previous frame again. `frame` is that frame, for encoders
+    /// that don't keep what they made of it.
+    fn repeat(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.video(frame)
+    }
     /// Appends interleaved samples right after the previous ones. Ignored
     /// without an audio track.
     fn audio(&mut self, samples: &[f32]) -> Result<(), String>;

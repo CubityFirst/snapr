@@ -2,7 +2,7 @@
 //! leaves it out of the frames.
 
 /// A cursor image, premultiplied RGBA, with its hotspot.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,

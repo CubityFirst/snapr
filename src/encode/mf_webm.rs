@@ -16,6 +16,7 @@ pub struct MfWebm {
     writer: Option<webm::Writer>,
     video: VideoFormat,
     frames: u64,
+    /// The latest frame.
     nv12: Vec<u8>,
     _session: Session,
 }
@@ -87,12 +88,12 @@ impl MfWebm {
 
 impl Encoder for MfWebm {
     fn video(&mut self, rgba: &[u8]) -> Result<(), String> {
-        let (w, h, fps) = (
-            self.video.width as usize,
-            self.video.height as usize,
-            self.video.fps.max(1) as u64,
-        );
-        rgba_to_nv12(rgba, w, h, &mut self.nv12);
+        rgba_to_nv12(rgba, self.video.width as usize, self.video.height as usize, &mut self.nv12);
+        self.repeat(rgba)
+    }
+
+    fn repeat(&mut self, _: &[u8]) -> Result<(), String> {
+        let fps = self.video.fps.max(1) as u64;
         let time = self.frames * TICKS / fps;
         let duration = (self.frames + 1) * TICKS / fps - time;
         let packets = self.vp9.encode(&self.nv12, time, duration)?;
