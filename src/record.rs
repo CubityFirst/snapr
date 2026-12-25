@@ -105,22 +105,20 @@ struct Taken(PathBuf);
 impl Taken {
     /// Picks the file and makes its folder.
     fn pick(to: &SaveAs) -> Result<Self, String> {
-        let out = Self(to.naming.path_where(&to.context, to.extension, |p| {
+        let out = to.naming.path_where(&to.context, to.extension, |p| {
             // Taken before looking for it: another recording may be about to
             // make it, or have made it and let go of the name since.
             let mut taken = TAKEN.lock().unwrap();
             if taken.iter().any(|t| t == p) {
-                return false;
+                return None;
             }
             taken.push(p.to_owned());
             // Not held while a slow drive answers.
             drop(taken);
-            let free = !p.exists();
-            if !free {
-                Self::let_go(p);
-            }
-            free
-        }));
+            // Let go of if it's there, or if another name is picked.
+            let file = Self(p.to_owned());
+            (!file.exists()).then_some(file)
+        });
         if let Some(dir) = out.parent() {
             // Looked at too, as making a share that's gone "works" (there's
             // no folder above it to make it in).
@@ -130,15 +128,11 @@ impl Taken {
         }
         Ok(out)
     }
-
-    fn let_go(path: &Path) {
-        TAKEN.lock().unwrap().retain(|t| t != path);
-    }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        Self::let_go(&self.0);
+        TAKEN.lock().unwrap().retain(|t| *t != self.0);
     }
 }
 
@@ -1209,6 +1203,29 @@ mod tests {
         assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *dir.join("same-2.mp4"));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(*Taken::pick(&save_as(&file)).unwrap(), *file);
+    }
+
+    /// Looking for a name asks about free ones it doesn't pick.
+    #[test]
+    fn only_the_picked_name_stays_taken() {
+        let dir = folder("record-many-names");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("same.mp4");
+        std::fs::write(&file, "").unwrap();
+        for n in 2..=100 {
+            std::fs::write(dir.join(format!("same-{n}.mp4")), "").unwrap();
+        }
+        let held = || {
+            let taken = TAKEN.lock().unwrap();
+            taken.iter().filter(|t| t.starts_with(&dir)).cloned().collect::<Vec<_>>()
+        };
+        let first = Taken::pick(&save_as(&file)).unwrap();
+        assert_eq!(*first, *dir.join("same-101.mp4"));
+        assert_eq!(held(), [first.to_path_buf()]);
+        let second = Taken::pick(&save_as(&file)).unwrap();
+        assert_eq!(*second, *dir.join("same-102.mp4"));
+        drop((first, second));
+        assert!(held().is_empty());
     }
 
     #[test]
