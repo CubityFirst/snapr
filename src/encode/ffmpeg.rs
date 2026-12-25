@@ -1,14 +1,20 @@
 //! FFmpeg: on Linux (no system encoder), and on Windows and macOS when
 //! chosen over the system's encoder. Frames are converted to NV12 (BT.709,
 //! as the other encoders get them) and piped into an `ffmpeg` process. With
-//! sound, the video goes to a temporary file and the mixed
-//! sound to a raw f32 file, and FFmpeg combines them when it's finished.
+//! sound, the video goes to a temporary file, a second `ffmpeg` encodes the
+//! mixed sound to another as it arrives, and a third copies both into the
+//! recording when it's finished.
 //! MP4 is H.264 and AAC, WebM VP9 and Opus.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{AudioFormat, Encoder, FfmpegConfig, VideoFormat, is_webm, rgba_to_nv12, video_bitrate};
 use crate::settings::FfmpegOptions;
@@ -38,11 +44,205 @@ pub struct Ffmpeg {
     nv12: Vec<u8>,
 }
 
-/// The mixed sound, written raw while recording.
+/// The mixed sound, on its way to a temporary file.
 struct Sound {
-    path: PathBuf,
-    file: BufWriter<File>,
-    format: AudioFormat,
+    to: SoundTo,
+    /// Dropped after `to`, which has let go of the file by then.
+    file: TempFile,
+}
+
+enum SoundTo {
+    Encoder(SoundEncoder),
+    /// Raw f32 samples, to encode at the end: when the encoder can't start.
+    Raw(BufWriter<File>, AudioFormat),
+}
+
+/// Removed when dropped.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Sound {
+    fn open(program: &str, format: AudioFormat, webm: bool) -> Result<Self, String> {
+        // These two keep the encoder's start delay and the exact length, so
+        // the copy in the recording is as if encoded there. (Matroska rounds
+        // to milliseconds, and AAC loses its delay in it.)
+        let file = TempFile(temp_base().with_extension(if webm { "ogg" } else { "m4a" }));
+        // Made here so a temp folder that can't be written to is found out
+        // before recording.
+        let raw = File::create(&file.0).map_err(|e| format!("couldn't create {}: {e}", file.0.display()))?;
+        let to = match SoundEncoder::start(program, format, webm, &file.0) {
+            Ok(encoder) => SoundTo::Encoder(encoder),
+            Err(_) => SoundTo::Raw(BufWriter::new(raw), format),
+        };
+        Ok(Self { to, file })
+    }
+
+    fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        match &mut self.to {
+            SoundTo::Encoder(encoder) => encoder.write(samples),
+            SoundTo::Raw(file, _) => file
+                .write_all(&bytes(samples))
+                .map_err(|e| format!("couldn't write audio: {e}"))?,
+        }
+        Ok(())
+    }
+
+    /// Finishes the temporary file. `Some` is the format of raw samples.
+    fn finish(&mut self) -> Result<Option<AudioFormat>, String> {
+        match &mut self.to {
+            SoundTo::Encoder(encoder) => encoder.finish().map(|()| None),
+            SoundTo::Raw(file, format) => file
+                .flush()
+                .map(|()| Some(*format))
+                .map_err(|e| format!("couldn't write audio: {e}")),
+        }
+    }
+}
+
+fn bytes(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// How long the sound's encoder may leave sound waiting, or take to end,
+/// before it counts as stuck. A minute's sound takes it about a second.
+const STUCK: Duration = Duration::from_secs(30);
+/// The most sound (in bytes) kept waiting for an encoder that's too slow:
+/// 46 minutes. Only the padding after the PC slept gets anywhere near.
+const MOST_WAITING: u64 = 1 << 30;
+
+/// An FFmpeg that encodes the sound while it's being recorded. The recording
+/// thread never waits for it: another one feeds it.
+struct SoundEncoder {
+    child: Child,
+    /// To the thread that feeds FFmpeg. Dropped to finish.
+    samples: Option<Sender<Vec<f32>>>,
+    /// The last line FFmpeg printed, once it has ended.
+    ended: Receiver<String>,
+    /// Bytes handed over for FFmpeg, and how many of them it has taken.
+    sent: u64,
+    taken: Arc<AtomicU64>,
+    /// `taken` when it last changed, and when that was.
+    progress: (u64, Instant),
+    /// Why it was given up on. The recording goes on without sound.
+    failed: Option<&'static str>,
+}
+
+impl SoundEncoder {
+    fn start(program: &str, format: AudioFormat, webm: bool, out: &Path) -> std::io::Result<Self> {
+        let mut child = command(program)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(raw_sound(format))
+            .args(["-i", "-"])
+            .args(sound_codec(webm))
+            .arg(out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let (samples, waiting) = mpsc::channel::<Vec<f32>>();
+        let taken = Arc::new(AtomicU64::new(0));
+        let count = taken.clone();
+        thread::spawn(move || {
+            for samples in waiting {
+                // In parts, so a long piece shows progress too.
+                for part in bytes(&samples).chunks(1 << 16) {
+                    if stdin.write_all(part).is_err() {
+                        return; // FFmpeg has ended; `finish` finds out why
+                    }
+                    count.fetch_add(part.len() as u64, Ordering::SeqCst);
+                }
+            }
+            // `stdin` closes here, which tells FFmpeg to write out the file.
+        });
+        // Read as it comes, or FFmpeg would block on a full pipe.
+        let (last_line, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let lines = BufReader::new(stderr).split(b'\n').map_while(Result::ok);
+            let last = lines.filter(|l| !l.trim_ascii().is_empty()).last().unwrap_or_default();
+            let _ = last_line.send(String::from_utf8_lossy(&last).trim().to_string());
+        });
+        Ok(Self {
+            child,
+            samples: Some(samples),
+            ended,
+            sent: 0,
+            taken,
+            progress: (0, Instant::now()),
+            failed: None,
+        })
+    }
+
+    fn write(&mut self, samples: &[f32]) {
+        let Some(queue) = &self.samples else {
+            return; // given up
+        };
+        // Before sending, as these samples can be taken at once.
+        let waiting = self.sent - self.taken.load(Ordering::SeqCst);
+        self.sent += size_of_val(samples) as u64;
+        // Fails once FFmpeg has ended; `finish` finds out why.
+        let _ = queue.send(samples.to_vec());
+        if waiting == 0 {
+            // All caught up until now, however long ago the last piece was.
+            self.progress.1 = Instant::now();
+        } else if waiting > MOST_WAITING {
+            self.give_up("the sound's encoder couldn't keep up");
+        } else if self.is_stuck() {
+            self.give_up("the sound's encoder got stuck");
+        }
+    }
+
+    /// Whether FFmpeg hasn't taken any sound for a long time.
+    fn is_stuck(&mut self) -> bool {
+        let taken = self.taken.load(Ordering::SeqCst);
+        if taken != self.progress.0 {
+            self.progress = (taken, Instant::now());
+        }
+        self.progress.1.elapsed() > STUCK
+    }
+
+    fn give_up(&mut self, why: &'static str) {
+        self.failed = Some(why);
+        self.samples = None;
+        let _ = self.child.kill();
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.sent == 0 {
+            return Err("there wasn't any".into());
+        }
+        self.samples = None;
+        self.progress.1 = Instant::now();
+        let error = loop {
+            if let Some(why) = self.failed {
+                return Err(why.into());
+            }
+            match self.ended.recv_timeout(Duration::from_millis(500)) {
+                Ok(line) => break line,
+                Err(_) if self.is_stuck() => self.give_up("the sound's encoder got stuck"),
+                Err(_) => {}
+            }
+        };
+        let status = self.child.wait().map_err(|e| format!("FFmpeg didn't finish: {e}"))?;
+        if status.success() && self.taken.load(Ordering::SeqCst) == self.sent {
+            return Ok(());
+        }
+        let detail = if error.is_empty() { "no details" } else { &error };
+        Err(format!("FFmpeg couldn't encode the sound ({status}): {detail}"))
+    }
+}
+
+impl Drop for SoundEncoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Ffmpeg {
@@ -60,16 +260,8 @@ impl Ffmpeg {
         let encoder = pick_encoder(&program, webm)?;
         let (video_path, sound) = match audio {
             Some(format) => {
-                let temp = temp_base();
-                let path = temp.with_extension("f32");
-                let file = File::create(&path)
-                    .map_err(|e| format!("couldn't create {}: {e}", path.display()))?;
-                let sound = Sound {
-                    path,
-                    file: BufWriter::new(file),
-                    format,
-                };
-                (temp.with_extension(if webm { "webm" } else { "mp4" }), Some(sound))
+                let path = temp_base().with_extension(if webm { "webm" } else { "mp4" });
+                (path, Some(Sound::open(&program, format, webm)?))
             }
             None => (out.to_owned(), None),
         };
@@ -101,14 +293,10 @@ impl Encoder for Ffmpeg {
     }
 
     fn audio(&mut self, samples: &[f32]) -> Result<(), String> {
-        let Some(sound) = &mut self.sound else {
-            return Ok(());
-        };
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        sound
-            .file
-            .write_all(&bytes)
-            .map_err(|e| format!("couldn't write audio: {e}"))
+        match &mut self.sound {
+            Some(sound) => sound.write(samples),
+            None => Ok(()),
+        }
     }
 
     fn finish(mut self: Box<Self>) -> Result<Option<String>, String> {
@@ -130,14 +318,8 @@ impl Encoder for Ffmpeg {
             return Ok(None);
         };
         let muxed = sound
-            .file
-            .flush()
-            .map_err(|e| format!("couldn't write audio: {e}"))
-            .and_then(|()| mux(&self.program, &self.video, &sound.path, sound.format, &self.out, self.webm));
-        // Taken from `self`, so `drop` won't remove it: the raw samples
-        // (about 23 MB a minute) are done with either way.
-        drop(sound.file);
-        let _ = std::fs::remove_file(&sound.path);
+            .finish()
+            .and_then(|raw| mux(&self.program, &self.video, &sound.file.0, raw, &self.out, self.webm));
         let mut warning = None;
         if let Err(e) = muxed {
             warning = Some(format!("saved without sound: {e}"));
@@ -155,9 +337,6 @@ impl Drop for Ffmpeg {
         if self.stdin.is_some() {
             let _ = self.child.kill();
             let _ = self.child.wait();
-        }
-        if let Some(sound) = &self.sound {
-            let _ = std::fs::remove_file(&sound.path);
         }
         if self.video != self.out {
             let _ = std::fs::remove_file(&self.video);
@@ -287,25 +466,41 @@ fn temp_base() -> PathBuf {
     std::env::temp_dir().join(format!("snapr-{}-{tag}", std::process::id()))
 }
 
-/// Combines the silent video with the raw f32 sound into `out` (AAC, or
-/// Opus for WebM).
-fn mux(ffmpeg: &str, video: &Path, sound: &Path, format: AudioFormat, out: &Path, webm: bool) -> Result<(), String> {
-    let (codec, flags): (&[&str], &[&str]) = if webm {
-        (&["-c:a", "libopus", "-b:a", "128k"], &[])
+/// The options for reading raw samples in `format`.
+fn raw_sound(format: AudioFormat) -> [String; 6] {
+    let (rate, channels) = (format.sample_rate.to_string(), format.channels.to_string());
+    ["-f", "f32le", "-ar", &rate, "-ac", &channels].map(String::from)
+}
+
+/// AAC, or Opus for WebM.
+fn sound_codec(webm: bool) -> [&'static str; 4] {
+    if webm {
+        ["-c:a", "libopus", "-b:a", "128k"]
     } else {
-        (&["-c:a", "aac", "-b:a", "160k"], &["-movflags", "+faststart"])
-    };
-    let output = command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(video)
-        .args(["-f", "f32le", "-ar", &format.sample_rate.to_string()])
-        .args(["-ac", &format.channels.to_string(), "-i"])
+        ["-c:a", "aac", "-b:a", "160k"]
+    }
+}
+
+/// Combines the silent video with the sound into `out`. The sound is copied,
+/// or if it's `raw` samples, encoded.
+fn mux(ffmpeg: &str, video: &Path, sound: &Path, raw: Option<AudioFormat>, out: &Path, webm: bool) -> Result<(), String> {
+    let mut cmd = command(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(video);
+    if let Some(format) = raw {
+        cmd.args(raw_sound(format));
+    }
+    cmd.arg("-i")
         .arg(sound)
         .args(["-map", "0:v", "-map", "1:a"])
-        .args(["-c:v", "copy"])
-        .args(codec)
-        .args(["-shortest"])
-        .args(flags)
+        .args(["-c", "copy"]);
+    if raw.is_some() {
+        cmd.args(sound_codec(webm));
+    }
+    if !webm {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    let output = cmd
+        .arg("-shortest")
         .arg(out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -428,5 +623,125 @@ mod tests {
         assert!(sharp > rough * 2, "CRF 10: {sharp} bytes, CRF 45: {rough}");
         assert!(info.contains("snapr options"), "{info}");
         assert!(FfmpegOptions { extra_args: r#"-metadata "title"#.into(), ..Default::default() }.extra_args().is_err());
+    }
+
+    /// A second or so of a flashing picture and a sweeping tone, with the
+    /// sound encoded meanwhile, or as before, at the end (`raw`). `None`
+    /// without FFmpeg.
+    fn recording(webm: bool, audio: AudioFormat, raw: bool) -> Option<(Box<Ffmpeg>, PathBuf)> {
+        if command("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipped: no FFmpeg");
+            return None;
+        }
+        let out = temp_base().with_extension(if webm { "webm" } else { "mp4" });
+        let video = VideoFormat { width: 64, height: 48, fps: 30 };
+        let mut enc = Box::new(Ffmpeg::open(&FfmpegConfig::default(), &out, video, Some(audio)).unwrap());
+        if raw {
+            let file = TempFile(temp_base().with_extension("f32"));
+            let to = SoundTo::Raw(BufWriter::new(File::create(&file.0).unwrap()), audio);
+            enc.sound = Some(Sound { to, file });
+        }
+        let per_frame = audio.sample_rate as usize / 30;
+        for n in 0..35 {
+            enc.video(&[(n * 40 % 256) as u8; 64 * 48 * 4]).unwrap();
+            let samples: Vec<f32> = (n * per_frame..(n + 1) * per_frame)
+                .flat_map(|i| {
+                    let t = i as f32 / audio.sample_rate as f32;
+                    vec![(t * t * 3000.0).sin() * 0.3; audio.channels as usize]
+                })
+                .collect();
+            enc.audio(&samples).unwrap();
+        }
+        // The sound runs on a little, as when Stop is pressed. (If both end
+        // on the same sample, `-shortest` can drop the last B-frame.)
+        enc.audio(&vec![0.1; per_frame * 3 * audio.channels as usize]).unwrap();
+        Some((enc, out))
+    }
+
+    fn temp_files(enc: &Ffmpeg) -> [PathBuf; 2] {
+        [enc.video.clone(), enc.sound.as_ref().unwrap().file.0.clone()]
+    }
+
+    /// Encoding the sound while recording gives what encoding it at the end
+    /// does: the same packets at the same times. Skipped without FFmpeg.
+    #[test]
+    fn sound_is_the_same_as_encoded_at_the_end() {
+        for (webm, sample_rate, channels) in [(false, 48_000, 2), (false, 44_100, 1), (true, 48_000, 2)] {
+            let packets = |raw| {
+                let (enc, out) = recording(webm, AudioFormat { sample_rate, channels }, raw)?;
+                let temp = temp_files(&enc);
+                assert_eq!(enc.finish().unwrap(), None);
+                assert!(!temp.iter().any(|f| f.exists()), "left {temp:?}");
+                // Each packet's stream, times, length and hash.
+                let list = command("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&out)
+                    .args(["-map", "0", "-c", "copy", "-f", "framemd5", "-"])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&out);
+                Some(String::from_utf8_lossy(&list.stdout).into_owned())
+            };
+            let (Some(live), Some(at_end)) = (packets(false), packets(true)) else {
+                return;
+            };
+            assert!(live.lines().filter(|l| l.starts_with("1,")).count() > 40, "{live}");
+            assert_eq!(live, at_end, "webm {webm}, {sample_rate} Hz, {channels} channels");
+        }
+    }
+
+    /// When the sound's encoder dies, the recording is still saved, without
+    /// sound. Aborting stops FFmpeg and leaves nothing behind.
+    #[test]
+    fn survives_losing_the_sound() {
+        let audio = AudioFormat { sample_rate: 48_000, channels: 2 };
+        let Some((mut enc, out)) = recording(false, audio, false) else {
+            return;
+        };
+        let temp = temp_files(&enc);
+        let Some(Sound { to: SoundTo::Encoder(sound), .. }) = &mut enc.sound else {
+            panic!("not encoding the sound");
+        };
+        sound.child.kill().unwrap();
+        enc.audio(&[0.0; 3200]).unwrap();
+        enc.video(&[0; 64 * 48 * 4]).unwrap();
+        let warning = enc.finish().unwrap().unwrap();
+        assert!(warning.starts_with("saved without sound: FFmpeg couldn't encode"), "{warning}");
+        let info = command("ffmpeg").arg("-i").arg(&out).output().unwrap();
+        let info = String::from_utf8_lossy(&info.stderr);
+        assert!(info.contains("Video: h264") || info.contains("Video: mpeg4"), "{info}");
+        assert!(!info.contains("Audio"), "{info}");
+        assert!(!temp.iter().any(|f| f.exists()), "left {temp:?}");
+        let _ = std::fs::remove_file(&out);
+
+        let (enc, out) = recording(false, audio, false).unwrap();
+        let temp = temp_files(&enc);
+        drop(enc);
+        assert!(!temp.iter().any(|f| f.exists()), "left {temp:?}");
+        assert!(!out.exists());
+    }
+
+    /// How long a recording with sound takes to finish, by its length:
+    /// `cargo test ffmpeg_stop_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ffmpeg_stop_timing() {
+        let video = VideoFormat { width: 320, height: 180, fps: 30 };
+        let audio = AudioFormat { sample_rate: 48_000, channels: 2 };
+        for seconds in [5, 120] {
+            let out = temp_base().with_extension("mp4");
+            let mut enc: Box<dyn Encoder> =
+                Box::new(Ffmpeg::open(&FfmpegConfig::default(), &out, video, Some(audio)).unwrap());
+            for n in 0..seconds * 30 {
+                enc.video(&[n as u8; 320 * 180 * 4]).unwrap();
+                enc.audio(&[(n % 7) as f32 / 50.0; 3200]).unwrap();
+                // Quicker than real time, but not than the sound's encoder.
+                thread::sleep(Duration::from_millis(1));
+            }
+            let stop = Instant::now();
+            assert_eq!(enc.finish().unwrap(), None);
+            println!("{seconds} s recorded, finished in {:?}", stop.elapsed());
+            std::fs::remove_file(&out).unwrap();
+        }
     }
 }
