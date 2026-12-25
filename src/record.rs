@@ -946,13 +946,61 @@ fn open_hdr(
     Ok((Box::new(frames), encoder, first))
 }
 
+/// Whether frames the encoder was too slow for are still sent, late, or left
+/// out. Sending them keeps the frame rate constant, and is right after a slow
+/// moment or while repeating a frame is quick. But where it takes as long as a
+/// new one, it only puts the encoder further behind, so at most a tenth of the
+/// time goes on it. (FFmpeg gets them all regardless: it takes frames at a
+/// fixed rate.)
+struct CatchUp {
+    /// Seconds that may go on it now; below zero when it took longer.
+    spare: f64,
+    /// The least time sending a repeat, and a new picture, has taken.
+    quickest: [f64; 2],
+    /// How much longer than that it takes on average lately. Encoders queue
+    /// frames, so it's not the frame that filled the queue that waits.
+    wait: f64,
+}
+
+impl CatchUp {
+    /// The picture stands still for about this long at most.
+    const MOST: f64 = 0.1;
+
+    fn new() -> Self {
+        Self { spare: Self::MOST, quickest: [f64::MAX; 2], wait: 0.0 }
+    }
+
+    fn passed(&mut self, time: Duration) {
+        self.spare = (self.spare + time.as_secs_f64() / 10.0).min(Self::MOST);
+    }
+
+    /// A frame has been sent, a `new` picture or not, and a `late` one or the
+    /// first in a while.
+    fn sent(&mut self, new: bool, late: bool, took: Duration) {
+        let took = took.as_secs_f64();
+        let quickest = self.quickest[new as usize].min(took);
+        self.quickest[new as usize] = quickest;
+        self.wait += ((took - quickest).min(Self::MOST) - self.wait) / 16.0;
+        if late {
+            self.spare = (self.spare - quickest - self.wait).max(-Self::MOST);
+        }
+    }
+
+    /// Whether missed frames are left out, `spent` into sending them.
+    fn leaves_out(&self, spent: Duration) -> bool {
+        self.spare <= 0.0 || spent.as_secs_f64() > Self::MOST
+    }
+}
+
 /// Feeds the encoder one frame per tick until stopped, repeating the latest
 /// frame when the screen hasn't changed (DXGI only reports changes), and
 /// with it the sound that has arrived. A frame that's the same as the one
 /// before is only sent again, not drawn and converted again, so recording a
 /// still screen takes little work. Time spent paused is left out of the
 /// video. With `cursor_origin` (the region's global top-left corner), the
-/// mouse pointer is drawn in. Starts `clock` along with the video.
+/// mouse pointer is drawn in. Starts `clock` along with the video. Frames
+/// an encoder is too slow for are left out if it can do without (see
+/// `CatchUp`).
 fn pump(
     frames: &mut dyn Frames,
     fps: u32,
@@ -986,8 +1034,23 @@ fn pump(
     let mut written: u64 = 1;
     // Whether the screen has changed since the last frame sent.
     let mut changed = false;
-    while !flags.stop.load(Ordering::Relaxed) {
-        if flags.pause.load(Ordering::Relaxed) {
+    let mut catch_up = CatchUp::new();
+    let mut round = Instant::now();
+    let due_by = |start: Instant| (start.elapsed().as_secs_f64() / interval.as_secs_f64()) as u64 + 1;
+    loop {
+        let stopping = flags.stop.load(Ordering::Relaxed);
+        let paused = flags.pause.load(Ordering::Relaxed);
+        if stopping {
+            // Stopped while behind, one more round takes the video to the
+            // end, with the screen as it was then. Not for an encoder that
+            // needs every frame: that could take as long again.
+            let behind = due_by(start) > written + 1;
+            if !behind || flags.abort.load(Ordering::Relaxed) || !encoder.skip(0) {
+                break;
+            }
+            // The sound ends here too, not once that's encoded.
+            clock.lock().unwrap().set_paused(true);
+        } else if paused {
             let paused_at = Instant::now();
             while flags.pause.load(Ordering::Relaxed) && !flags.stop.load(Ordering::Relaxed) {
                 frames.skip();
@@ -998,21 +1061,48 @@ fn pump(
             changed = true;
             continue;
         }
-        changed |= frames.update()?;
+        // What's on the screen while paused stays out of the video.
+        let hold = stopping && paused;
+        if !hold {
+            changed |= frames.update()?;
+        }
         // Catch up if encoding fell behind, so the video keeps real time.
-        let due = (start.elapsed().as_secs_f64() / interval.as_secs_f64()) as u64 + 1;
+        let due = due_by(start);
+        catch_up.passed(round.elapsed());
+        round = Instant::now();
+        // Since the first frame, which would have been sent anyway.
+        let mut late: Option<Instant> = None;
         while written < due {
+            let missed = due - written - 1;
+            let spent = late.map_or(Duration::ZERO, |since| since.elapsed());
+            if missed > 0 && catch_up.leaves_out(spent) && encoder.skip(missed) {
+                // This one is the latest again.
+                if late.is_some() && !hold {
+                    changed |= frames.update()?;
+                }
+                written += missed;
+            }
             let p = pointer(&mut cursors);
-            if changed || p != drawn {
-                encoder.video(frames.frame(p.as_ref().map(|(at, i)| (*at, i))))?;
+            let new = !hold && (changed || p != drawn);
+            let began;
+            if new {
+                let frame = frames.frame(p.as_ref().map(|(at, i)| (*at, i)));
+                began = Instant::now();
+                encoder.video(frame)?;
                 (drawn, changed) = (p, false);
             } else {
+                began = Instant::now();
                 encoder.repeat(frames.last())?;
             }
+            catch_up.sent(new, late.is_some(), began.elapsed());
+            late.get_or_insert_with(Instant::now);
             written += 1;
         }
         if let Some(sound) = &mut sound {
             encoder.audio(&sound.mixed())?;
+        }
+        if stopping {
+            break;
         }
         let next = start + interval * written as u32;
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -1375,6 +1465,180 @@ mod tests {
         pumping.join().unwrap();
         let new: Vec<u8> = sent.lock().unwrap().iter().flatten().copied().collect();
         assert_eq!(new, [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// How many frames are left out of ten seconds at 60 fps by an encoder
+    /// that takes `encode` ms for a frame, on top of `convert` ms for a new
+    /// picture, takes on up to `queue` frames ahead, and is held up for
+    /// `stall` ms once: `pump`'s loop with time made up.
+    fn left_out(convert: f64, encode: f64, queue: u32, stall: f64) -> u64 {
+        let ms = |t: f64| Duration::from_secs_f64(t / 1000.0);
+        let mut c = CatchUp::new();
+        let (mut now, mut round, mut written, mut out) = (0.0, 0.0, 1, 0);
+        // When the encoder is done with what it has.
+        let mut done = 0.0f64;
+        let mut stall = Some(stall);
+        while now < 10_000.0 {
+            let due = (now * 60.0 / 1000.0) as u64 + 1;
+            c.passed(ms(now - round));
+            round = now;
+            let mut late = None;
+            while written < due {
+                let missed = due - written - 1;
+                if missed > 0 && c.leaves_out(ms(late.map_or(0.0, |since| now - since))) {
+                    written += missed;
+                    out += missed;
+                }
+                let new = late.is_none();
+                let handed_over = now + if new { convert } else { 0.0 };
+                done = done.max(handed_over) + encode;
+                let after = handed_over.max(done - queue as f64 * encode);
+                c.sent(new, !new, ms(after - now));
+                now = after;
+                late.get_or_insert(now);
+                written += 1;
+            }
+            if now > 1_000.0 {
+                now += stall.take().unwrap_or(0.0);
+            }
+            now = now.max(written as f64 * 1000.0 / 60.0 + 0.01);
+        }
+        out
+    }
+
+    /// The frame rate is only given up when sending every frame is what puts
+    /// the encoder behind.
+    #[test]
+    fn leaves_frames_out_only_when_behind() {
+        for queue in [0, 8] {
+            // On time, and after a slow moment.
+            assert_eq!(left_out(2.0, 6.0, queue, 0.0), 0);
+            assert_eq!(left_out(2.0, 13.0, queue, 0.0), 0);
+            assert_eq!(left_out(2.0, 6.0, queue, 100.0), 0);
+            // New pictures are slow, but repeating them is quick.
+            assert_eq!(left_out(25.0, 2.0, queue, 0.0), 0);
+            // Held up for two seconds: not all of it is made up for, but it's
+            // back to every frame after that, slow pictures or not.
+            for (convert, encode) in [(2.0, 6.0), (25.0, 2.0)] {
+                let out = left_out(convert, encode, queue, 2000.0);
+                assert!((60..120).contains(&out), "{out}");
+            }
+            // Twice as slow as it should be: nearly every other frame.
+            let out = left_out(2.0, 33.0, queue, 0.0);
+            assert!((240..320).contains(&out), "{out}");
+        }
+    }
+
+    /// Takes `each` for a frame, new or repeated. Notes the time each new
+    /// picture is shown at, and counts the frames sent and left out.
+    struct Slow {
+        each: Duration,
+        skips: bool,
+        sent: Arc<Mutex<SlowSent>>,
+    }
+
+    #[derive(Default)]
+    struct SlowSent {
+        new: Vec<(u64, u8)>,
+        frames: u64,
+        left_out: u64,
+    }
+
+    impl Encoder for Slow {
+        fn video(&mut self, frame: &[u8]) -> Result<(), String> {
+            let mut sent = self.sent.lock().unwrap();
+            let at = sent.frames;
+            sent.new.push((at, frame[0]));
+            drop(sent);
+            self.repeat(frame)
+        }
+        fn repeat(&mut self, _: &[u8]) -> Result<(), String> {
+            thread::sleep(self.each);
+            self.sent.lock().unwrap().frames += 1;
+            Ok(())
+        }
+        fn skip(&mut self, frames: u64) -> bool {
+            if self.skips {
+                let mut sent = self.sent.lock().unwrap();
+                sent.frames += frames;
+                sent.left_out += frames;
+            }
+            self.skips
+        }
+        fn audio(&mut self, _: &[f32]) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Records at 50 fps with an encoder that takes two frames' time for
+    /// each, until `until` is done with it, which is given a way to change the
+    /// screen. Gives what was sent and how many seconds the sound's clock had
+    /// run.
+    fn record_slowly(skips: bool, until: impl FnOnce(&Flags, &Mutex<Clock>, &dyn Fn(u8))) -> (SlowSent, f64) {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = std::sync::mpsc::channel();
+        let (flags, clock) = (Arc::new(Flags::default()), Arc::new(Mutex::new(Clock::default())));
+        let sent = Arc::<Mutex<SlowSent>>::default();
+        let mut encoder = Slow { each: Duration::from_millis(40), skips, sent: sent.clone() };
+        let (pump_flags, pump_clock) = (flags.clone(), clock.clone());
+        let pumping = thread::spawn(move || {
+            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+            pump(&mut source, 50, None, &mut encoder, None, &pump_flags, &pump_clock).unwrap();
+        });
+        while !flags.live.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        until(&flags, &clock, &|shade| tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap());
+        flags.stop.store(true, Ordering::Relaxed);
+        pumping.join().unwrap();
+        let ran = clock.lock().unwrap().elapsed().as_secs_f64();
+        (std::mem::take(&mut *sent.lock().unwrap()), ran)
+    }
+
+    /// Shows shades 1 to 40, 15 ms apart.
+    fn keep_changing(show: &dyn Fn(u8)) {
+        for shade in 1..=40 {
+            show(shade);
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// With an encoder that can't keep up, the video is still as long as the
+    /// sound, keeps moving, and ends with the screen as it was at the end.
+    #[test]
+    fn a_slow_encoder_keeps_real_time() {
+        let (sent, ran) = record_slowly(true, |_, _, show| keep_changing(show));
+        assert!(sent.new.is_sorted_by(|a, b| a.0 < b.0 && a.1 < b.1), "{:?}", sent.new);
+        assert_eq!(sent.new.last().unwrap().1, 40);
+        assert!(sent.new.len() >= 5 && sent.left_out > 0, "{:?}", sent.new);
+        let length = sent.frames as f64 / 50.0;
+        assert!((length - ran).abs() < 0.1, "{length} s of video, {ran} s of sound");
+        // One that needs every frame gets them, late.
+        let (sent, _) = record_slowly(false, |_, _, _| thread::sleep(Duration::from_millis(300)));
+        assert!(sent.left_out == 0 && sent.frames >= 5, "{} frames", sent.frames);
+    }
+
+    /// Stopped while paused, when behind: the video reaches the pause, but
+    /// doesn't show what was on the screen during it.
+    #[test]
+    fn a_pause_stays_out_of_a_slow_recording() {
+        let (sent, ran) = record_slowly(true, |flags, clock, show| {
+            keep_changing(show);
+            flags.pause.store(true, Ordering::Relaxed);
+            clock.lock().unwrap().set_paused(true);
+            // Longer than the frame it's on takes.
+            thread::sleep(Duration::from_millis(300));
+            show(99);
+            thread::sleep(Duration::from_millis(100));
+        });
+        assert!(sent.new.iter().all(|&(_, shade)| shade <= 40), "{:?}", sent.new);
+        let length = sent.frames as f64 / 50.0;
+        // It notices the pause once it's done with a frame.
+        assert!(length > ran - 0.05 && length < ran + 0.3, "{length} s of video, {ran} s of sound");
     }
 
     /// An encoder whose `finish` succeeds or fails as told.
