@@ -372,7 +372,7 @@ impl Sender<'_> {
 /// A file, to be named as a dropped file would be.
 fn file_item(path: PathBuf) -> Result<Checked, String> {
     if !path.is_file() {
-        return Err("not a file".into());
+        return Err("isn't a file".into());
     }
     let ext = path
         .extension()
@@ -676,7 +676,7 @@ mod tests {
         for (name, (file, line)) in names.iter().zip(files.iter().zip(&printed)) {
             let name = name.rsplit('/').next().unwrap();
             let expected = if name.contains("missing") {
-                Err("not a file".into())
+                Err("isn't a file".into())
             } else if name.contains("refused") {
                 Err("403 Forbidden: no details".into())
             } else if !taken.insert(name) {

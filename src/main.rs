@@ -2293,7 +2293,7 @@ fn output_config(settings: &Settings) -> Result<output::Config, String> {
         };
         let secret = if u.needs_secret() {
             let Some(secret) = secrets::get(u) else {
-                eprintln!("upload destination {}: no secret key stored", u.name);
+                eprintln!("upload destination {}: no secret key stored; enter it in Settings", u.name);
                 continue;
             };
             secret

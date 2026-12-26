@@ -1295,14 +1295,8 @@ fn key_caps(ui: &mut egui::Ui, hotkey: &str) {
     let caps: Vec<_> = hotkey
         .split('+')
         .map(|key| {
-            let key = key.trim();
-            let name = key
-                .strip_prefix("Key")
-                .or_else(|| key.strip_prefix("Digit"))
-                .filter(|k| k.len() == 1)
-                .unwrap_or(key);
             let text = ui.painter().layout_no_wrap(
-                name.to_owned(),
+                crate::keys::label(key).unwrap_or_default(),
                 egui::FontId::proportional(12.0),
                 palette.text_strong,
             );
@@ -1454,12 +1448,7 @@ fn details(file: Option<&File>, size: Option<[u32; 2]>) -> String {
         parts.push(format!("{w} \u{00d7} {h}"));
     }
     if let Some(File::Found { len, modified }) = file {
-        let bytes = *len as f64;
-        parts.push(if bytes >= 1024.0 * 1024.0 {
-            format!("{:.1} MB", bytes / 1024.0 / 1024.0)
-        } else {
-            format!("{:.0} KB", (bytes / 1024.0).ceil())
-        });
+        parts.push(main_window::bytes(*len));
         if let Some(modified) = modified {
             parts.push(ago(*modified));
         }
@@ -1677,6 +1666,13 @@ mod tests {
         assert_eq!(before.len(), MAX_ITEMS);
     }
 
+    #[test]
+    fn sizes_go_up_to_gigabytes() {
+        let file = |len| File::Found { len, modified: None };
+        assert_eq!(details(Some(&file(2 << 30)), Some([1920, 1080])), "1920 \u{00d7} 1080 \u{00b7} 2.0 GB");
+        assert_eq!(details(Some(&file(1536)), None), "1.5 KB");
+    }
+
     /// A file deleted while the page is open leaves it once the window is
     /// used again, along with what was picked, but not under a click.
     #[test]
@@ -1688,7 +1684,8 @@ mod tests {
         let rest = paths(&g.items[1..]);
         let ctx = egui::Context::default();
         run_until(&ctx, &mut g, |g| g.files.len() == 4);
-        assert!(details(g.files.get(&gone), None).contains(" KB"));
+        let size = main_window::bytes(std::fs::metadata(&gone).unwrap().len());
+        assert!(details(g.files.get(&gone), None).starts_with(&size));
         g.selected = Some(gone.clone());
         g.picked = vec![rest[0].clone(), gone.clone()];
 
