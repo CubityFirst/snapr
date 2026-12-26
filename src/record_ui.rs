@@ -7,7 +7,7 @@
 // `Edges` and `BarWindow` only have their X11 variants on Linux.
 #![cfg_attr(not(target_os = "linux"), allow(irrefutable_let_patterns))]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
@@ -18,6 +18,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
+use crate::audio::Clock;
 use crate::capture;
 use crate::egui_window;
 use crate::gpu::Gpu;
@@ -57,10 +58,10 @@ pub enum Action {
 pub struct RecordingUi {
     edges: Edges,
     bar: Bar,
-    started: Instant,
-    paused_at: Option<Instant>,
-    paused_for: Duration,
-    /// Recording rather than still starting; the timer starts then.
+    /// The recording's own time, which the timer shows.
+    clock: Arc<Mutex<Clock>>,
+    paused: bool,
+    /// Recording rather than still starting.
     live: bool,
 }
 
@@ -73,13 +74,15 @@ enum Edges {
 }
 
 impl RecordingUi {
-    /// Shows the border and bar around `rect` (global physical pixels).
+    /// Shows the border and bar around `rect` (global physical pixels), with
+    /// `clock`'s time on the bar.
     /// `send_x11` passes on the bar's input when it's an X11 window, from
     /// its own thread.
     pub fn open(
         event_loop: &ActiveEventLoop,
         gpu: &Gpu,
         rect: capture::Rect,
+        clock: Arc<Mutex<Clock>>,
         #[cfg(target_os = "linux")] send_x11: impl Fn(X11Event) + Send + 'static,
     ) -> Result<Self, String> {
         // The region is in the screenshot's space (`capture::untangle`);
@@ -87,7 +90,7 @@ impl RecordingUi {
         let rect = capture::to_platform(&capture::winit_monitors(event_loop.available_monitors()), rect);
         #[cfg(target_os = "linux")]
         if x11::wanted(event_loop) {
-            match Self::open_x11(gpu, rect, send_x11) {
+            match Self::open_x11(gpu, rect, clock.clone(), send_x11) {
                 Ok(ui) => return Ok(ui),
                 Err(e) => eprintln!("couldn't show the recording border through XWayland: {e}"),
             }
@@ -97,7 +100,7 @@ impl RecordingUi {
             edges.push(Edge::open(event_loop, gpu, side, horizontal)?);
         }
         let bar = Bar::open(event_loop, gpu, rect)?;
-        let ui = Self::new(gpu, Edges::Winit(edges), bar);
+        let ui = Self::new(gpu, Edges::Winit(edges), bar, clock);
         if let Edges::Winit(edges) = &ui.edges {
             for e in edges {
                 e.window.set_visible(true);
@@ -115,6 +118,7 @@ impl RecordingUi {
     fn open_x11(
         gpu: &Gpu,
         rect: capture::Rect,
+        clock: Arc<Mutex<Clock>>,
         send: impl Fn(X11Event) + Send + 'static,
     ) -> Result<Self, String> {
         let screen = x11::Screen::connect()?;
@@ -154,16 +158,15 @@ impl RecordingUi {
             ctx,
             repaint_at: None,
         };
-        Ok(Self::new(gpu, Edges::X11(edges), bar))
+        Ok(Self::new(gpu, Edges::X11(edges), bar, clock))
     }
 
-    fn new(gpu: &Gpu, edges: Edges, bar: Bar) -> Self {
+    fn new(gpu: &Gpu, edges: Edges, bar: Bar, clock: Arc<Mutex<Clock>>) -> Self {
         let mut ui = Self {
             edges,
             bar,
-            started: Instant::now(),
-            paused_at: None,
-            paused_for: Duration::ZERO,
+            clock,
+            paused: false,
             live: false,
         };
         ui.redraw_edges(gpu);
@@ -177,29 +180,23 @@ impl RecordingUi {
     }
 
     pub fn paused(&self) -> bool {
-        self.paused_at.is_some()
+        self.paused
     }
 
     pub fn live(&self) -> bool {
         self.live
     }
 
-    /// The encoder has started: turns the border green and starts the timer.
+    /// The encoder has started: turns the border green.
     pub fn set_live(&mut self, gpu: &Gpu) {
-        let now = Instant::now();
         self.live = true;
-        self.started = now;
-        self.paused_for = Duration::ZERO;
-        if self.paused_at.is_some() {
-            self.paused_at = Some(now);
-        }
         self.redraw_edges(gpu);
         self.redraw_bar();
     }
 
     /// The border's (and the bar's dot's) colour.
     fn color(&self) -> [u8; 3] {
-        if self.paused_at.is_some() {
+        if self.paused {
             AMBER
         } else if self.live {
             GREEN
@@ -208,27 +205,11 @@ impl RecordingUi {
         }
     }
 
+    /// Shows whether it's paused (see `Recording::set_paused`).
     pub fn set_paused(&mut self, gpu: &Gpu, paused: bool) {
-        match (paused, self.paused_at) {
-            (true, None) => self.paused_at = Some(Instant::now()),
-            (false, Some(t)) => {
-                self.paused_for += t.elapsed();
-                self.paused_at = None;
-            }
-            _ => return,
-        }
+        self.paused = paused;
         self.redraw_edges(gpu);
         self.redraw_bar();
-    }
-
-    /// Recorded time so far, not counting pauses.
-    fn elapsed(&self) -> Duration {
-        if !self.live {
-            return Duration::ZERO;
-        }
-        let end = self.paused_at.unwrap_or_else(Instant::now);
-        end.duration_since(self.started)
-            .saturating_sub(self.paused_for)
     }
 
     pub fn on_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> Option<Action> {
@@ -345,8 +326,8 @@ impl RecordingUi {
     }
 
     fn paint_bar(&mut self) -> Option<Action> {
-        let elapsed = self.elapsed();
-        let paused = self.paused_at.is_some();
+        let elapsed = self.clock.lock().unwrap().elapsed();
+        let paused = self.paused;
         let color = self.color();
         let bar = &mut self.bar;
         let input = match &mut bar.window {
