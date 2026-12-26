@@ -239,8 +239,11 @@ impl Pin {
         if pin.zoom != pin.clamp_zoom(pin.zoom) {
             pin.set_zoom(pin.zoom, None);
         }
-        // Paint before showing it, so it doesn't flash white.
+        // Paint before showing it, so it doesn't flash white. macOS doesn't
+        // draw it until it's shown: see `WindowEvent::Occluded`.
         pin.paint();
+        #[cfg(target_os = "macos")]
+        crate::macos::hide_until_drawn(&pin.window);
         pin.window.set_visible(true);
         crate::focus::focus(&pin.window);
         Ok(pin)
@@ -253,6 +256,13 @@ impl Pin {
         match event {
             WindowEvent::CloseRequested => return Some(Action::Close),
             WindowEvent::RedrawRequested => self.paint(),
+            // Nothing can be drawn before macOS counts the window as on
+            // screen, so not when it was opened either.
+            #[cfg(target_os = "macos")]
+            WindowEvent::Occluded(false) => {
+                self.paint();
+                crate::macos::show_drawn(&self.window);
+            }
             // Resizes the pin made itself were drawn straight away.
             WindowEvent::Resized(size) => {
                 if self.fit_surface(*size) {
