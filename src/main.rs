@@ -599,6 +599,7 @@ impl App {
                             event_loop,
                             gpu,
                             recording.rect,
+                            recording.clock(),
                             #[cfg(target_os = "linux")]
                             send_x11,
                         )

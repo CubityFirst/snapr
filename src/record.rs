@@ -46,7 +46,7 @@ pub struct Recording {
     /// clipped to the monitors and rounded down to even sizes).
     pub rect: Rect,
     flags: Arc<Flags>,
-    /// Recording time, which the audio follows.
+    /// Recording time, which the sound follows and the bar shows.
     clock: Arc<Mutex<Clock>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -446,6 +446,11 @@ impl Recording {
     /// encoder (which can take a second or two, e.g. FFmpeg or a GPU's).
     pub fn live(&self) -> bool {
         self.flags.live.load(Ordering::Relaxed)
+    }
+
+    /// The time recorded so far, for the bar to show.
+    pub fn clock(&self) -> Arc<Mutex<Clock>> {
+        self.clock.clone()
     }
 
     /// Stops recording; the file is finished in the background. Keep this
