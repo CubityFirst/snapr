@@ -798,7 +798,10 @@ fn corner_position(event_loop: &ActiveEventLoop, window: &Window) -> Option<Phys
     let size = window.outer_size();
     let (right, bottom) = work_area_corner().unwrap_or_else(|| {
         let (p, s) = (monitor.position(), monitor.size());
-        (p.x + s.width as i32, p.y + s.height as i32)
+        let corner = (p.x + s.width as i32, p.y + s.height as i32);
+        #[cfg(target_os = "linux")]
+        let corner = x11::Screen::connect().map_or(corner, |s| s.above_panels(corner));
+        corner
     });
     Some(PhysicalPosition::new(
         right - size.width as i32 - gap,

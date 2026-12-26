@@ -113,15 +113,19 @@ impl Screen {
     /// The bottom-right corner of the primary screen, above any panel or dock.
     pub fn corner(&self) -> (i32, i32) {
         let screen = &self.conn.setup().roots[self.screen_num];
-        let (mut right, mut bottom) = self
+        let corner = self
             .primary()
             .map(|m| (m.right(), m.bottom()))
             .unwrap_or((screen.width_in_pixels as i32, screen.height_in_pixels as i32));
-        if let Some([x, y, w, h]) = self.work_area() {
-            right = right.min(x + w);
-            bottom = bottom.min(y + h);
+        self.above_panels(corner)
+    }
+
+    /// A monitor's bottom-right corner, moved in from any panel or dock there.
+    pub fn above_panels(&self, (right, bottom): (i32, i32)) -> (i32, i32) {
+        match self.work_area() {
+            Some([x, y, w, h]) => (right.min(x + w), bottom.min(y + h)),
+            None => (right, bottom),
         }
-        (right, bottom)
     }
 
     fn primary(&self) -> Option<capture::Rect> {
