@@ -193,6 +193,18 @@ fn wait_for_sound(
     }
 }
 
+/// Waits out a pause before the screen is first captured, as what's on it
+/// meanwhile stays out of the video. Stopped first, there's nothing recorded.
+fn wait_for_resume(flags: &Flags) -> Result<(), String> {
+    while flags.pause.load(Ordering::Relaxed) {
+        if flags.stop.load(Ordering::Relaxed) {
+            return Err("nothing was recorded, as it was paused from the start".into());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
 /// Called with the saved recording, `None` if it was aborted.
 pub type Done = Box<dyn FnOnce(Result<Option<Recorded>, String>) + Send>;
 
@@ -315,10 +327,8 @@ impl Recording {
                 let _recording = recording;
                 let mut screen = screen;
                 let mut meanwhile = || {
-                    // The screen as it is once it starts, and no pile of
-                    // frames until then.
                     if let Some(s) = &mut screen {
-                        let _ = s.update();
+                        s.keep_up(thread_flags.pause.load(Ordering::Relaxed));
                     }
                 };
                 let ready = wait_for_file(&picked, &thread_flags, &mut meanwhile).and_then(|file| {
@@ -354,7 +364,8 @@ impl Recording {
                 let mut warning = None;
                 #[cfg(windows)]
                 let hdr_source = hdr_display.map(|(origin, on_display)| {
-                    open_hdr(origin, on_display, &out, format, audio_format)
+                    wait_for_resume(&thread_flags)
+                        .and_then(|()| open_hdr(origin, on_display, &out, format, audio_format))
                         .inspect_err(|e| warning = Some(format!("recorded in SDR: {e}")))
                         .ok()
                 });
@@ -367,6 +378,7 @@ impl Recording {
                             Some(s) => s,
                             // HDR didn't work out: the usual capture.
                             None => {
+                                wait_for_resume(&thread_flags)?;
                                 let area = area_for(rect)?;
                                 if area.rect != region {
                                     return Err("the screens changed".into());
@@ -407,7 +419,8 @@ impl Recording {
                     Ok(o) => o,
                     Err(e) => {
                         drop(captures);
-                        return done(Err(e));
+                        let abort = thread_flags.abort.load(Ordering::Relaxed);
+                        return done(if abort { Ok(None) } else { Err(e) });
                     }
                 };
                 // The pointer is drawn in at its global position, relative
@@ -710,7 +723,8 @@ trait Frames {
     fn size(&self) -> (u32, u32);
     /// Takes in the newest picture of the screen; `true` if it changed.
     fn update(&mut self) -> Result<bool, String>;
-    /// Lets go of what came in while paused.
+    /// Keeps up with the screen while paused, without taking it in before
+    /// the next `update`.
     fn skip(&mut self);
     /// The frame to encode now, in the encoder's format, with the pointer
     /// drawn in at `cursor` (its top-left, relative to the region).
@@ -731,7 +745,14 @@ struct ScreenFrames {
     out: Vec<u8>,
     /// Whether the last frame sent was `out`, with the pointer drawn in.
     pointer_in: bool,
+    /// Whether `skip` was called since the last `update`, and when `update`
+    /// first was again.
+    skipping: bool,
+    resumed_at: Option<Instant>,
 }
+
+/// How long after it's resumed frames may still come in from the pause.
+const LAG: Duration = Duration::from_millis(100);
 
 /// One monitor's share of the picture.
 struct Part {
@@ -740,6 +761,24 @@ struct Part {
     region: Rect,
     /// Where it goes in the picture.
     at: (u32, u32),
+    /// What came in while it wasn't wanted, for once it is: a screen that
+    /// has been still since then sends nothing more.
+    skipped: Skipped,
+}
+
+#[derive(Default)]
+struct Skipped {
+    /// The newest frame.
+    frame: Option<Frame>,
+    /// The duplication's picture changed.
+    #[cfg(windows)]
+    changed: bool,
+}
+
+impl Part {
+    fn new(feed: Feed, region: Rect, at: (u32, u32)) -> Self {
+        Self { feed, region, at, skipped: Skipped::default() }
+    }
 }
 
 /// Where a part's pictures come from.
@@ -836,7 +875,7 @@ impl ScreenFrames {
                         Feed::Frames(Some(Producer::Wlr(recorder)), frames)
                     }
                 };
-                parts.push(Part { feed, region, at });
+                parts.push(Part::new(feed, region, at));
             }
             Ok(())
         };
@@ -858,6 +897,18 @@ impl ScreenFrames {
             out: first.clone(),
             latest: first,
             pointer_in: false,
+            skipping: false,
+            resumed_at: None,
+        }
+    }
+
+    /// Until it starts: the first frame is the screen as it is then, but
+    /// nothing from while it was paused, and frames don't pile up.
+    fn keep_up(&mut self, paused: bool) {
+        if paused {
+            self.skip();
+        } else {
+            let _ = self.update();
         }
     }
 
@@ -892,10 +943,17 @@ impl Frames for ScreenFrames {
 
     fn update(&mut self) -> Result<bool, String> {
         let mut changed = false;
+        // The newest frame may be from during the pause, with the one that
+        // replaces it still on its way.
+        if std::mem::take(&mut self.skipping) {
+            self.resumed_at = Some(Instant::now());
+        }
+        let settled = self.resumed_at.is_none_or(|t| t.elapsed() >= LAG);
         for part in &mut self.parts {
             match &mut part.feed {
                 Feed::Frames(_, frames) => {
-                    if let Some(frame) = frames.try_iter().last() {
+                    part.skipped.frame = frames.try_iter().last().or(part.skipped.frame.take());
+                    if settled && let Some(frame) = part.skipped.frame.take() {
                         let frame_size = (frame.width, frame.height);
                         crop_into(&frame.raw, frame_size, part.region, &mut self.latest, self.size.0, part.at);
                         changed = true;
@@ -903,7 +961,8 @@ impl Frames for ScreenFrames {
                 }
                 #[cfg(windows)]
                 Feed::Dxgi(duplicator) => {
-                    if duplicator.poll()? {
+                    let skipped = std::mem::take(&mut part.skipped.changed);
+                    if duplicator.poll()? || skipped {
                         let (w, h) = (part.region.w, part.region.h);
                         let whole = Rect { x: 0, y: 0, ..part.region };
                         crop_into(duplicator.picture(), (w, h), whole, &mut self.latest, self.size.0, part.at);
@@ -916,14 +975,17 @@ impl Frames for ScreenFrames {
     }
 
     fn skip(&mut self) {
+        self.skipping = true;
         // Keep up with the screen, so frames nobody wants don't pile up.
         for part in &mut self.parts {
             match &mut part.feed {
-                Feed::Frames(_, frames) => while frames.try_recv().is_ok() {},
-                #[cfg(windows)]
-                Feed::Dxgi(duplicator) => {
-                    let _ = duplicator.poll();
+                Feed::Frames(_, frames) => {
+                    if let Some(frame) = frames.try_iter().last() {
+                        part.skipped.frame = Some(frame);
+                    }
                 }
+                #[cfg(windows)]
+                Feed::Dxgi(duplicator) => part.skipped.changed |= duplicator.poll().unwrap_or(false),
             }
         }
     }
@@ -1594,11 +1656,7 @@ mod tests {
         let pump_out = out.clone();
         let pumping = thread::spawn(move || {
             let mut encoder = encode::open(&pump_out, format, None, &Default::default()).unwrap();
-            let part = Part {
-                feed: Feed::Frames(None, frames),
-                region,
-                at: (0, 0),
-            };
+            let part = Part::new(Feed::Frames(None, frames), region, (0, 0));
             let mut source = ScreenFrames::new(vec![part], (region.w, region.h), first);
             pump(
                 &mut source,
@@ -1680,7 +1738,7 @@ mod tests {
         let sent = Sent::default();
         let (pump_flags, pump_sent) = (flags.clone(), sent.clone());
         let pumping = thread::spawn(move || {
-            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let part = Part::new(Feed::Frames(None, frames), region, (0, 0));
             let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
             let clock = Mutex::new(Clock::default());
             pump(&mut source, 200, None, &mut Counting(pump_sent), None, &pump_flags, &clock).unwrap();
@@ -1826,7 +1884,7 @@ mod tests {
         let mut encoder = Slow { each: Duration::from_millis(40), skips, sent: sent.clone() };
         let (pump_flags, pump_clock) = (flags.clone(), clock.clone());
         let pumping = thread::spawn(move || {
-            let part = Part { feed: Feed::Frames(None, frames), region, at: (0, 0) };
+            let part = Part::new(Feed::Frames(None, frames), region, (0, 0));
             let mut source = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
             pump(&mut source, 50, None, &mut encoder, None, &pump_flags, &pump_clock).unwrap();
         });
@@ -1880,6 +1938,89 @@ mod tests {
         let length = sent.frames as f64 / 50.0;
         // It notices the pause once it's done with a frame.
         assert!(length > ran - 0.05 && length < ran + 0.3, "{length} s of video, {ran} s of sound");
+    }
+
+    /// A screen that changed while paused, and has been still since, is shown
+    /// as it is once resumed.
+    #[test]
+    fn resumes_with_the_screen_as_it_is() {
+        let (sent, _) = record_slowly(true, |flags, clock, show| {
+            let pause = |paused| {
+                flags.pause.store(paused, Ordering::Relaxed);
+                clock.lock().unwrap().set_paused(paused);
+            };
+            show(1);
+            thread::sleep(Duration::from_millis(200));
+            pause(true);
+            // Longer than the frame it's on takes.
+            thread::sleep(Duration::from_millis(200));
+            show(2);
+            show(3);
+            thread::sleep(Duration::from_millis(100));
+            pause(false);
+            thread::sleep(Duration::from_millis(300));
+        });
+        let mut shades: Vec<_> = sent.new.iter().map(|&(_, shade)| shade).collect();
+        shades.dedup();
+        assert_eq!(shades, [0, 1, 3]);
+    }
+
+    /// Resumed as soon as something private is off the screen, its last
+    /// frames may only just be coming in.
+    #[test]
+    fn a_late_frame_from_a_pause_stays_out() {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = mpsc::channel();
+        let show = |shade: u8| tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap();
+        let part = Part::new(Feed::Frames(None, frames), region, (0, 0));
+        let mut screen = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+        show(98);
+        screen.skip();
+        // The time counts from when it's resumed, not from the last `skip`.
+        thread::sleep(LAG);
+        show(99);
+        assert!(!screen.update().unwrap());
+        assert_eq!(screen.last()[0], 0);
+        show(1);
+        thread::sleep(LAG);
+        assert!(screen.update().unwrap());
+        assert_eq!(screen.last()[0], 1);
+    }
+
+    /// HDR capture only starts once everything else is ready, so a pause is
+    /// waited out first.
+    #[test]
+    fn capture_that_starts_late_waits_for_a_pause_to_end() {
+        let flags = Arc::new(Flags::default());
+        wait_for_resume(&flags).unwrap();
+        flags.pause.store(true, Ordering::Relaxed);
+        let waiting = flags.clone();
+        let (tx, resumed) = mpsc::channel();
+        thread::spawn(move || tx.send(wait_for_resume(&waiting)));
+        assert_eq!(resumed.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout));
+        flags.pause.store(false, Ordering::Relaxed);
+        assert_eq!(resumed.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        flags.pause.store(true, Ordering::Relaxed);
+        flags.stop.store(true, Ordering::Relaxed);
+        assert!(wait_for_resume(&flags).is_err());
+    }
+
+    /// Paused while it's still starting (say, while macOS asks about the
+    /// sound), what's on the screen meanwhile isn't the first frame.
+    #[test]
+    fn a_pause_before_it_starts_stays_out() {
+        let region = Rect { x: 0, y: 0, w: 2, h: 2 };
+        let (tx, frames) = mpsc::channel();
+        let part = Part::new(Feed::Frames(None, frames), region, (0, 0));
+        let mut screen = ScreenFrames::new(vec![part], (2, 2), vec![0; 16]);
+        let mut shows = |shade: u8, paused| {
+            tx.send(Frame::new(2, 2, vec![shade; 16])).unwrap();
+            screen.keep_up(paused);
+            screen.picture().as_raw()[0]
+        };
+        assert_eq!([shows(1, false), shows(99, true), shows(98, true), shows(97, false)], [1; 4]);
+        thread::sleep(LAG);
+        assert_eq!(shows(2, false), 2);
     }
 
     /// An encoder whose `finish` succeeds or fails as told.
@@ -1972,8 +2113,8 @@ mod tests {
         let (tx2, frames2) = std::sync::mpsc::channel();
         let region = Rect { x: 0, y: 0, w: 2, h: 2 };
         let parts = vec![
-            Part { feed: Feed::Frames(None, frames1), region, at: (0, 0) },
-            Part { feed: Feed::Frames(None, frames2), region, at: (2, 0) },
+            Part::new(Feed::Frames(None, frames1), region, (0, 0)),
+            Part::new(Feed::Frames(None, frames2), region, (2, 0)),
         ];
         let mut source = ScreenFrames::new(parts, (4, 2), vec![0; 4 * 2 * 4]);
         tx1.send(Frame::new(2, 2, [1, 0, 0, 255].repeat(4))).unwrap();
