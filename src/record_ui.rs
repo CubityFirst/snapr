@@ -447,6 +447,8 @@ impl Edge {
             .with_inner_size(PhysicalSize::new(rect.w.max(1), rect.h.max(1)));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
         let _ = window.set_cursor_hittest(false);
+        #[cfg(target_os = "linux")]
+        x11::before_showing(&window, Some(PhysicalPosition::new(rect.x, rect.y)), false);
         exclude_from_capture(&window);
         let surface = gpu
             .instance
@@ -606,7 +608,10 @@ impl Bar {
                 .map_err(|e| e.to_string())?,
         );
         exclude_from_capture(&window);
-        window.set_outer_position(bar_position(event_loop, &window, rect));
+        let position = bar_position(event_loop, &window, rect);
+        window.set_outer_position(position);
+        #[cfg(target_os = "linux")]
+        x11::before_showing(&window, Some(position), false);
 
         let ctx = bar_context();
         let (painter, state) = egui_window::set_up(&window, ctx.clone(), gpu)

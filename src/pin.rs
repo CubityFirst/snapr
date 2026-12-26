@@ -202,6 +202,8 @@ impl Pin {
         if let Some(p) = position {
             window.set_outer_position(p);
         }
+        #[cfg(target_os = "linux")]
+        crate::x11::before_showing(&window, position, true);
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
@@ -269,7 +271,11 @@ impl Pin {
             WindowEvent::Touch(touch) => return self.on_touch(touch, keys),
             WindowEvent::CursorMoved { position, .. } => {
                 let before = self.button_at();
-                self.cursor = Some(*position);
+                // On X11, winit says where the mouse is, wherever that is, when
+                // the window gets the keyboard: a pin opens with it just past
+                // the corner the region was dragged to.
+                let over = crate::toast::within(*position, self.window.inner_size());
+                self.cursor = (over || self.resize.is_some()).then_some(*position);
                 if self.resize.is_some() {
                     self.resize_to_cursor();
                 } else {
