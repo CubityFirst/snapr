@@ -632,16 +632,9 @@ impl Pin {
     }
 
     fn save_as(&mut self) {
-        let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("PNG image", &["png"])
-            .set_file_name("pinned.png")
-            .save_file()
-        else {
+        let Some(path) = crate::output::ask_where_to_save("pinned.png") else {
             return;
         };
-        if path.extension().is_none() {
-            path.set_extension("png");
-        }
         self.notice = Some(match crate::output::save_image(&path, &self.image) {
             Ok(()) => "Saved",
             Err(e) => {

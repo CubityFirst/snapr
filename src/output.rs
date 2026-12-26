@@ -803,6 +803,23 @@ fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
     Some(png)
 }
 
+/// What a picture can be saved as from a dialog, the first unless the name
+/// says otherwise. One filter for them all: macOS adds the ending of the
+/// filter that's picked to a name with any other.
+const SAVE_AS: [&str; 3] = ["png", "jpg", "jpeg"];
+
+/// Asks where to save a picture, suggesting `name`.
+pub fn ask_where_to_save(name: &str) -> Option<PathBuf> {
+    let mut path = rfd::FileDialog::new()
+        .add_filter("PNG or JPEG image", &SAVE_AS)
+        .set_file_name(name)
+        .save_file()?;
+    if path.extension().is_none() {
+        path.set_extension(SAVE_AS[0]);
+    }
+    Some(path)
+}
+
 /// Saves `image` where the user chose, in the format the name asks for. The
 /// file is only touched once the picture is encoded: `RgbaImage::save`
 /// empties it first, and then can't write a JPEG, which has no transparency.
