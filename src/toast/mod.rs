@@ -790,7 +790,7 @@ fn mouse_icon(ui: &mut egui::Ui, button: MouseButton) {
 }
 
 /// Whether a position in a window of this size is over it.
-fn within(p: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> bool {
+pub fn within(p: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> bool {
     (0.0..size.width as f64).contains(&p.x) && (0.0..size.height as f64).contains(&p.y)
 }
 
