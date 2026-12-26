@@ -201,6 +201,22 @@ pub fn fade_in(window: &Window) {
     }
 }
 
+/// Makes a window too faint to see until `show_drawn`, but still the one that
+/// gets clicks on it. Not quite clear: see `cover_everything`.
+pub fn hide_until_drawn(window: &Window) {
+    if let Some(ns_window) = ns_window(window) {
+        ns_window.setAlphaValue(0.01);
+        ns_window.setIgnoresMouseEvents(false);
+    }
+}
+
+/// Shows a window `hide_until_drawn` hid, now that something's drawn on it.
+pub fn show_drawn(window: &Window) {
+    if let Some(ns_window) = ns_window(window) {
+        ns_window.setAlphaValue(1.0);
+    }
+}
+
 /// How far down from the top of `window`'s screen things are clear of the
 /// camera notch, in points; 0 on screens without one.
 pub fn top_inset(window: &Window) -> f32 {
