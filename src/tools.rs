@@ -792,15 +792,9 @@ fn clipboard_image() -> Result<RgbaImage, String> {
     .ok_or_else(|| "Couldn't read the image on the clipboard.".to_string())
 }
 
-/// Asks where to save a generated code and writes it as a PNG.
+/// Asks where to save a generated code and writes it there.
 fn save(image: &RgbaImage) -> Option<(String, bool)> {
-    let mut path = rfd::FileDialog::new()
-        .add_filter("PNG image", &["png"])
-        .set_file_name("qr-code.png")
-        .save_file()?;
-    if path.extension().is_none() {
-        path.set_extension("png");
-    }
+    let path = crate::output::ask_where_to_save("qr-code.png")?;
     Some(match crate::output::save_image(&path, image) {
         Ok(()) => (format!("Saved to {}", path.display()), false),
         Err(e) => (format!("Couldn't save {}: {e}", path.display()), true),

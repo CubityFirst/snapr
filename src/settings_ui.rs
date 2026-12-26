@@ -92,8 +92,8 @@ pub struct Form {
     pub(crate) expanded: Option<String>,
     /// The page for adding a destination, while it's open.
     pub(crate) picker: Option<crate::destination_picker::Picker>,
-    /// Connected microphones, listed when the Recording tab first shows.
-    microphones: Option<Vec<String>>,
+    /// Connected microphones, looked for when the Recording tab first shows.
+    microphones: Option<crate::audio::Microphones>,
     /// The draft and secret keys as last seen, and when they last changed.
     seen: (Settings, HashMap<String, String>, Instant),
     /// The last edit handed to the app to save, so one that failed isn't
@@ -781,7 +781,10 @@ impl Form {
                     theme::switch(ui, &mut self.draft.record_system_audio, "");
                 });
                 row(ui, "record-microphone", "Microphone", None, false, |ui| {
-                    let mics = self.microphones.get_or_insert_with(crate::audio::microphones);
+                    let mics = self.microphones.get_or_insert_with(|| {
+                        let ctx = ui.ctx().clone();
+                        crate::audio::Microphones::find(move || ctx.request_repaint())
+                    });
                     let selected = if self.draft.microphone.is_empty() {
                         "Default".to_string()
                     } else {
@@ -793,8 +796,11 @@ impl Form {
                             .width(260.0)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.draft.microphone, String::new(), "Default");
-                                for m in mics.iter() {
+                                for m in mics.names().unwrap_or_default() {
                                     ui.selectable_value(&mut self.draft.microphone, m.clone(), m);
+                                }
+                                if mics.names().is_none() {
+                                    ui.weak("Looking for microphones\u{2026}");
                                 }
                             });
                     });

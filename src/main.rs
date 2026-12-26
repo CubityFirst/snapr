@@ -99,7 +99,7 @@ mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -140,6 +140,8 @@ enum UserEvent {
     RedactImage(redact_picture::Looked),
     /// A thumbnail finished loading for the main window.
     ThumbnailReady,
+    /// A file from Recent was moved to the trash, or couldn't be.
+    Deleted(PathBuf, Result<(), String>),
     /// Deleting an uploaded copy finished (destination name, result).
     RemoteDeleted(PathBuf, String, Result<(), String>),
     /// A corner preview's picture was decoded (`None` for a file without
@@ -285,6 +287,8 @@ struct App {
     hotkeys_paused: bool,
     /// The screen recording in progress.
     recording: Option<ActiveRecording>,
+    /// Files from Recent on their way to the trash.
+    deleting: HashSet<PathBuf>,
     /// Stopped recordings, by id, whose files aren't done yet. Quitting drops
     /// them, which waits for that.
     finishing: Vec<(u64, record::Recording)>,
@@ -1334,19 +1338,17 @@ impl App {
                     let _ = proxy.send_event(event);
                 });
             }
-            Action::Delete(p) => match trash::delete(&p) {
-                Ok(()) => {
-                    history::remove(&p);
-                    if let Some(w) = &mut self.main_window {
-                        w.gallery.remove(&p);
-                    }
+            Action::Delete(p) => {
+                // Pressed again before it's gone.
+                if !self.deleting.insert(p.clone()) {
+                    return;
                 }
-                Err(e) => self.report(
-                    event_loop,
-                    format!("couldn't delete {}: {e}", p.display()),
-                    true,
-                ),
-            },
+                let proxy = Mutex::new(self.proxy.clone());
+                std::thread::spawn(move || {
+                    let result = output::move_to_trash(&p);
+                    let _ = proxy.lock().unwrap().send_event(UserEvent::Deleted(p, result));
+                });
+            }
         }
     }
 
@@ -2016,6 +2018,23 @@ impl ApplicationHandler<UserEvent> for App {
                 if !self.main_window.as_ref().is_some_and(|w| w.form.recording) {
                     let hold = settings::parse_hotkey(&keys).ok();
                     self.draw_on_screen(event_loop, hold);
+                }
+            }
+            UserEvent::Deleted(p, result) => {
+                self.deleting.remove(&p);
+                match result {
+                    Ok(()) => {
+                        history::remove(&p);
+                        if let Some(w) = &mut self.main_window {
+                            w.gallery.remove(&p);
+                            w.window.request_redraw();
+                        }
+                    }
+                    Err(e) => self.report(
+                        event_loop,
+                        format!("couldn't delete {}: {e}", p.display()),
+                        true,
+                    ),
                 }
             }
             UserEvent::Combined(count, Ok(image)) => {
@@ -2821,6 +2840,7 @@ fn main() {
         hotkey_failures,
         hotkeys_paused: false,
         recording: None,
+        deleting: HashSet::new(),
         finishing: Vec::new(),
         untold: Default::default(),
         recording_lock,
