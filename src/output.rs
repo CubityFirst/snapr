@@ -820,6 +820,20 @@ pub fn ask_where_to_save(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Moves a file to the Recycle Bin or Trash, which can take a while.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    #[allow(unused_mut)]
+    let mut trash = trash::TrashContext::new();
+    // Not by way of Finder, the default: macOS asks whether snapr may control
+    // it first, and nothing's deleted until that's answered.
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    trash.delete(path).map_err(|e| e.to_string())
+}
+
 /// Saves `image` where the user chose, in the format the name asks for. The
 /// file is only touched once the picture is encoded: `RgbaImage::save`
 /// empties it first, and then can't write a JPEG, which has no transparency.
@@ -1172,6 +1186,18 @@ fn open_folder(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves a small file in the Recycle Bin or Trash:
+    /// `cargo test moves_a_file_to_the_trash -- --ignored`.
+    #[test]
+    #[ignore]
+    fn moves_a_file_to_the_trash() {
+        let file = std::env::temp_dir().join(format!("snapr's trash test {}.txt", fastrand::u32(..)));
+        std::fs::write(&file, "made by snapr's tests").unwrap();
+        move_to_trash(&file).unwrap();
+        assert!(!file.exists());
+        assert!(move_to_trash(&file).is_err());
+    }
 
     /// Each format the picture can be named as is written, see-through parts
     /// white where there's no transparency, and a picture that can't be

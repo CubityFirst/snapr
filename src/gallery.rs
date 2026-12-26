@@ -192,13 +192,14 @@ impl Gallery {
         }
     }
 
+    /// A file was deleted. Its card goes once that's safe, as for any file
+    /// that's gone (see `check_files`).
     pub fn remove(&mut self, path: &Path) {
-        self.items.retain(|e| e.path != path);
-        self.thumbs.retain(|(p, _), _| p != path);
-        self.picked.retain(|p| p != path);
-        if self.selected.as_deref() == Some(path) {
-            self.selected = None;
-        }
+        self.files.insert(path.to_owned(), File::Gone);
+        self.any_gone = true;
+        // One that's running may have looked before it was deleted.
+        self.checker.forget_earlier();
+        self.stale = true;
     }
 
     /// The files may have changed: look at them again when the page is next
@@ -414,6 +415,8 @@ impl Gallery {
             self.clear();
         }
         self.load_waiting();
+        // Clicked again before the card of a file that's gone has left.
+        actions.retain(|a| !matches!(a, Action::Delete(p) if self.files.get(p) == Some(&File::Gone)));
         // Let go of the file before it's opened elsewhere or deleted.
         if let Some(p) = &self.player
             && actions
@@ -1786,6 +1789,51 @@ mod tests {
         assert_eq!(g.thumbs.keys().cloned().collect::<HashSet<_>>(), first);
     }
 
+    /// A second click on Delete, landing between the file going and its card
+    /// going, isn't an attempt to delete it again.
+    #[test]
+    fn a_file_thats_gone_isnt_deleted_again() {
+        let mut g = test_gallery_in("recent-delete-twice");
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Gallery, events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            crate::preview::lay_out(&ctx, [900.0, 640.0], events, &mut |root: &mut egui::Ui| {
+                crate::theme::apply(root.ctx());
+                egui::CentralPanel::default().show(root, |ui| g.ui(ui, "", &mut actions));
+            });
+            actions.into_iter().find_map(|a| match a {
+                Action::Delete(p) => Some(p),
+                _ => None,
+            })
+        };
+        let click = |g: &mut Gallery, pos, gone: Option<&Path>| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(g, vec![egui::Event::PointerMoved(pos)]);
+            frame(g, vec![button(true)]);
+            if let Some(path) = gone {
+                std::fs::remove_file(path).unwrap();
+                g.remove(path);
+            }
+            frame(g, vec![button(false)])
+        };
+        // Delete is at the right, somewhere between the preview and the grid.
+        let first = g.items[0].path.clone();
+        let delete = (300..440)
+            .step_by(8)
+            .map(|y| pos2(860.0, y as f32))
+            .find(|&pos| click(&mut g, pos, None).as_ref() == Some(&first))
+            .expect("a Delete button");
+        assert_eq!(click(&mut g, delete, Some(&first)), None);
+        // The one after it takes its place.
+        run_until(&ctx, &mut g, |g| g.items.len() == 2);
+        assert_eq!(click(&mut g, delete, None), Some(g.items[0].path.clone()));
+    }
+
     /// Small pictures are kept until their file is deleted from Recent, falls
     /// off the end of the history, is found to be gone, or the list is
     /// cleared. Runs itself again with a config folder of its own.
@@ -1821,7 +1869,18 @@ mod tests {
         std::fs::remove_file(&shots[3]).unwrap();
         history::remove(&shots[3]);
         assert_eq!(kept(), 3);
+        // Not under the mouse, though.
+        let button = |pressed| egui::Event::PointerButton {
+            pos: pos2(300.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![egui::Event::PointerMoved(pos2(300.0, 5.0)), button(true)]]);
         g.remove(&shots[3]);
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![]; 3]);
+        assert_eq!(g.items.len(), 4);
+        run(&ctx, &mut gallery_ui(&mut g), vec![vec![button(false)]]);
         settle(&mut g, 3);
 
         // Deleted in another app.
