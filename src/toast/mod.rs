@@ -35,6 +35,8 @@ const CAPTION_HEIGHT: f32 = 26.0;
 /// Between the preview and the caption under it.
 const CAPTION_GAP: f32 = 8.0;
 const MARGIN: f32 = 6.0;
+/// The toast's outline, which its contents are inside of.
+const OUTLINE: f32 = 1.0;
 /// Between a mouse icon and what its button does.
 const ICON_GAP: f32 = 4.0;
 /// The compact toast, and the thumbnail box inside it, in points.
@@ -166,12 +168,8 @@ impl Toast {
                 let scale = (MAX_PREVIEW.0 / w as f32)
                     .min(MAX_PREVIEW.1 / h as f32)
                     .min(1.0);
-                let preview = egui::vec2(w as f32 * scale, h as f32 * scale);
-                // Wide enough for the caption even for tall, narrow images.
-                LogicalSize::new(
-                    (preview.x.max(220.0) + 2.0 * MARGIN) as f64,
-                    (preview.y + CAPTION_GAP + CAPTION_HEIGHT + 2.0 * MARGIN) as f64,
-                )
+                let window = large_window(egui::vec2(w as f32 * scale, h as f32 * scale));
+                LogicalSize::new(window.x as f64, window.y as f64)
             }
             ToastSize::Compact => LogicalSize::new(
                 COMPACT_WIDTH as f64,
@@ -560,6 +558,13 @@ impl Toast {
     }
 }
 
+/// The size of the Large toast's window around a picture of this size.
+fn large_window(picture: egui::Vec2) -> egui::Vec2 {
+    // Wide enough for the caption even for tall, narrow images.
+    egui::vec2(picture.x.max(220.0), picture.y + CAPTION_GAP + CAPTION_HEIGHT)
+        + egui::Vec2::splat(2.0 * (MARGIN + OUTLINE))
+}
+
 /// What a toast shows.
 struct Contents<'a> {
     texture: Option<&'a egui::TextureHandle>,
@@ -582,7 +587,7 @@ impl Contents<'_> {
                 let p = crate::theme::palette(ui);
                 egui::Frame::new()
                     .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.stroke))
+                    .stroke(egui::Stroke::new(OUTLINE, p.stroke))
                     .inner_margin(MARGIN)
             })
             .show(ui, |ui| match self.size {
@@ -843,6 +848,42 @@ mod tests {
         assert_eq!(size(1280, 720), [640, 360]);
     }
 
+    /// However small, a picture fits the window made for it.
+    #[test]
+    fn small_pictures_show_at_their_own_size() {
+        for size in [[50, 30], [40, 2], [1, 1], [300, 1]] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let image = egui::ColorImage::filled(size, egui::Color32::RED);
+            let texture = ctx.load_texture("toast", image, Default::default());
+            let window = super::large_window(texture.size_vec2());
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::Contents {
+                    texture: Some(&texture),
+                    path: std::path::Path::new("shot.png"),
+                    link: None,
+                    failed: &[],
+                    video: false,
+                    size: ToastSize::Large,
+                    icons: false,
+                    buttons: false,
+                }
+                .show(ui);
+            });
+            output.textures_delta.clear();
+            let shown = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() => Some(r.rect.size()),
+                _ => None,
+            });
+            let shown = shown.expect("a picture");
+            assert!((shown - texture.size_vec2()).length() < 0.01, "{size:?} shown at {shown:?}");
+        }
+    }
+
     /// Renders a preview of a 16:9 screenshot to `target/toast-preview.png`:
     /// `cargo test toast_preview -- --ignored`.
     #[test]
@@ -868,7 +909,7 @@ mod tests {
         ] {
             let mut texture = None;
             let window = match size {
-                ToastSize::Large => [332, 226],
+                ToastSize::Large => [334, 228],
                 ToastSize::Compact => [332, 84],
             };
             crate::preview::render(name, window, 1.0, |root| {
@@ -907,7 +948,7 @@ mod tests {
         ] {
             let mut texture = None;
             let window = match size {
-                ToastSize::Large => [332, 226],
+                ToastSize::Large => [334, 228],
                 ToastSize::Compact => [332, 84],
             };
             crate::preview::render(name, window, 1.0, |root| {
