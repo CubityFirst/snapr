@@ -4,8 +4,8 @@
 //! and encoded with the video.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -85,118 +85,194 @@ pub struct Capture {
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
-impl Capture {
-    /// Starts capturing `source`, sending its samples to `out` tagged with
-    /// `index`, following `clock`.
-    pub fn start(
-        source: &Source,
+/// A source's stream, open and playing, and what it sends.
+struct Opened<S> {
+    stream: S,
+    samples: Receiver<Vec<f32>>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// A source that's still opening, on a thread of its own: macOS holds up
+/// whoever asks for the sound for as long as its question about allowing that
+/// goes unanswered. Dropped, it's no longer waited for, and closes again if
+/// it has opened, or should it after all.
+pub struct Opening {
+    /// Its sample rate and channels, once it's open.
+    ready: Receiver<Result<(u32, u16), String>>,
+    /// Handed to the `Capture` it becomes.
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Opening {
+    /// Waits for all of `sources` to open, or for any to fail, asking `go_on`
+    /// now and then whether to keep waiting. `None` once it says no.
+    pub fn wait_for(mut sources: Vec<Self>, mut go_on: impl FnMut() -> bool) -> Option<Result<Vec<Capture>, String>> {
+        let mut formats = vec![None; sources.len()];
+        loop {
+            let mut waited = false;
+            for (source, format) in sources.iter().zip(&mut formats).filter(|(_, f)| f.is_none()) {
+                // Only on the first of them, so as to hear from the others.
+                let wait = if waited { Duration::ZERO } else { Duration::from_millis(30) };
+                match source.ready.recv_timeout(wait) {
+                    Ok(Ok(opened)) => *format = Some(opened),
+                    Ok(Err(e)) => return Some(Err(e)),
+                    Err(RecvTimeoutError::Disconnected) => return Some(Err("audio thread stopped".into())),
+                    Err(RecvTimeoutError::Timeout) => waited = true,
+                }
+            }
+            if !waited {
+                break;
+            }
+            if !go_on() {
+                return None;
+            }
+        }
+        let captures = sources.iter_mut().zip(formats.into_iter().flatten());
+        let captures = captures.map(|(source, (sample_rate, channels))| Capture {
+            sample_rate,
+            channels,
+            stop: std::mem::take(&mut source.stop),
+            thread: source.thread.take(),
+        });
+        Some(Ok(captures.collect()))
+    }
+
+    /// Opens a source with `open`, then sends its samples to `out` tagged
+    /// with `index`, following `clock`.
+    fn start<S>(
         index: usize,
         out: Sender<Chunk>,
         clock: Arc<Mutex<Clock>>,
+        open: impl FnOnce() -> Result<Opened<S>, String> + Send + 'static,
     ) -> Result<Self, String> {
-        // cpal on Linux is ALSA, whose default device records the
-        // microphone, even opened as the "output": what's playing comes from
-        // the default sink's monitor instead, or not at all.
-        #[cfg(target_os = "linux")]
-        if *source == Source::System {
-            return Self::start_monitor(index, out, clock);
-        }
-        let host = cpal::default_host();
-        let device = match source {
-            Source::System => host
-                .default_output_device()
-                .ok_or("no audio output device for system audio")?,
-            Source::Microphone(name) if name.is_empty() => {
-                host.default_input_device().ok_or("no microphone found")?
-            }
-            Source::Microphone(name) => host
-                .input_devices()
-                .map_err(|e| format!("couldn't list microphones: {e}"))?
-                .find(|d| d.to_string() == *name)
-                .ok_or_else(|| format!("microphone \"{name}\" isn't connected"))?,
-        };
-        // Output devices record in loopback mode with their output format.
-        let supported = match source {
-            Source::System => device.default_output_config(),
-            Source::Microphone(_) => device.default_input_config(),
-        }
-        .map_err(|e| format!("audio device unavailable: {e}"))?;
-        let (sample_rate, channels) = (supported.sample_rate(), supported.channels());
-
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready) = mpsc::channel();
         // cpal streams aren't Send on every platform, so one thread builds,
         // runs and drops the stream.
         let thread = thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
-                let (tx, rx) = mpsc::channel::<Vec<f32>>();
-                let stream = build_stream(&device, supported, tx);
-                let stream =
-                    match stream.and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
-                        Ok(s) => {
-                            let _ = ready_tx.send(Ok(()));
-                            s
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e.clone()));
-                            return Err(e);
-                        }
-                    };
+                let Opened { stream, samples, sample_rate, channels } = match open() {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.clone()));
+                        return Err(e);
+                    }
+                };
+                if ready_tx.send(Ok((sample_rate, channels))).is_err() {
+                    return Ok(()); // no longer waited for
+                }
                 let send = |samples: Vec<f32>| {
                     out.send((index, samples))
                         .map_err(|_| "the recording stopped taking audio".to_string())
                 };
-                let result = write_samples(
-                    rx,
-                    send,
-                    &clock,
-                    &stopping,
-                    sample_rate,
-                    channels,
-                );
+                let result = write_samples(samples, send, &clock, &stopping, sample_rate, channels);
                 drop(stream);
                 result
             })
             .map_err(|e| format!("couldn't start audio thread: {e}"))?;
-        ready_rx
-            .recv()
-            .map_err(|_| "audio thread stopped".to_string())??;
-        Ok(Self {
-            sample_rate,
-            channels,
-            stop,
-            thread: Some(thread),
-        })
+        Ok(Self { ready, stop, thread: Some(thread) })
     }
 
-    /// `start` for what's playing on Linux: the default sink's monitor,
-    /// through PipeWire's or PulseAudio's own recorder.
-    #[cfg(target_os = "linux")]
-    fn start_monitor(index: usize, out: Sender<Chunk>, clock: Arc<Mutex<Clock>>) -> Result<Self, String> {
-        let (child, rx) = monitor::open()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
-        let thread = thread::Builder::new()
-            .name("audio".into())
-            .spawn(move || {
-                let send = |samples: Vec<f32>| {
-                    out.send((index, samples))
-                        .map_err(|_| "the recording stopped taking audio".to_string())
-                };
-                let (rate, channels) = (monitor::RATE, monitor::CHANNELS);
-                let result = write_samples(rx, send, &clock, &stopping, rate, channels);
-                drop(child);
-                result
-            })
-            .map_err(|e| format!("couldn't start audio thread: {e}"))?;
-        Ok(Self {
-            sample_rate: monitor::RATE,
-            channels: monitor::CHANNELS,
-            stop,
-            thread: Some(thread),
-        })
+    /// A source opened by `open`, which sends nothing but silence, for tests.
+    #[cfg(test)]
+    pub fn of<S>(open: impl FnOnce() -> Result<S, String> + Send + 'static) -> Self {
+        let open = || {
+            let (_, samples) = mpsc::channel();
+            Ok(Opened { stream: open()?, samples, sample_rate: 48_000, channels: 2 })
+        };
+        Self::start(0, mpsc::channel().0, Arc::default(), open).unwrap()
+    }
+}
+
+/// COM on this thread, until dropped. cpal lists the devices without setting
+/// it up if it has listed them on another thread before.
+#[cfg(windows)]
+struct Com(bool);
+
+#[cfg(windows)]
+impl Com {
+    fn start() -> Self {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: a plain initialization call, undone in `drop`.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs with the successful call in `start`.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Opens a microphone, or what's playing where cpal can record that.
+fn open_device(source: &Source) -> Result<Opened<impl Sized + use<>>, String> {
+    // Outlasts everything here, and then the stream.
+    #[cfg(windows)]
+    let com = Com::start();
+    #[cfg(not(windows))]
+    let com = ();
+    let host = cpal::default_host();
+    let device = match source {
+        Source::System => host
+            .default_output_device()
+            .ok_or("no audio output device for system audio")?,
+        Source::Microphone(name) if name.is_empty() => {
+            host.default_input_device().ok_or("no microphone found")?
+        }
+        Source::Microphone(name) => host
+            .input_devices()
+            .map_err(|e| format!("couldn't list microphones: {e}"))?
+            .find(|d| d.to_string() == *name)
+            .ok_or_else(|| format!("microphone \"{name}\" isn't connected"))?,
+    };
+    // Output devices record in loopback mode with their output format.
+    let supported = match source {
+        Source::System => device.default_output_config(),
+        Source::Microphone(_) => device.default_input_config(),
+    }
+    .map_err(|e| format!("audio device unavailable: {e}"))?;
+    let (sample_rate, channels) = (supported.sample_rate(), supported.channels());
+    let (tx, samples) = mpsc::channel();
+    let stream = build_stream(&device, supported, tx)?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(Opened { stream: (stream, com), samples, sample_rate, channels })
+}
+
+impl Capture {
+    /// Starts opening `source`, to send its samples to `out` tagged with
+    /// `index`, following `clock`. Doesn't wait for the device.
+    pub fn open(
+        source: &Source,
+        index: usize,
+        out: Sender<Chunk>,
+        clock: Arc<Mutex<Clock>>,
+    ) -> Result<Opening, String> {
+        // cpal on Linux is ALSA, whose default device records the
+        // microphone, even opened as the "output": what's playing comes from
+        // the default sink's monitor instead, or not at all.
+        #[cfg(target_os = "linux")]
+        if *source == Source::System {
+            return Opening::start(index, out, clock, || {
+                let (stream, samples) = monitor::open()?;
+                Ok(Opened { stream, samples, sample_rate: monitor::RATE, channels: monitor::CHANNELS })
+            });
+        }
+        let source = source.clone();
+        Opening::start(index, out, clock, move || open_device(&source))
     }
 
     /// Stops capturing, once the samples up to now are sent.
@@ -219,8 +295,36 @@ impl Drop for Capture {
     }
 }
 
-/// Names of the connected microphones, for the settings.
-pub fn microphones() -> Vec<String> {
+/// Names of the connected microphones, for the settings, found on a thread of
+/// their own: macOS doesn't answer that either while it asks about allowing
+/// the sound.
+pub struct Microphones(Arc<OnceLock<Vec<String>>>);
+
+impl Microphones {
+    /// Starts looking for them, and calls `done` once they're found.
+    pub fn find(done: impl FnOnce() + Send + 'static) -> Self {
+        Self::find_with(microphones, done)
+    }
+
+    fn find_with(find: impl FnOnce() -> Vec<String> + Send + 'static, done: impl FnOnce() + Send + 'static) -> Self {
+        let names = Arc::new(OnceLock::new());
+        let found = names.clone();
+        thread::spawn(move || {
+            let _ = found.set(find());
+            done();
+        });
+        Self(names)
+    }
+
+    /// `None` while still looking.
+    pub fn names(&self) -> Option<&[String]> {
+        self.0.get().map(Vec::as_slice)
+    }
+}
+
+fn microphones() -> Vec<String> {
+    #[cfg(windows)]
+    let _com = Com::start();
     cpal::default_host()
         .input_devices()
         .map(|devices| devices.map(|d| d.to_string()).collect())
@@ -435,8 +539,8 @@ fn write_samples(
         } else {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
                     ended = true;
                     None
                 }
@@ -518,6 +622,73 @@ mod tests {
         assert!(c.elapsed() >= Duration::from_millis(20), "{:?}", c.elapsed());
     }
 
+    /// A device that doesn't open, as while macOS asks whether snapr may
+    /// record sound, is waited for only as long as it's wanted. One that
+    /// opens after that is closed again.
+    #[test]
+    fn microphones_are_looked_for_in_the_background() {
+        let (answer, question) = mpsc::channel();
+        let (done, is_done) = mpsc::channel();
+        let mics = Microphones::find_with(move || question.recv().unwrap(), move || done.send(()).unwrap());
+        assert_eq!(mics.names(), None);
+        answer.send(vec!["Desk".to_string()]).unwrap();
+        is_done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(mics.names(), Some(&["Desk".to_string()][..]));
+    }
+
+    #[test]
+    fn a_source_that_doesnt_open_can_be_given_up_on() {
+        let (answer, asked) = mpsc::channel::<()>();
+        let (stream, closed) = mpsc::channel::<()>();
+        let opening = Opening::of(move || {
+            asked.recv().unwrap();
+            Ok(stream)
+        });
+        let mut waits = 0;
+        let opened = Opening::wait_for(vec![opening], || {
+            waits += 1;
+            waits < 3
+        });
+        assert!(opened.is_none());
+        answer.send(()).unwrap();
+        assert_eq!(closed.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    /// So is one that has opened, but whose recording won't start: its
+    /// microphone would stay on.
+    #[test]
+    fn an_open_source_nobody_waits_for_is_closed() {
+        let (stream, closed) = mpsc::channel::<()>();
+        let opening = Opening::of(move || Ok(stream));
+        opening.ready.recv().unwrap().unwrap();
+        assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(opening);
+        assert_eq!(closed.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    /// A microphone that's missing is heard of even while what's playing is
+    /// still being asked about.
+    #[test]
+    fn a_failure_doesnt_wait_for_the_other_sources() {
+        let (_unanswered, asked) = mpsc::channel::<()>();
+        let hangs = Opening::of(move || asked.recv().map_err(|e| e.to_string()));
+        let fails = Opening::of(|| Err::<(), _>("no microphone found".into()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let opened = Opening::wait_for(vec![hangs, fails], || Instant::now() < deadline);
+        assert_eq!(opened.expect("told in time").err().unwrap(), "no microphone found");
+    }
+
+    #[test]
+    fn a_source_that_opens_late_is_captured() {
+        let opening = Opening::of(|| {
+            thread::sleep(Duration::from_millis(100));
+            Ok(())
+        });
+        let capture = Opening::wait_for(vec![opening], || true).unwrap().unwrap().remove(0);
+        assert_eq!((capture.sample_rate, capture.channels), (48_000, 2));
+        capture.finish().unwrap();
+    }
+
     /// Checks that a source that sends nothing for 250 ms comes out as that
     /// much silence.
     fn assert_fills_silence(rx: mpsc::Receiver<Vec<f32>>) {
@@ -587,7 +758,8 @@ mod tests {
     fn records_whats_playing() {
         let clock = Arc::new(Mutex::new(Clock::default()));
         let (tx, rx) = mpsc::channel();
-        let capture = Capture::start(&Source::System, 0, tx, clock.clone()).unwrap();
+        let opening = Capture::open(&Source::System, 0, tx, clock.clone()).unwrap();
+        let capture = Opening::wait_for(vec![opening], || true).unwrap().unwrap().remove(0);
         clock.lock().unwrap().start();
         thread::sleep(Duration::from_secs(2));
         let (rate, channels) = (capture.sample_rate, capture.channels);

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use xcap::{Frame, Monitor, VideoRecorder};
 
-use crate::audio::{Capture, Chunk, Clock, Source};
+use crate::audio::{Capture, Chunk, Clock, Opening, Source};
 use crate::capture::Rect;
 use crate::cursor;
 use crate::encode::{self, Encoder, VideoFormat, mix::Mixer};
@@ -175,6 +175,24 @@ fn wait_for_file(
     }
 }
 
+/// Waits for the sound's devices to open, like `wait_for_file`: macOS holds
+/// that up while it asks whether snapr may record sound.
+fn wait_for_sound(
+    opening: Vec<Opening>,
+    flags: &Flags,
+    mut meanwhile: impl FnMut(),
+) -> Result<Option<Vec<Capture>>, String> {
+    let opened = Opening::wait_for(opening, || {
+        meanwhile();
+        !flags.abort.load(Ordering::Relaxed) && !flags.stop.load(Ordering::Relaxed)
+    });
+    match opened {
+        Some(captures) => captures.map(Some),
+        None if flags.abort.load(Ordering::Relaxed) => Ok(None),
+        None => Err("nothing was recorded, as the sound hadn't started when it was stopped".into()),
+    }
+}
+
 /// Called with the saved recording, `None` if it was aborted.
 pub type Done = Box<dyn FnOnce(Result<Option<Recorded>, String>) + Send>;
 
@@ -233,6 +251,7 @@ impl Recording {
     ) -> Result<Self, String> {
         let mut area = area_for(rect)?;
         // Until the file is picked only its kind is known.
+        #[cfg(windows)]
         let kind = PathBuf::from("recording").with_extension(out.extension);
         // Dropped with the recording thread.
         let recording = Arc::default();
@@ -262,14 +281,15 @@ impl Recording {
         let region = area.rect;
         drop(area);
 
-        // Open the audio devices before the video starts, so a missing
-        // microphone stops the recording before it begins.
+        // The audio devices are opened before the video starts, so a missing
+        // microphone stops the recording before it begins. The recording
+        // thread waits for them.
         let clock = Arc::new(Mutex::new(Clock::default()));
         let (chunk_tx, chunks) = mpsc::channel();
-        let mut captures = Vec::new();
+        let mut opening = Vec::new();
         for (i, source) in audio.iter().enumerate() {
-            match Capture::start(source, i, chunk_tx.clone(), clock.clone()) {
-                Ok(c) => captures.push(c),
+            match Capture::open(source, i, chunk_tx.clone(), clock.clone()) {
+                Ok(o) => opening.push(o),
                 Err(e) => {
                     if let Some(s) = screen {
                         s.release();
@@ -279,19 +299,6 @@ impl Recording {
             }
         }
         drop(chunk_tx);
-        let sound = (!captures.is_empty()).then(|| {
-            let formats: Vec<_> = captures
-                .iter()
-                .map(|c| encode::AudioFormat {
-                    sample_rate: c.sample_rate,
-                    channels: c.channels,
-                })
-                .collect();
-            Sound {
-                chunks,
-                mixer: Mixer::new(&formats, encode::required_sample_rate(&kind)),
-            }
-        });
         let format = VideoFormat {
             width: region.w,
             height: region.h,
@@ -307,23 +314,40 @@ impl Recording {
             .spawn(move || {
                 let _recording = recording;
                 let mut screen = screen;
-                let file = wait_for_file(&picked, &thread_flags, || {
+                let mut meanwhile = || {
                     // The screen as it is once it starts, and no pile of
                     // frames until then.
                     if let Some(s) = &mut screen {
                         let _ = s.update();
                     }
+                };
+                let ready = wait_for_file(&picked, &thread_flags, &mut meanwhile).and_then(|file| {
+                    let Some(file) = file else { return Ok(None) };
+                    let captures = wait_for_sound(opening, &thread_flags, &mut meanwhile)?;
+                    Ok(captures.map(|captures| (file, captures)))
                 });
-                let out = match file {
-                    Ok(Some(out)) => out,
+                let (out, captures) = match ready {
+                    Ok(Some(ready)) => ready,
                     none => {
                         if let Some(s) = screen {
                             s.release();
                         }
-                        drop(captures);
                         return done(none.map(|_| None));
                     }
                 };
+                let mut sound = (!captures.is_empty()).then(|| {
+                    let formats: Vec<_> = captures
+                        .iter()
+                        .map(|c| encode::AudioFormat {
+                            sample_rate: c.sample_rate,
+                            channels: c.channels,
+                        })
+                        .collect();
+                    Sound {
+                        chunks,
+                        mixer: Mixer::new(&formats, encode::required_sample_rate(&out)),
+                    }
+                });
                 // The encoder stays on this thread (Media Foundation is set
                 // up per thread).
                 let audio_format = sound.as_ref().map(|s| s.mixer.format());
@@ -386,7 +410,6 @@ impl Recording {
                         return done(Err(e));
                     }
                 };
-                let mut sound = sound;
                 // The pointer is drawn in at its global position, relative
                 // to the region's top-left corner.
                 let cursor_origin = show_cursor.then_some((region.x, region.y));
@@ -1461,6 +1484,30 @@ mod tests {
             }
             assert!(answer.send(Taken::pick(&save_as(&file_path))).is_err());
             assert!(!TAKEN.lock().unwrap().contains(&file_path));
+        }
+    }
+
+    /// A recording stopped, thrown away or quit while the sound's devices
+    /// are still opening is let go of there and then.
+    #[test]
+    fn stops_while_the_sound_is_opening() {
+        for abort in [false, true] {
+            let (_unanswered, asked) = mpsc::channel::<()>();
+            let opens = Opening::of(|| Ok(()));
+            let hangs = Opening::of(move || asked.recv().map_err(|e| e.to_string()));
+            let flags = Flags::default();
+            let mut looks = 0;
+            let captures = wait_for_sound(vec![opens, hangs], &flags, || {
+                looks += 1;
+                if looks == 3 {
+                    if abort { &flags.abort } else { &flags.stop }.store(true, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(looks, 3);
+            match captures {
+                Err(e) => assert!(!abort && e.starts_with("nothing was recorded"), "{e}"),
+                Ok(captures) => assert!(abort && captures.is_none()),
+            }
         }
     }
 
