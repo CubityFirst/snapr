@@ -121,7 +121,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, unit: SpeedUnit) {
     // Average speed; steadier than the last moment's, which jumps around
     // as parts start and finish.
     let rate = if elapsed > 1.0 { sent as f64 / elapsed } else { 0.0 };
-    let mut text = format!("{:.0}%", fraction * 100.0);
+    let mut text = format!("{}%", crate::output::percent(sent, total));
     if total > 0 {
         text += &format!(" \u{00b7} {} of {}", bytes(sent), bytes(total));
     }
@@ -216,7 +216,7 @@ fn uploads_ui(ui: &mut egui::Ui, transfers: &[Arc<Transfer>], unit: SpeedUnit) {
 }
 
 /// A byte count in B, KB, MB or GB.
-fn bytes(n: u64) -> String {
+pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = n as f64;
     let mut unit = 0;
