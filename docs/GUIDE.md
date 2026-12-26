@@ -271,8 +271,7 @@ Templates use ShareX's syntax. Random tokens repeat with `{n}`, e.g. `%rna{10}`.
 | `%width` `%height` | image size |
 | `%un` `%cn` | user and computer name |
 
-Unknown `%` tokens are kept as text. Old `{random}`-style templates in
-`config.toml` are converted when it loads.
+Unknown `%` tokens are kept as text.
 
 `/` in a sub-folder or object key template creates nested folders (in a file
 name it becomes `_`), e.g. sub-folder `%pn/%y/%mo`
