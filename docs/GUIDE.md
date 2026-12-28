@@ -40,7 +40,7 @@ region; the screenshot includes your annotations.
 | Pixelate | `X` | pixelates the dragged area; its settings pick the block size and whether blocks are the average of what's behind or *Secure* (those averages shuffled between the blocks, with a little noise) |
 | Image redaction | `I` | covers the dragged area with an image chosen in Settings (stretched to fit, or cropped to keep its proportions); black boxes if none is set, or while it can't be loaded |
 | Smart eraser | `D` | drag a box filled with the colour under where you start (hold Ctrl to move it) |
-| Clip | `C` | drag over part of the screen to copy it, then drag the copy to move it; with a drop shadow unless it's turned off in its settings |
+| Clip | `C` | drag over part of the screen to copy it, then drag the copy to move it, or one of its corners to make it bigger or smaller (it keeps its proportions; Shift stretches it); with a drop shadow unless it's turned off in its settings |
 
 Plus 8 colours (or any, from the picker under them), 3 sizes and undo/redo (`Ctrl+Z` / `Ctrl+Y`). The colour, size and each tool's settings are kept for the next capture, and the next time snapr starts. **Enter** / ✓ (or **Ctrl+S**)
 saves the whole monitor under the cursor, **Ctrl+C** copies it to the clipboard

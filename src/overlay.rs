@@ -33,8 +33,8 @@ pub struct Frame {
     pub can_undo: bool,
     pub can_redo: bool,
     pub cursor: egui::CursorIcon,
-    /// Lines' or arrows' middle nodes, or steps' points (global pixels),
-    /// shown as handles to reshape them.
+    /// Lines' or arrows' middle nodes, steps' points or clips' corners
+    /// (global pixels), shown as handles to reshape them.
     pub arrow_nodes: Vec<(f64, f64)>,
     /// The annotation under the cursor (global pixels), outlined because it
     /// can be right-clicked away.
