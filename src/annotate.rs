@@ -6,6 +6,7 @@
 //! saved, and only the area that changed is redrawn while drawing.
 
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use image::RgbaImage;
@@ -81,7 +82,8 @@ impl Tool {
                 )
             }
             Tool::Clip => {
-                "Clip: drag over part of the screen to copy it, then drag the copy to move it"
+                "Clip: drag over part of the screen to copy it, then drag the copy to move it, \
+                 or a corner to resize it (Shift: stretch)"
             }
         }
     }
@@ -461,8 +463,8 @@ enum Shape {
     Image(Point, Point, Option<RedactImage>),
     /// The area being dragged out with the clip tool.
     ClipSelect(Point, Point),
-    /// A copied piece of the screen, with its top-left corner.
-    Clip(Arc<Pixmap>, (i32, i32)),
+    /// A copied piece of the screen.
+    Clip(Clip),
     /// A numbered marker: its centre and number, and the tip of the point
     /// it's drawn out to, once its node has been dragged.
     Step(Point, u32, Option<Point>),
@@ -475,6 +477,95 @@ enum Shape {
     /// A box filled with the colour sampled where it was started
     /// (premultiplied RGBA, as stored in the pixmap).
     Erase(Point, Point, [u8; 4]),
+}
+
+#[derive(Debug, Clone)]
+struct Clip {
+    /// The pixels as they were copied, kept whole so that a clip made
+    /// smaller and then bigger again is as sharp as it was.
+    image: Arc<Pixmap>,
+    /// Where it's shown, and how big (global pixels).
+    at: Rect,
+    /// `image` at the size it's shown, once it's dropped at another size
+    /// than its own.
+    scaled: Option<Arc<Pixmap>>,
+}
+
+impl Clip {
+    /// The picture at the size it's shown, if there is one: not while it's
+    /// being resized.
+    fn at_size(&self) -> Option<&Pixmap> {
+        if (self.image.width(), self.image.height()) == (self.at.w, self.at.h) {
+            return Some(&self.image);
+        }
+        self.scaled.as_deref()
+    }
+
+    /// Scales the picture to the size it's shown, smoothly enough that text
+    /// in it stays readable when it's made smaller.
+    fn scale(&mut self) {
+        if self.at_size().is_some() {
+            return;
+        }
+        let (w, h) = (self.image.width(), self.image.height());
+        // Premultiplied, as averaging colours needs them to be.
+        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, self.image.data());
+        self.scaled = image.zip(tiny_skia::IntSize::from_wh(self.at.w, self.at.h)).and_then(|(image, size)| {
+            let filter = image::imageops::FilterType::Triangle;
+            let scaled = image::imageops::resize(&image, size.width(), size.height(), filter);
+            Pixmap::from_vec(scaled.into_raw(), size).map(Arc::new)
+        });
+    }
+
+    /// Its corners, clockwise from the top left.
+    fn corners(&self) -> [Point; 4] {
+        let (x0, y0) = (self.at.x as f32, self.at.y as f32);
+        let (x1, y1) = (self.at.right() as f32, self.at.bottom() as f32);
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    }
+
+    /// Drags corner `i` (see [`Self::corners`]) to `p` from when it was at
+    /// `was`; the opposite corner stays put. It keeps its proportions unless
+    /// it's to `stretch`, and stops before it's too small to pick up again.
+    fn resize(&mut self, was: Rect, i: usize, p: Point, stretch: bool) {
+        let (right, below) = (matches!(i, 1 | 2), i >= 2);
+        let (w, h) = (was.w as f32, was.h as f32);
+        let to = (
+            if right { p.0 - was.x as f32 } else { was.right() as f32 - p.0 },
+            if below { p.1 - was.y as f32 } else { was.bottom() as f32 - p.1 },
+        );
+        let (w, h) = if stretch {
+            (to.0.max(w.min(MIN_CLIP)), to.1.max(h.min(MIN_CLIP)))
+        } else {
+            // The nearest place to the mouse on the line through the corners.
+            let scale = (to.0 * w + to.1 * h) / (w * w + h * h);
+            let scale = scale.max((MIN_CLIP / w.min(h)).min(1.0));
+            (w * scale, h * scale)
+        };
+        let (w, h) = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+        if (w, h) != (self.at.w, self.at.h) {
+            self.scaled = None;
+        }
+        self.at = Rect {
+            x: if right { was.x } else { was.right() - w as i32 },
+            y: if below { was.y } else { was.bottom() - h as i32 },
+            w,
+            h,
+        };
+    }
+}
+
+/// How small (in pixels) a clip's shorter side can be made by resizing it.
+const MIN_CLIP: f32 = 12.0;
+
+/// Something on an annotation that can be dragged to reshape it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    /// A line's or an arrow's node, or a step's point.
+    Node,
+    /// A clip's corner; `falling` for the top-left and bottom-right ones,
+    /// which are dragged along a line falling to the right.
+    Corner { falling: bool },
 }
 
 /// How close (in pixels) the mouse has to be to a line or stroke to pick it.
@@ -618,7 +709,10 @@ impl Annotation {
                 }
             }
             Shape::Text(c, _, _) => mv(c),
-            Shape::Clip(_, at) => *at = (at.0 + d.0.round() as i32, at.1 + d.1.round() as i32),
+            Shape::Clip(clip) => {
+                clip.at.x += d.0.round() as i32;
+                clip.at.y += d.1.round() as i32;
+            }
         }
     }
 
@@ -660,12 +754,7 @@ impl Annotation {
             }
             (Shape::Line(..), Tool::Line) | (Shape::Arrow(..), Tool::Arrow) => self.line_box(),
             (Shape::Text(..), Tool::Text) => self.text_box(),
-            (Shape::Clip(img, (x, y)), Tool::Clip) => Some(Rect {
-                x: *x,
-                y: *y,
-                w: img.width(),
-                h: img.height(),
-            }),
+            (Shape::Clip(clip), Tool::Clip) => Some(clip.at),
             (Shape::Blur(a, b), Tool::Blur)
             | (Shape::Mark(a, b), Tool::Highlighter)
             | (Shape::Pixelate(a, b), Tool::Pixelate)
@@ -952,7 +1041,7 @@ impl Annotation {
         }
         let radius = self.step_radius();
         match &mut self.shape {
-            Shape::Clip(_, at) => *at = (p.0 as i32, p.1 as i32),
+            Shape::Clip(clip) => (clip.at.x, clip.at.y) = (p.0 as i32, p.1 as i32),
             Shape::Blur(a, b)
             | Shape::Mark(a, b)
             | Shape::Pixelate(a, b)
@@ -993,8 +1082,9 @@ impl Annotation {
     }
 
     /// The nodes of a shape drawn with `tool` that can be dragged to reshape
-    /// it: a line's or an arrow's, to curve it, or the tip of a step's point
-    /// (on its edge, down and right, until it has one).
+    /// it: a line's or an arrow's, to curve it, the tip of a step's point
+    /// (on its edge, down and right, until it has one), or a clip's corners,
+    /// to resize it.
     fn bend_nodes(&self, tool: Tool) -> Vec<Point> {
         match (&self.shape, tool) {
             (Shape::Line(a, b, nodes), Tool::Line) | (Shape::Arrow(a, b, nodes), Tool::Arrow) => {
@@ -1008,7 +1098,39 @@ impl Annotation {
                 let edge = self.step_radius() * std::f32::consts::FRAC_1_SQRT_2;
                 vec![tip.unwrap_or((c.0 + edge, c.1 + edge))]
             }
+            (Shape::Clip(clip), Tool::Clip) => clip.corners().to_vec(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The [`Self::bend_nodes`] that can be got at, and which each is: not
+    /// a clip's corners under another clip, of the annotations `over` it.
+    fn open_nodes<A: Deref<Target = Self>>(&self, tool: Tool, over: &[A]) -> Vec<(usize, Point)> {
+        let covered = |i: usize, p: Point| {
+            // The middle of the clip's own pixel in that corner.
+            let inwards = |far: bool| if far { -0.5 } else { 0.5 };
+            let p = (p.0 + inwards(matches!(i, 1 | 2)), p.1 + inwards(i >= 2));
+            tool == Tool::Clip && over.iter().any(|a| a.movable_under(p, tool).is_some())
+        };
+        self.bend_nodes(tool).into_iter().enumerate().filter(|&(i, p)| !covered(i, p)).collect()
+    }
+
+    /// What its node `i` is.
+    fn handle(&self, i: usize) -> Handle {
+        match self.shape {
+            Shape::Clip(..) => Handle::Corner { falling: i.is_multiple_of(2) },
+            _ => Handle::Node,
+        }
+    }
+
+    /// How close to one of its nodes `p` has to be to grab it, `radius` at
+    /// most. Inside a small clip it's less, to leave some of it to move it by.
+    fn node_reach(&self, p: Point, radius: f32) -> f32 {
+        match &self.shape {
+            Shape::Clip(clip) if clip.at.contains((p.0 as f64, p.1 as f64)) => {
+                radius.min(clip.at.w.min(clip.at.h) as f32 / 4.0)
+            }
+            _ => radius,
         }
     }
 
@@ -1408,9 +1530,9 @@ impl Annotation {
                 }
                 draw_number(pm, *n, c, r, self.style.step.number as f32, &text);
             }
-            Shape::Clip(img, (x, y)) => {
-                let (x, y) = (x - origin.0, y - origin.1);
-                let (w, h) = (img.width() as f32, img.height() as f32);
+            Shape::Clip(clip) => {
+                let (x, y) = (clip.at.x - origin.0, clip.at.y - origin.1);
+                let (w, h) = (clip.at.w as f32, clip.at.h as f32);
                 // A soft shadow: rings of faint black, a little lower down.
                 let shadow = if self.style.clip_shadow { CLIP_SHADOW } else { 0 };
                 for i in 1..=shadow {
@@ -1426,14 +1548,16 @@ impl Annotation {
                         pm.fill_rect(r, &paint, id, None);
                     }
                 }
-                pm.draw_pixmap(
-                    x,
-                    y,
-                    img.as_ref().as_ref(),
-                    &PixmapPaint::default(),
-                    id,
-                    None,
-                );
+                if let Some(img) = clip.at_size() {
+                    pm.draw_pixmap(x, y, img.as_ref(), &PixmapPaint::default(), id, None);
+                } else if let Some(rect) = tiny_skia::Rect::from_xywh(x as f32, y as f32, w, h) {
+                    // Being resized: scaled roughly until it's dropped.
+                    let img = RedactImage {
+                        pixmap: clip.image.clone(),
+                        stretch: true,
+                    };
+                    cover_quickly(pm, rect, Some(&img));
+                }
                 // A faint edge goes with the shadow; without it the clip is
                 // just its pixels.
                 if shadow == 0 {
@@ -2377,6 +2501,8 @@ struct Edit {
 enum EditKind {
     /// Moving a line's or an arrow's node (which one), or a step's point.
     Bend(usize),
+    /// Resizing a clip by a corner (which one), held at `grab` from it.
+    Resize { corner: usize, grab: Point },
     /// Moving it, held at `grab` from its top-left corner.
     Move { grab: Point },
 }
@@ -2401,7 +2527,7 @@ pub struct Canvas {
     undo: Vec<Vec<Arc<Annotation>>>,
     redo: Vec<Vec<Arc<Annotation>>>,
     active: Option<Annotation>,
-    /// The annotation being bent or moved, if any.
+    /// The annotation being bent, resized or moved, if any.
     editing: Option<Edit>,
     /// Where the active annotation was last drawn (local pixels).
     active_areas: Vec<Rect>,
@@ -2826,29 +2952,58 @@ impl Canvas {
         self.redraw_changed(i, &[a]);
     }
 
+    /// The topmost shape drawn with `tool` with a node within `radius` of
+    /// `p`, and its nearest one: which it is, and where.
+    fn node_at(&self, p: Point, radius: f32, tool: Tool) -> Option<(usize, usize, Point)> {
+        for (i, a) in self.annotations.iter().enumerate().rev() {
+            let reach = a.node_reach(p, radius);
+            let nearest = a
+                .open_nodes(tool, &self.annotations[i + 1..])
+                .into_iter()
+                .map(|(node, n)| (node, n, (n.0 - p.0).hypot(n.1 - p.1)))
+                .filter(|&(.., d)| d <= reach)
+                .min_by(|x, y| x.2.total_cmp(&y.2));
+            if let Some((node, at, _)) = nearest {
+                return Some((i, node, at));
+            }
+            // Pressed on a clip, it's that one that moves, not one under it
+            // that's resized.
+            if tool == Tool::Clip && a.movable_under(p, tool).is_some() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// What [`Self::begin_bend`] would pick a shape up by, if anything.
+    pub fn handle_at(&self, p: Point, radius: f32, tool: Tool) -> Option<Handle> {
+        let (i, node, _) = self.node_at(p, radius, tool)?;
+        Some(self.annotations[i].handle(node))
+    }
+
+    /// The corner of a clip being dragged to resize it, if one is.
+    pub fn held_corner(&self) -> Option<Handle> {
+        match self.editing.as_ref()? {
+            Edit { original, kind: EditKind::Resize { corner, .. }, .. } => Some(original.handle(*corner)),
+            _ => None,
+        }
+    }
+
     /// Picks up the topmost shape drawn with `tool` with a node within
     /// `radius` of `p`, by its nearest one, to reshape it by dragging.
     /// Returns whether there was one.
     pub fn begin_bend(&mut self, p: Point, radius: f32, tool: Tool) -> bool {
-        let nearest = |a: &Annotation| {
-            a.bend_nodes(tool)
-                .into_iter()
-                .map(|n| (n.0 - p.0).hypot(n.1 - p.1))
-                .enumerate()
-                .filter(|&(_, d)| d <= radius)
-                .min_by(|x, y| x.1.total_cmp(&y.1))
-                .map(|(node, _)| node)
-        };
-        let Some((i, node)) = self
-            .annotations
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, a)| nearest(a).map(|node| (i, node)))
-        else {
+        let Some((i, node, at)) = self.node_at(p, radius, tool) else {
             return false;
         };
-        self.begin_edit(i, EditKind::Bend(node));
+        let kind = match self.annotations[i].handle(node) {
+            Handle::Node => EditKind::Bend(node),
+            Handle::Corner { .. } => EditKind::Resize {
+                corner: node,
+                grab: (p.0 - at.0, p.1 - at.1),
+            },
+        };
+        self.begin_edit(i, kind);
         true
     }
 
@@ -3153,21 +3308,19 @@ impl Canvas {
         }
     }
 
-    /// Whether an existing annotation is being bent or moved.
+    /// Whether an existing annotation is being bent, resized or moved.
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
     }
 
     /// Nodes of the shapes drawn with `tool` that can be dragged to reshape
-    /// them: lines' and arrows' nodes, and steps' points.
+    /// them: lines' and arrows' nodes, steps' points, and clips' corners.
+    /// Not those under another clip.
     pub fn bend_nodes(&self, tool: Tool) -> Vec<Point> {
         let edited = self.active.as_ref().filter(|_| self.editing.is_some());
-        self.annotations
-            .iter()
-            .map(|a| &**a)
-            .chain(edited)
-            .flat_map(|a| a.bend_nodes(tool))
-            .collect()
+        let all: Vec<&Annotation> = self.annotations.iter().map(|a| &**a).chain(edited).collect();
+        let open = |(i, a): (usize, &&Annotation)| a.open_nodes(tool, &all[i + 1..]);
+        all.iter().enumerate().flat_map(open).map(|(_, p)| p).collect()
     }
 
     /// Moves the annotation being drawn by `d` without reshaping it (Ctrl).
@@ -3186,6 +3339,12 @@ impl Canvas {
         if let Some(a) = &mut self.active {
             match self.editing.as_ref().map(|e| e.kind) {
                 Some(EditKind::Bend(node)) => a.bend_to(node, p),
+                Some(EditKind::Resize { corner, grab }) => {
+                    let was = self.editing.as_ref().and_then(|e| e.original.movable_rect(Tool::Clip));
+                    if let (Shape::Clip(clip), Some(was)) = (&mut a.shape, was) {
+                        clip.resize(was, corner, (p.0 - grab.0, p.1 - grab.1), constrain);
+                    }
+                }
                 Some(EditKind::Move { grab }) => a.move_to((p.0 - grab.0, p.1 - grab.1)),
                 None => a.drag_to(p, constrain),
             }
@@ -3215,9 +3374,16 @@ impl Canvas {
             Transform::identity(),
             None,
         );
-        let at = (local.x + self.rect.x, local.y + self.rect.y);
         Some(Annotation {
-            shape: Shape::Clip(Arc::new(img), at),
+            shape: Shape::Clip(Clip {
+                image: Arc::new(img),
+                at: Rect {
+                    x: local.x + self.rect.x,
+                    y: local.y + self.rect.y,
+                    ..local
+                },
+                scaled: None,
+            }),
             style: a.style,
             seed: a.seed,
         })
@@ -3225,8 +3391,11 @@ impl Canvas {
 
     pub fn commit(&mut self) {
         self.typing = false;
-        let Some(a) = self.active.take() else { return };
+        let Some(mut a) = self.active.take() else { return };
         if let Some(edit) = self.editing.take() {
+            if let Shape::Clip(clip) = &mut a.shape {
+                clip.scale();
+            }
             let mut before = self.annotations.clone();
             before.insert(edit.index, edit.original);
             self.undo.push(before);
@@ -3518,6 +3687,113 @@ mod tests {
         c.undo(); // back where it was copied
         assert!(c.movable_at((1020.0, 520.0), Tool::Clip));
         assert_ne!(c.image().get_pixel(70, 30).0, red);
+    }
+
+    /// A canvas with a clip of the whole of a 40x20 picture at (1010, 510),
+    /// its left half red.
+    fn with_clip() -> Canvas {
+        let img = RgbaImage::from_fn(100, 60, |x, y| {
+            let red = (10..30).contains(&x) && (10..30).contains(&y);
+            image::Rgba(if red { RED } else { [200, 200, 200, 255] })
+        });
+        let mut c = Canvas::new(Rect { x: 1000, y: 500, w: 100, h: 60 }, img);
+        let style = Style { clip_shadow: false, ..Style::default() };
+        c.begin(Annotation::new(Tool::Clip, style, (1010.0, 510.0)).unwrap());
+        c.drag_to((1050.0, 530.0), false);
+        c.commit();
+        c
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    /// Where the only clip on `c` is.
+    fn clip_at(c: &Canvas) -> (i32, i32, u32, u32) {
+        let r = c.annotations.iter().find_map(|a| a.movable_rect(Tool::Clip)).unwrap();
+        (r.x, r.y, r.w, r.h)
+    }
+
+    #[test]
+    fn clips_resize_by_their_corners() {
+        // Each corner dragged a quarter of the way to the opposite one, which
+        // stays put, held a little way off it.
+        let cases = [
+            ((1020.0, 515.0), (1020, 515)),
+            ((1040.0, 515.0), (1010, 515)),
+            ((1040.0, 525.0), (1010, 510)),
+            ((1020.0, 525.0), (1020, 510)),
+        ];
+        for (i, (to, at)) in cases.into_iter().enumerate() {
+            let mut c = with_clip();
+            let corner = c.bend_nodes(Tool::Clip)[i];
+            assert!(c.begin_bend((corner.0 + 2.0, corner.1 + 1.0), 16.0, Tool::Clip));
+            assert_eq!(c.held_corner(), Some(Handle::Corner { falling: i.is_multiple_of(2) }));
+            c.drag_to((to.0 + 2.0, to.1 + 1.0), false);
+            c.commit();
+            assert_eq!(clip_at(&c), (at.0, at.1, 30, 15), "corner {i}");
+            c.undo();
+            assert_eq!(clip_at(&c), (1010, 510, 40, 20));
+        }
+    }
+
+    #[test]
+    fn resized_clips_keep_their_proportions_unless_stretched() {
+        let mut c = with_clip();
+        assert!(c.begin_bend((1050.0, 530.0), 16.0, Tool::Clip));
+        c.drag_to((1090.0, 530.0), false);
+        let (.., w, h) = c.active.as_ref().and_then(|a| a.movable_rect(Tool::Clip)).map(|r| (r.x, r.w, r.h)).unwrap();
+        assert_eq!(w, 2 * h);
+        c.drag_to((1090.0, 530.0), true);
+        c.commit();
+        assert_eq!(clip_at(&c), (1010, 510, 80, 20));
+        // The picture's stretched with it: its red half is now 40 wide.
+        let img = c.image();
+        assert_eq!(img.get_pixel(45, 25).0, RED);
+        assert_ne!(img.get_pixel(55, 25).0, RED);
+
+        // Dragged past the opposite corner, it stops while it can be seen.
+        assert!(c.begin_bend((1090.0, 530.0), 16.0, Tool::Clip));
+        c.drag_to((900.0, 400.0), false);
+        c.commit();
+        assert_eq!(clip_at(&c), (1010, 510, 48, 12));
+    }
+
+    #[test]
+    fn clips_made_smaller_and_bigger_again_stay_sharp() {
+        let mut c = with_clip();
+        let before = c.image();
+        for to in [(1034.0, 522.0), (1050.0, 530.0)] {
+            let corner = c.bend_nodes(Tool::Clip)[2];
+            assert!(c.begin_bend(corner, 16.0, Tool::Clip));
+            c.drag_to(to, false);
+            c.commit();
+        }
+        assert_eq!(clip_at(&c), (1010, 510, 40, 20));
+        assert!(c.image() == before);
+    }
+
+    #[test]
+    fn small_and_covered_clips_can_still_be_moved() {
+        // A clip smaller than the reach of its corners.
+        let mut c = canvas();
+        draw(&mut c, Tool::Clip, (1040.0, 520.0), (1052.0, 532.0));
+        assert_eq!(c.handle_at((1046.0, 526.0), 16.0, Tool::Clip), None);
+        assert!(c.begin_move((1046.0, 526.0), Tool::Clip));
+        c.cancel_active();
+        assert_eq!(c.handle_at((1055.0, 535.0), 16.0, Tool::Clip), Some(Handle::Corner { falling: true }));
+
+        // Under another, its corners aren't shown or grabbed.
+        draw(&mut c, Tool::Clip, (1005.0, 505.0), (1095.0, 555.0));
+        assert_eq!(c.bend_nodes(Tool::Clip).len(), 4);
+        assert_eq!(c.handle_at((1040.0, 520.0), 16.0, Tool::Clip), None);
+        // Nor with their edges lined up; beside it, they are.
+        for (from, to, shown) in [((1005.0, 505.0), (1050.0, 530.0), 4), ((1050.0, 505.0), (1090.0, 535.0), 8)] {
+            let mut c = with_clip();
+            draw(&mut c, Tool::Clip, from, to);
+            assert_eq!(c.bend_nodes(Tool::Clip).len(), shown);
+        }
+        // Other tools leave clips' corners alone.
+        assert!(c.bend_nodes(Tool::Line).is_empty());
+        assert!(!c.begin_bend((1005.0, 505.0), 16.0, Tool::Line));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
-use crate::annotate::{Annotation, Canvas, CaretMove, RedactImage, Style, Tool};
+use crate::annotate::{Annotation, Canvas, CaretMove, Handle, RedactImage, Style, Tool};
 use crate::capture::{self, Rect};
 use crate::gpu::Gpu;
 use crate::naming::Context;
@@ -111,13 +111,9 @@ pub const MAGNIFIER_PIXELS: u32 = 15;
 pub const MAGNIFIER_ZOOM: (i32, i32) = (5, 45);
 
 /// How close (in pixels) a press must be to a line's or an arrow's middle
-/// node, or a step's point, to grab it. Well beyond the handle drawn, so
+/// node, a step's point or a clip's corner to grab it. Well beyond the handle drawn, so
 /// it's easy to hit.
 const NODE_RADIUS: f64 = 16.0;
-
-fn node_hit(node: (f32, f32), p: (f64, f64)) -> bool {
-    (node.0 as f64 - p.0).hypot(node.1 as f64 - p.1) <= NODE_RADIUS
-}
 
 /// Whether a key is one of the arrow keys, which move the cursor a pixel.
 fn is_arrow(key: &NamedKey) -> bool {
@@ -444,16 +440,19 @@ impl Session {
         let text_tool = self.tool == Tool::Text && self.annotate;
         let arrow_nodes = match canvas {
             Some(c)
-                if matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Step)
+                if matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Step | Tool::Clip)
                     && (editing || self.grab == Grab::None) =>
             {
                 c.bend_nodes(self.tool)
             }
             _ => Vec::new(),
         };
-        let over_node = self
-            .cursor
-            .is_some_and(|p| arrow_nodes.iter().any(|n| node_hit(*n, p)));
+        // The handle being dragged, or that a press here would grab.
+        let handle = canvas.zip(self.cursor).and_then(|(c, p)| match self.grab {
+            Grab::Draw => c.held_corner(),
+            Grab::None => c.handle_at((p.0 as f32, p.1 as f32), NODE_RADIUS as f32, self.tool),
+            _ => None,
+        });
         let over_movable = self.grab == Grab::None
             && canvas
                 .zip(self.cursor)
@@ -481,9 +480,11 @@ impl Session {
             can_redo: self.canvas.as_ref().is_some_and(|c| c.can_redo()),
             // Over text, the text tool shows where a click puts the caret;
             // the hand is only for once it's dragged.
-            cursor: if editing && self.grab == Grab::Draw && (!text_tool || self.dragged) {
+            cursor: if let Some(Handle::Corner { falling }) = handle {
+                if falling { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw }
+            } else if editing && self.grab == Grab::Draw && (!text_tool || self.dragged) {
                 CursorIcon::Grabbing
-            } else if over_node || (over_movable && !text_tool) {
+            } else if handle.is_some() || (over_movable && !text_tool) {
                 CursorIcon::Grab
             } else if text_tool {
                 CursorIcon::Text
@@ -1079,7 +1080,8 @@ impl Session {
             && canvas.begin_bend((p.0 as f32, p.1 as f32), NODE_RADIUS as f32, self.tool)
         {
             // Grabbed a line's or an arrow's middle node: drag to curve it.
-            // Or a step's: drag to draw it out to a point.
+            // Or a step's: drag to draw it out to a point. Or a clip's
+            // corner: drag to resize it.
             self.grab = Grab::Draw;
         } else if let Some(canvas) = &mut self.canvas
             && canvas.begin_move((p.0 as f32, p.1 as f32), self.tool)
@@ -1500,6 +1502,35 @@ mod tests {
         assert_eq!(s.grab, Grab::None);
         assert_eq!(caret(&s), None);
         assert_ne!(s.canvas.as_mut().unwrap().image().as_raw(), placed.as_raw());
+    }
+
+    /// A clip's corner shows which way it resizes, and does; the rest of it
+    /// still moves it.
+    #[test]
+    fn clips_resize_with_the_mouse() {
+        let mut canvas = Canvas::new(Rect { x: 0, y: 0, w: 200, h: 200 }, RgbaImage::new(200, 200));
+        canvas.begin(Annotation::new(Tool::Clip, Style::default(), (20.0, 20.0)).unwrap());
+        canvas.drag_to((120.0, 120.0), false);
+        canvas.commit();
+        let mut s = session(canvas, Tool::Clip);
+        let cursor = |s: &mut Session, p| {
+            s.cursor = Some(p);
+            s.frame_for(WindowId::dummy()).cursor
+        };
+        assert_eq!(cursor(&mut s, (121.0, 121.0)), CursorIcon::ResizeNwSe);
+        assert_eq!(cursor(&mut s, (121.0, 19.0)), CursorIcon::ResizeNeSw);
+        assert_eq!(cursor(&mut s, (70.0, 70.0)), CursorIcon::Grab);
+        assert_eq!(cursor(&mut s, (170.0, 170.0)), CursorIcon::Crosshair);
+
+        s.cursor = Some((120.0, 120.0));
+        s.on_press();
+        s.on_move((70.0, 70.0));
+        let frame = s.frame_for(WindowId::dummy());
+        assert_eq!(frame.cursor, CursorIcon::ResizeNwSe);
+        assert_eq!(frame.arrow_nodes, [(20.0, 20.0), (70.0, 20.0), (70.0, 70.0), (20.0, 70.0)]);
+        s.on_release();
+        click(&mut s, (45.0, 45.0), (55.0, 45.0));
+        assert_eq!(s.frame_for(WindowId::dummy()).arrow_nodes[0], (30.0, 20.0));
     }
 
     /// Ctrl+Z mid-drag used to put the moved annotation back at an index

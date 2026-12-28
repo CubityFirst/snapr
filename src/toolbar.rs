@@ -59,8 +59,8 @@ pub struct View {
     /// The selection on this monitor, and its size in pixels.
     pub selection: Option<(Rect, [u32; 2])>,
     pub cursor: CursorIcon,
-    /// Handles for curving lines or arrows, or drawing steps out to a
-    /// point, in points.
+    /// Handles for curving lines or arrows, drawing steps out to a point or
+    /// resizing clips, in points.
     pub arrow_nodes: Vec<egui::Pos2>,
     /// The annotation under the cursor, outlined because it can be
     /// right-clicked away.
