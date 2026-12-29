@@ -187,6 +187,14 @@ Secret access keys are kept in the system credential store (Windows Credential
 Manager, macOS Keychain, Secret Service on Linux), never in `config.toml`.
 Requests are signed with AWS Signature V4.
 
+On a Linux computer nobody signs in to at its screen, such as a server you
+reach over SSH, there's usually no Secret Service, or it's locked. `snapr
+upload` can take the key from a file there instead:
+`~/.config/snapr/keys/upload-s3-<id>`, where `<id>` is the destination's from
+`snapr upload --list`. Only your user may have access to it (`chmod 600`), or
+it's refused. The key in it isn't encrypted, so use one that can only reach
+that bucket. If the file is there it's used rather than the Secret Service.
+
 ### Turning uploads off
 
 An administrator can turn uploading off for everyone, as with ShareX's
@@ -372,9 +380,9 @@ snapr upload --list                   # the destinations, and which is the defau
 ```
 
 `snapr upload` is for scripts and AI agents: it uploads to a destination from
-*Destinations* using the key in the credential store, so neither needs the
-key itself. Each file goes to the *Link from* destination if it's ticked (or
-else the first ticked one) unless `-d` names another, by name or id, ticked
+*Destinations* using the key in the credential store (or [on Linux, a
+file](#destinations)), so neither needs the key itself. Each file goes to the
+*Link from* destination if it's ticked (or else the first ticked one) unless `-d` names another, by name or id, ticked
 or not. Files are named by the destination's *Object key* (or *File name*)
 template, unless `-n` gives one file a name of its own: `/` in it makes
 folders, and the file's extension is added if it has none. Pomf hosts are

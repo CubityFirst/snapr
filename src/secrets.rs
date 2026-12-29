@@ -6,12 +6,20 @@
 //! that folder's own, so a second copy can never read or replace the keys of
 //! the usual one. S3 keys stored before the kind was part of the name, as
 //! `upload-<id>`, are moved over the first time they're read.
+//!
+//! A Linux computer nobody signs in to at its screen has no Secret Service,
+//! or one that stays locked, so there `snapr upload` also takes a key from a
+//! file only its user can read, `keys/upload-<kind>-<id>` in the config folder.
 
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 
 use keyring::{Entry, Error};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
+use crate::settings::Settings;
 use crate::settings::{Upload, UploadKind};
 
 /// The credential store's service for the config folder `SNAPR_CONFIG_DIR`
@@ -98,8 +106,56 @@ pub fn get(upload: &Upload) -> Option<String> {
     Some(found.secret)
 }
 
+/// The key for `snapr upload`: from its file if there is one, which leaves
+/// the credential store alone (a locked one would ask for its password), or
+/// else as [`get`] has it.
+pub fn for_command(upload: &Upload) -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = key_file(upload)
+        && let Some(secret) = read_file(&path)?
+    {
+        return Ok(Some(secret));
+    }
+    Ok(get(upload))
+}
+
+/// Where a destination's key can be kept in a file.
+#[cfg(target_os = "linux")]
+pub fn key_file(upload: &Upload) -> Option<PathBuf> {
+    Some(Settings::config_dir()?.join("keys").join(name(upload.kind, &upload.id)))
+}
+
+/// The key in the file at `path`, if it's there. One that other users can
+/// get at is refused, as ssh does with its keys.
+#[cfg(target_os = "linux")]
+fn read_file(path: &Path) -> Result<Option<String>, String> {
+    use std::io::{ErrorKind, Read as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let failed = |e| format!("couldn't read {}: {e}", path.display());
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
+    if file.metadata().map_err(failed)?.permissions().mode() & 0o077 != 0 {
+        return Err(format!("other users can get at {0}; run: chmod 600 '{0}'", path.display()));
+    }
+    let mut secret = String::new();
+    file.read_to_string(&mut secret).map_err(failed)?;
+    match secret.trim() {
+        "" => Err(format!("{} is empty", path.display())),
+        secret => Ok(Some(secret.to_owned())),
+    }
+}
+
 pub fn set(upload: &Upload, secret: &str) -> Result<(), String> {
     write(&name(upload.kind, &upload.id), secret)?;
+    // A key file is read first, so it has to have the new key too.
+    #[cfg(target_os = "linux")]
+    if let Some(path) = key_file(upload).filter(|p| p.exists()) {
+        std::fs::write(&path, secret).map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
+    }
     // A legacy copy would only be stale now.
     if let Some(old) = legacy_name(upload.kind, &upload.id) {
         remove(&old);
@@ -109,6 +165,10 @@ pub fn set(upload: &Upload, secret: &str) -> Result<(), String> {
 
 pub fn delete(upload: &Upload) {
     remove(&name(upload.kind, &upload.id));
+    #[cfg(target_os = "linux")]
+    if let Some(path) = key_file(upload) {
+        let _ = std::fs::remove_file(path);
+    }
     if let Some(old) = legacy_name(upload.kind, &upload.id) {
         remove(&old);
     }
@@ -167,6 +227,31 @@ mod tests {
         // Other kinds never had the old name, so never take an S3 key.
         assert_eq!(find(UploadKind::Pomf, "abc", lookup(&old)), None);
         assert_eq!(find(UploadKind::S3, "abc", lookup(&store(&[]))), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_file_is_only_read_if_its_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("snapr-keys-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("upload-s3-abc");
+        let allow = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        assert_eq!(read_file(&path), Ok(None));
+        std::fs::write(&path, "s3cr3t\n").unwrap();
+        for mode in [0o644, 0o640, 0o602] {
+            allow(mode);
+            let e = read_file(&path).unwrap_err();
+            assert!(e.contains("chmod 600") && !e.contains("s3cr3t"), "{mode:o}: {e}");
+        }
+        allow(0o600);
+        assert_eq!(read_file(&path), Ok(Some("s3cr3t".into())));
+        // An empty one is a mistake, not a destination without a key.
+        std::fs::write(&path, "\n").unwrap();
+        assert!(read_file(&path).unwrap_err().ends_with("is empty"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Writes, reads and deletes a throwaway credential in the real store,

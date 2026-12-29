@@ -1,6 +1,7 @@
 //! `snapr upload`: uploads files to a destination set up in Settings and
 //! prints their links, for scripts and AI agents. Keys stay in the
-//! credential store; nothing but the links is printed.
+//! credential store (or on Linux a private file, see `secrets`); nothing but
+//! the links is printed.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -128,14 +129,18 @@ pub fn upload(mut args: impl Iterator<Item = String>) -> i32 {
         Err(e) => return fail(&format!("destination {}: {e}", upload.name)),
     };
     let secret = if upload.needs_secret() {
-        match secrets::get(upload) {
-            Some(s) => s,
-            None => {
-                return fail(&format!(
-                    "destination {}: no secret key stored; enter it in Settings",
-                    upload.name
-                ));
+        match secrets::for_command(upload) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let hint = "no secret key stored; enter it in Settings";
+                #[cfg(target_os = "linux")]
+                let hint = match secrets::key_file(upload) {
+                    Some(path) => format!("{hint}, or put it in {}", path.display()),
+                    None => hint.to_owned(),
+                };
+                return fail(&format!("destination {}: {hint}", upload.name));
             }
+            Err(e) => return fail(&format!("destination {}: {e}", upload.name)),
         }
     } else {
         String::new()
